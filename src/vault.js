@@ -45,7 +45,11 @@ const path = require('path');
 const crypto = require('crypto');
 
 const CHECK_PLAINTEXT = 'techvision-vault-check';
-const SCRYPT_OPTS = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+const SCRYPT_OPTS = { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+// Vaults created before the N upgrade used N=16384. Unlock still
+// accepts them and migrates them to the new N on first unlock (see
+// unlockVault). New vaults always use the new N.
+const SCRYPT_OPTS_LEGACY = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
 
 function getVaultPath(userDataDir) {
   return path.join(userDataDir, '.techvision', 'vault.json');
@@ -93,8 +97,8 @@ function lockVault(key) {
   if (key && Buffer.isBuffer(key)) key.fill(0);
 }
 
-function deriveKey(masterPassword, saltB64) {
-  return crypto.scryptSync(masterPassword, Buffer.from(saltB64, 'base64'), 32, SCRYPT_OPTS);
+function deriveKey(masterPassword, saltB64, opts) {
+  return crypto.scryptSync(masterPassword, Buffer.from(saltB64, 'base64'), 32, opts || SCRYPT_OPTS);
 }
 
 // Password strength rule (batch 3, the user's decision): a password
@@ -165,11 +169,55 @@ function resetVault(userDataDir, masterPassword) {
 function unlockVault(userDataDir, masterPassword) {
   const data = readVault(userDataDir);
   if (!data) throw new Error('No vault has been set up yet.');
-  const key = deriveKey(masterPassword, data.salt);
-  let check;
-  try { check = decryptWithKey(key, data.check); } catch (e) { throw new Error('Wrong master password.'); }
-  if (check !== CHECK_PLAINTEXT) throw new Error('Wrong master password.');
+  // Try the current N first, then the legacy N=16384 (vaults created
+  // before the N upgrade). A wrong password fails BOTH, so it still
+  // fails exactly as before — the two Ns are never told apart.
+  let key = deriveKey(masterPassword, data.salt);
+  let check = null;
+  try { check = decryptWithKey(key, data.check); } catch (e) { /* try legacy N */ }
+  let legacy = false;
+  if (check !== CHECK_PLAINTEXT) {
+    const legacyKey = deriveKey(masterPassword, data.salt, SCRYPT_OPTS_LEGACY);
+    try { check = decryptWithKey(legacyKey, data.check); } catch (e) { check = null; }
+    if (check === CHECK_PLAINTEXT) {
+      lockVault(key); // wipe the failed new-N attempt before switching
+      key = legacyKey;
+      legacy = true;
+    } else {
+      lockVault(legacyKey);
+    }
+  }
+  if (check !== CHECK_PLAINTEXT) { lockVault(key); throw new Error('Wrong master password.'); }
+  if (legacy) {
+    // Migrate the vault to the new N: re-encrypt the check, every
+    // job password and every secret under a key derived at N=32768
+    // (same master password, same salt), so the next unlock uses
+    // the new N. A migration failure leaves the vault file untouched
+    // and the legacy key still unlocks it this session; migration
+    // is retried on the next unlock.
+    try { key = migrateVaultToCurrentN(userDataDir, data, key, masterPassword); }
+    catch (e) { /* keep the legacy key for this session */ }
+  }
   return key;
+}
+
+// Re-encrypt a legacy-N vault under a key derived at the current N.
+// Returns the new key; the old key's bytes are wiped. Throws BEFORE
+// writing anything when an entry cannot be decrypted, so the vault
+// file is never left half-migrated.
+function migrateVaultToCurrentN(userDataDir, data, oldKey, masterPassword) {
+  const newKey = deriveKey(masterPassword, data.salt);
+  const jobs = {};
+  for (const jobId of Object.keys(data.jobs)) {
+    jobs[jobId] = encryptWithKey(newKey, decryptWithKey(oldKey, data.jobs[jobId]));
+  }
+  const secrets = {};
+  for (const name of Object.keys(data.secrets || {})) {
+    secrets[name] = encryptWithKey(newKey, decryptWithKey(oldKey, data.secrets[name]));
+  }
+  writeVault(userDataDir, { version: 1, salt: data.salt, check: encryptWithKey(newKey, CHECK_PLAINTEXT), jobs: jobs, secrets: secrets });
+  lockVault(oldKey);
+  return newKey;
 }
 
 function storeJobPassword(userDataDir, key, jobId, jobPassword) {

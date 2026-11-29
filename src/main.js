@@ -1707,7 +1707,11 @@ ipcMain.handle('backup-run-full', async (event, jobConfig) => {
   {
     const src = await driveResolver.resolvePathAsync(jobPathValue(jobConfig.source), jobConfig.sourceDriveMatch || jobConfig.sourceVolumeLabel || null);
     const dst = await driveResolver.resolvePathAsync(jobPathValue(jobConfig.destination), jobConfig.destinationDriveMatch || jobConfig.destinationVolumeLabel || null);
-    const missing = !src.found ? { which: 'source', res: src } : (!dst.found ? { which: 'destination', res: dst } : null);
+    // A missing DESTINATION blocks the run only when its drive is
+    // provably absent: a destination folder that does not exist yet
+    // is created by the engine, so reporting "drive not found" for
+    // it was wrong (same rule as job-run-backup / the scheduler).
+    const missing = !src.found ? { which: 'source', res: src } : ((!dst.found && dst.drivePresent === false) ? { which: 'destination', res: dst } : null);
     if (missing) {
       const errText = `${missing.which === 'source' ? 'Source' : 'Destination'} drive not found: ${missing.res.path}` +
         (missing.res.label ? ` (volume "${missing.res.label}")` : '') + ' — plug the disk back in and run again.';
@@ -1826,7 +1830,11 @@ ipcMain.handle('backup-run-incremental', async (event, jobConfig) => {
   {
     const src = await driveResolver.resolvePathAsync(jobPathValue(jobConfig.source), jobConfig.sourceDriveMatch || jobConfig.sourceVolumeLabel || null);
     const dst = await driveResolver.resolvePathAsync(jobPathValue(jobConfig.destination), jobConfig.destinationDriveMatch || jobConfig.destinationVolumeLabel || null);
-    const missing = !src.found ? { which: 'source', res: src } : (!dst.found ? { which: 'destination', res: dst } : null);
+    // A missing DESTINATION blocks the run only when its drive is
+    // provably absent: a destination folder that does not exist yet
+    // is created by the engine, so reporting "drive not found" for
+    // it was wrong (same rule as job-run-backup / the scheduler).
+    const missing = !src.found ? { which: 'source', res: src } : ((!dst.found && dst.drivePresent === false) ? { which: 'destination', res: dst } : null);
     if (missing) {
       const errText = `${missing.which === 'source' ? 'Source' : 'Destination'} drive not found: ${missing.res.path}` +
         (missing.res.label ? ` (volume "${missing.res.label}")` : '') + ' — plug the disk back in and run again.';
