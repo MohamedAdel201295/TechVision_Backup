@@ -9,6 +9,7 @@ const path = require('path');
 const fs = require('fs');
 const https = require('https');
 const { BackupEngine, JobConfig, BackupResult } = require('./techvision-core.js');
+const { createVssProvider } = require('./vss.js');
 const { RestoreEngine } = require('./restore.js');
 const mailer = require('./mailer.js');
 const vault = require('./vault.js');
@@ -889,6 +890,7 @@ function normalizeJobObject(job, defaultType = 'full') {
     destinationDriveMatch: job.destinationDriveMatch || null,
     waitingForDrive: job.waitingForDrive || null,
     encryptionEnabled: job.encryptionEnabled === true,
+    zipPasswordEnabled: job.zipPasswordEnabled === true,
     verify: job.verify,
     options: job.options || {},
     lastScheduledRun: job.lastScheduledRun || null,
@@ -1762,6 +1764,11 @@ async function executeScheduledBackup(job, resolved) {
     const engine = new BackupEngine(jobConfig);
     activeEngines.set(jobId, engine);
     engine.logger = true;
+    // VSS (2026-11-29): a scheduled run must never pop a UAC prompt
+    // while the user is away, so interactive:false — the shadow copy
+    // is created only when the app itself already runs elevated;
+    // otherwise locked files are skipped, as before.
+    engine.vssProvider = createVssProvider({ interactive: false });
     const result = useIncremental ? await engine.run_incremental_backup() : await engine.run_full_backup();
     const jobRecord = {
       id: jobId, name: job.name, type: useIncremental ? 'incremental' : 'full',
@@ -1975,6 +1982,10 @@ function startScheduler() {
 async function runManualBackup(event, jobConfig, jobName, type) {
   const isIncremental = type === 'incremental';
   const engine = new BackupEngine(jobConfig);
+  // VSS (2026-11-29): a manual run may ask once for administrator
+  // rights (one UAC prompt) when a locked file is actually found;
+  // with no locked files VSS costs nothing — no snapshot, no prompt.
+  engine.vssProvider = createVssProvider({ interactive: true });
 
   // Real progress for the window that started the run: the renderer
   // used to fake the bar (raced to 92% and froze). The engine now
@@ -5065,6 +5076,9 @@ async function runManualJobBackup(job, backupConfig, runType) {
   try {
     const engine = new BackupEngine(backupConfig);
     activeEngines.set(runJobId, engine);
+    // VSS (2026-11-29): manual Run Now — one UAC prompt at most, and
+    // only when a locked file is actually found (see runManualBackup).
+    engine.vssProvider = createVssProvider({ interactive: true });
     // Scheduled runs never reported progress to the window, so a
     // running job showed no % anywhere. Broadcast the engine's
     // progress with the job id (dictation #2) — the Jobs details

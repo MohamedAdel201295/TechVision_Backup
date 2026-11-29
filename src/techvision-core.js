@@ -214,10 +214,15 @@ class JobConfig {
 
 /**
  * Backup Result Class
- * 
- * NOTE: VSS (Volume Shadow Copy) is NOT implemented.
- * Locked files will be skipped with error code SKIPPED-LOCKED.
- * Full VSS support via vssadmin/PowerShell is a later phase.
+ *
+ * VSS (Volume Shadow Copy) IS implemented (2026-11-29): when a file
+ * is locked, the engine retries it from a shadow copy of its volume
+ * (see src/vss.js). When VSS cannot run — not Windows, not elevated
+ * on a scheduled run, UAC declined, any VSS error — the run falls
+ * back to the old behaviour and the file is skipped with
+ * SKIPPED-LOCKED. vss_files_copied counts the files the shadow copy
+ * saved; vss_status says whether VSS was used, unneeded, or fell
+ * back (with the reason).
  */
 class BackupResult extends EventEmitter {
   constructor() {
@@ -235,6 +240,9 @@ class BackupResult extends EventEmitter {
     this.log_file = '';
     this.error_messages = [];
     this.timestamp = new Date().toISOString();
+    this.vss_files_copied = 0;   // locked files copied via a shadow copy
+    this.vss_snapshot_seconds = 0; // time spent creating shadow copies
+    this.vss_status = '';        // 'used' | 'not-needed' | 'fallback: <reason>'
   }
 }
 
@@ -352,6 +360,21 @@ class BackupEngine {
     this._activeArchive = null;
     this._activeOutput = null;
     this._activeTvb = null;
+    // VSS (2026-11-29): the shadow-copy provider, set by main.js
+    // (createVssProvider({ interactive })) — null in tests / when
+    // the caller does not wire one in, which means "VSS off, skip
+    // locked files as before". The engine never creates a provider
+    // itself: main.js decides interactive vs. scheduled.
+    this.vssProvider = null;
+    // Per-run VSS bookkeeping (reset by each run method before the
+    // file loop): files rescued from a shadow copy, seconds spent
+    // creating snapshots, and whether the fallback reason was
+    // already logged once (the provider's reason must not spam the
+    // log once per locked file).
+    this._vssFilesCopied = 0;
+    this._vssSnapshotSeconds = 0;
+    this._vssFallbackLogged = false;
+    this._vssVolumesLogged = new Set();
     const destPath = (this.jobConfig.destination && this.jobConfig.destination.path) || '';
     this.logsDir = destPath ? path.join(destPath, 'logs') : './logs';
     this.backupDir = destPath || './backup';
@@ -434,6 +457,107 @@ class BackupEngine {
     try {
       this.onProgress({ pct: p, phase, currentFile: currentFile || '', filesDone, filesTotal, bytesDone, bytesTotal });
     } catch (e) { /* progress is best-effort */ }
+  }
+
+  /**
+   * VSS helpers (2026-11-29, Backup review item 5).
+   *
+   * The engine is lazy about shadow copies: a snapshot is created
+   * only when a file is actually found locked, and only for that
+   * file's volume (the provider caches one snapshot per volume for
+   * the run). A run with no locked files never touches VSS at all —
+   * that is what keeps Mohamed's 11.2 GB / 2:16 baseline intact.
+   * _vssSnapshotFor() returns { path, root, volume } for the file
+   * inside the snapshot, or null when VSS cannot help — the caller
+   * then falls back to skipping the file, exactly as before.
+   * _releaseVss() deletes every snapshot created in this run and
+   * fills in the result's VSS fields; it runs from the run methods'
+   * `finally`, so cleanup happens on success, failure, and cancel.
+   */
+  _isLockedError(err) {
+    return !!err && (err.code === 'EACCES' || err.code === 'EPERM' || err.code === 'EBUSY');
+  }
+
+  _resetVssRunState() {
+    this._vssFilesCopied = 0;
+    this._vssSnapshotSeconds = 0;
+    this._vssFallbackLogged = false;
+    this._vssVolumesLogged = new Set();
+  }
+
+  async _vssSnapshotFor(livePath) {
+    const provider = this.vssProvider;
+    if (!provider || typeof provider.snapshotPathFor !== 'function') return null;
+    const t0 = Date.now();
+    let snap = null;
+    try { snap = await provider.snapshotPathFor(livePath); } catch (e) { snap = null; }
+    if (!snap) {
+      // One plain line per run, not one per locked file: the reason
+      // (not Windows / not elevated / UAC declined / VSS error) is
+      // the same for every file in the run.
+      if (!this._vssFallbackLogged) {
+        this._vssFallbackLogged = true;
+        const why = (provider.lastError || 'VSS is unavailable.').replace(/\.?\s*$/, '');
+        this.log('warn', `VSS unavailable: ${why}. Locked files will be skipped (today's behaviour).`);
+      }
+      return null;
+    }
+    const secs = (Date.now() - t0) / 1000;
+    this._vssSnapshotSeconds += secs;
+    if (typeof provider.snapshotSeconds === 'number') this._vssSnapshotSeconds = provider.snapshotSeconds;
+    if (!this._vssVolumesLogged.has(snap.volume)) {
+      this._vssVolumesLogged.add(snap.volume);
+      this.log('info', `VSS: shadow copy ready for volume ${snap.volume} — locked files will be read from the snapshot.`);
+    }
+    return snap;
+  }
+
+  // Point one locked file's read at its snapshot copy. `state` is
+  // the loop's mutable per-file state ({ readPath, readBase, stats,
+  // vssRetried }); returns true when the retry may proceed. The
+  // snapshot's own stat replaces the live stat, so the size/mtime
+  // recorded in the ZIP / .tvb index describe the bytes that were
+  // actually read — a locked file that is still growing (a mailbox,
+  // a database) can otherwise disagree with its live stat.
+  async _applyVssRetry(livePath, state) {
+    const snap = await this._vssSnapshotFor(livePath);
+    if (!snap) return false;
+    state.readPath = snap.path;
+    // readBase must follow the file INTO the snapshot: it is the
+    // snapshot's copy of the source folder, not the snapshot root
+    // itself — the root is the whole volume, so using it made plain
+    // copies land under <volume-relative-path>/... instead of the
+    // source-relative path (found by the CDP end-to-end trial:
+    // sub/locked.bin landed at plain/src/sub/locked.bin). The
+    // provider maps any live path on the volume into the snapshot;
+    // fall back to the snapshot root for providers without the
+    // mapping (none shipped — every provider offers mapPath).
+    state.readBase = (typeof snap.mapPath === 'function') ? snap.mapPath(state.readBase) : snap.root;
+    state.vssRetried = true;
+    try { const s = fs.statSync(snap.path); if (s) state.stats = s; } catch (e) {}
+    return true;
+  }
+
+  async _releaseVss(result) {
+    if (result) {
+      result.vss_files_copied = this._vssFilesCopied;
+      result.vss_snapshot_seconds = Math.round(this._vssSnapshotSeconds * 100) / 100;
+      if (this._vssFilesCopied > 0) result.vss_status = 'used';
+      else if (this._vssFallbackLogged) result.vss_status = 'fallback: ' + (this.vssProvider && this.vssProvider.lastError ? this.vssProvider.lastError : 'VSS unavailable.');
+      else result.vss_status = 'not-needed';
+    }
+    const provider = this.vssProvider;
+    if (!provider || typeof provider.releaseAll !== 'function') return;
+    try {
+      const rel = await provider.releaseAll();
+      if (provider.snapshotsCreated > 0) {
+        if (rel.released > 0) this.log('info', `VSS: ${rel.released} shadow copy(ies) deleted at end of run.`);
+        if (rel.pending > 0) this.log('warn', `VSS: ${rel.pending} shadow-copy deletion(s) unconfirmed — the helper deletes them when it notices the run ended.`);
+        if (rel.errors && rel.errors.length) for (const e of rel.errors) this.log('warn', 'VSS cleanup: ' + e);
+      }
+    } catch (e) {
+      this.log('warn', `VSS cleanup failed: ${e.message} — the helper still deletes its shadow copies when it notices the app process ended.`);
+    }
   }
 
   /**
@@ -618,6 +742,8 @@ class BackupEngine {
       // stop during finalize ends the run at once. The flag itself
       // starts false in the constructor (one engine per run).
       this._cancelWait = new Promise((resolve) => { this._cancelResolve = resolve; });
+      // VSS: fresh per-run counters (files rescued, snapshot seconds).
+      this._resetVssRunState();
       // Real progress: one metric — bytes actually read from the
       // source (plus bytes of skipped files) over total source bytes,
       // 0→99%. The old renderer-side fake bar raced to 92% and froze
@@ -758,185 +884,232 @@ class BackupEngine {
       // run — the state file is built from this, and only this.
       const backedUpInfo = new Map();
 
+      fullFileLoop:
       for (const file of files) {
         let stats = null;
         try { stats = fs.statSync(file); } catch (e) {}
         const fileSize = stats ? stats.size : 0;
         let fileCounted = 0;
-        try {
-          // Stop requested (between files): end the run now — the
-          // outer catch deletes the partial artifact and records
-          // the run as cancelled.
-          if (this._cancelRequested) throw new BackupCancelled();
-          const relativePath = path.relative(sourceBase, file).replace(/\\/g, '/');
-          currentFileName = relativePath;
-
-          if (this.jobConfig.shouldExclude(file)) {
-            this.log('debug', `Excluded: ${relativePath}`);
-            result.files_skipped++;
-            markSkipped(fileSize, relativePath, 0);
-            continue;
-          }
-
-          if (!this.jobConfig.shouldInclude(file)) {
-            result.files_skipped++;
-            markSkipped(fileSize, relativePath, 0);
-            continue;
-          }
-
-          // Check if file is locked (VSS not implemented - skip locked files)
+        // VSS (2026-11-29): the path actually read this iteration.
+        // Normally the live file; when this file turns out locked,
+        // the retry below points it at the same file inside the
+        // volume's shadow copy, and readBase follows it (plain
+        // copies compute the relative path from the base, so both
+        // must move together). stats is the stat of the path
+        // actually read — refreshed from the snapshot on retry, so
+        // the size/mtime in the ZIP / .tvb index describe the bytes
+        // that were really copied.
+        const vss = { readPath: file, readBase: sourceBase, stats: stats, vssRetried: false };
+        // One retry, from the shadow copy, for a file that turns out
+        // locked. The `continue`s inside the body are all labelled
+        // fullFileLoop (they leave the whole file, not just this attempt);
+        // a bare `continue` retries the attempt.
+        while (true) {
           try {
-            // Try to access the file - will throw EACCES if locked
-            fs.accessSync(file, fs.constants.R_OK);
-          } catch (e) {
-            if (e.code === 'EACCES' || e.code === 'EPERM') {
-              // File is locked or permission denied - skip as SKIPPED-LOCKED
+            // Stop requested (between files): end the run now — the
+            // outer catch deletes the partial artifact and records
+            // the run as cancelled.
+            if (this._cancelRequested) throw new BackupCancelled();
+            const relativePath = path.relative(sourceBase, file).replace(/\\/g, '/');
+            currentFileName = relativePath;
+
+            if (this.jobConfig.shouldExclude(file)) {
+              this.log('debug', `Excluded: ${relativePath}`);
+              result.files_skipped++;
+              markSkipped(fileSize, relativePath, 0);
+              continue fullFileLoop;
+            }
+
+            if (!this.jobConfig.shouldInclude(file)) {
+              result.files_skipped++;
+              markSkipped(fileSize, relativePath, 0);
+              continue fullFileLoop;
+            }
+
+            // Locked-file probe: accessSync fails for a file the OS
+            // will not let us open. On the FIRST sight of a lock, try
+            // the volume's shadow copy instead of skipping (the retry
+            // re-runs this probe against the snapshot path, so a
+            // snapshot that cannot be read either still ends in the
+            // skip below). NOTE: on Windows access() checks
+            // permissions, not the share lock, so a file locked by
+            // another process often passes this probe and fails at the
+            // read instead — the per-file catch below retries those
+            // the same way.
+            try {
+              fs.accessSync(vss.readPath, fs.constants.R_OK);
+            } catch (e) {
+              if (this._isLockedError(e) && !vss.vssRetried) {
+                // First sight of this lock: try the shadow copy.
+                if (await this._applyVssRetry(file, vss)) continue;
+              }
+              if (this._isLockedError(e)) {
+                result.locked_files_skipped++;
+                result.files_skipped++;
+                this.log('warn', `[SKIPPED-LOCKED] ${relativePath}: ${e.code} — VSS unavailable, or the file is unreadable even from the shadow copy`);
+                result.error_messages.push(`SKIPPED-LOCKED: ${relativePath}: ${e.code}`);
+                markSkipped(fileSize, relativePath, 0);
+                continue fullFileLoop;
+              }
+            }
+
+            // A file that vanished after collection must not fail the
+            // whole run: archive.file() used to warn and skip it, so do
+            // the same here instead of appending a broken stream.
+            if (!stats) {
+              result.files_failed++;
+              result.error_messages.push(`Failed to backup ${file}: file disappeared before it could be read`);
+              this.log('error', `Failed to backup ${file}: file disappeared before it could be read`);
+              markSkipped(0, relativePath, 0);
+              continue fullFileLoop;
+            }
+
+            // The state must record the hash of the bytes that actually
+            // went into the backup — not a separate pre-read. A file
+            // edited mid-run used to get the pre-read hash in the state
+            // while the archive held different bytes (and the next
+            // incremental then trusted the wrong hash). So the hash is
+            // computed from the same stream that feeds the archive /
+            // the plain copy: for a plain copy it is final as soon as
+            // the copy finishes; for a ZIP it resolves when the stream
+            // has been fully consumed (after finalize, below).
+            // The state records the LIVE path: the snapshot path is
+            // gone once the run releases the shadow copy, so a state
+            // entry pointing at it would name a file that no longer
+            // exists. Size/mtime/hash still describe the snapshot
+            // bytes that were actually copied.
+            const fileInfo = { path: file, size: vss.stats.size, mtime: vss.stats.mtimeMs, hash: null };
+            const hashState = { hash: null };
+
+            // File is readable: copy it as-is, add it to the ZIP, or
+            // encrypt it into the .tvb
+            if (plainCopy) {
+              const copied = await this._copyPlainFile(vss.readPath, vss.readBase, copyDir, (n) => {
+                bytesDone += n;
+                fileCounted += n;
+                emitLive(relativePath);
+              });
+              // The plain copy finished here: its hash IS the hash of
+              // the backed-up bytes.
+              fileInfo.hash = copied.hash;
+              fileInfo.size = copied.size;
+            } else if (useTvb && !useLayered) {
+              // Encrypted backup: the TVB writer streams the file
+              // (hash tee -> deflate? -> cipher -> .tvb) and returns
+              // the hash of the original bytes for the state file —
+              // final as soon as the file is written, like a plain
+              // copy. A source error fails ONE file (the writer
+              // accounts for the partial entry so the container stays
+              // valid); an output error (disk full) fails the whole
+              // run (see the per-file catch). A layered backup does
+              // NOT take this branch — its files go into the ZIP
+              // (the else below), which streams into the .tvb.
+              const added = await tvbWriter.addFile(relativePath, vss.readPath, vss.stats, (n) => {
+                bytesDone += n;
+                fileCounted += n;
+                emitLive(relativePath);
+              });
+              hashState.hash = added.hash;
+              fileInfo.hash = added.hash;
+            } else {
+              // Counted read stream: archiver reads the file through it
+              // while compressing, so the bytes that flow ARE the real
+              // work. The stream passes through a hashing Transform so
+              // the hash is of the exact bytes archiver received
+              // (pipe() applies backpressure, so a huge file cannot
+              // grow the buffer unboundedly).
+              const hash = crypto.createHash('sha256');
+              const tee = new Transform({
+                transform(chunk, encoding, callback) {
+                  hash.update(chunk);
+                  bytesDone += chunk.length;
+                  fileCounted += chunk.length;
+                  emitLive(relativePath);
+                  callback(null, chunk);
+                },
+                flush(callback) { hashState.hash = hash.digest('hex'); callback(); }
+              });
+              const rs = fs.createReadStream(vss.readPath);
+              // Stop support: requestCancel() destroys this stream, so
+              // a stop while the gate waits settles it at once.
+              this._activeStreams = { rs: rs, tee: null };
+              // Gate: wait until the stream has its first chunk (or EOF)
+              // BEFORE handing it to archiver. A file that fails to open
+              // or read at all (deleted mid-run, transient error) is then
+              // caught by the per-file catch below and counted as one
+              // failed file — instead of stalling archiver's queue and
+              // failing the whole run. The gate's error listener must
+              // CAPTURE the error into gateError (not just reject the
+              // gate promise): the stream fills its buffer synchronously
+              // after the first chunk, so an error can fire before the
+              // await continuation runs — a bare once('error', reject)
+              // would swallow it and the run would hang in finalize on
+              // the stalled stream.
+              let gateError = null;
+              const onGateError = (err) => { if (!gateError) gateError = err; };
+              rs.on('error', onGateError);
+              await new Promise((resolve) => {
+                rs.once('readable', resolve);
+                rs.once('error', resolve);
+                rs.once('end', resolve);
+              });
+              rs.removeListener('error', onGateError);
+              if (gateError) throw gateError;
+              // A stream error needs its own listener (otherwise it is
+              // an uncaught exception) and it must fail the run: see
+              // onStreamError — archiver alone never reports it.
+              rs.on('error', onStreamError);
+              tee.on('error', onStreamError);
+              rs.pipe(tee);
+              this._activeStreams = { rs: rs, tee: tee };
+              archive.append(tee, { name: relativePath, stats: vss.stats });
+              // From here the stream belongs to archiver (a stop aborts
+              // the archive instead of destroying the stream).
+              this._activeStreams = null;
+            }
+            backedUpInfo.set(relativePath, { info: fileInfo, hashState: hashState });
+            result.files_backed_up++;
+            result.total_bytes += fileSize;
+            this.log('info', `Backed up: ${relativePath}`);
+            filesSeen++;
+            if (vss.vssRetried) { this._vssFilesCopied++; this.log('info', `VSS: copied ${relativePath} from the shadow copy`); }
+            break; // file done — leave the retry loop
+          } catch (err) {
+            // A stop turns into a cancelled run, not a failed file:
+            // rethrow so the outer catch handles the cleanup.
+            if (this._cancelRequested || (err && err.code === 'BACKUP_CANCELLED')) throw new BackupCancelled();
+            // An output error (disk full, dead drive) fails the whole
+            // run — it is not one failed file.
+            if (err && err.code === 'TVB_OUTPUT_FAILED') throw err;
+            // A file that fails on the actual read (locked between the
+            // probe and the read, deleted mid-run, I/O error) is a
+            // locked skip when the OS says so, a failure otherwise —
+            // never a silent success. The lock case gets one retry
+            // from the volume's shadow copy first (the probe above
+            // does not always see a Windows share lock); bytes
+            // already counted for the failed attempt are taken back
+            // so the progress bar is not double-charged.
+            if (this._isLockedError(err) && !vss.vssRetried) {
+              if (await this._applyVssRetry(file, vss)) {
+                bytesDone = Math.max(0, bytesDone - fileCounted);
+                fileCounted = 0;
+                continue; // retry the attempt from the snapshot
+              }
+            }
+            if (this._isLockedError(err)) {
               result.locked_files_skipped++;
               result.files_skipped++;
-              this.log('warn', `[SKIPPED-LOCKED] ${relativePath}: ${e.code} - VSS deferred, use vssadmin for locked files`);
-              result.error_messages.push(`SKIPPED-LOCKED: ${relativePath}: ${e.code}`);
-              markSkipped(fileSize, relativePath, 0);
-              continue;
+              this.log('warn', `[SKIPPED-LOCKED] ${file}: ${err.code} — VSS unavailable, or the file is unreadable even from the shadow copy`);
+              result.error_messages.push(`SKIPPED-LOCKED: ${file}: ${err.code}`);
+            } else {
+              result.files_failed++;
+              result.error_messages.push(`Failed to backup ${file}: ${err.message}`);
+              this.log('error', `Failed to backup ${file}: ${err.message}`);
             }
+            markSkipped(fileSize, file, fileCounted);
+            break; // handled — leave the retry loop
           }
-
-          // A file that vanished after collection must not fail the
-          // whole run: archive.file() used to warn and skip it, so do
-          // the same here instead of appending a broken stream.
-          if (!stats) {
-            result.files_failed++;
-            result.error_messages.push(`Failed to backup ${file}: file disappeared before it could be read`);
-            this.log('error', `Failed to backup ${file}: file disappeared before it could be read`);
-            markSkipped(0, relativePath, 0);
-            continue;
-          }
-
-          // The state must record the hash of the bytes that actually
-          // went into the backup — not a separate pre-read. A file
-          // edited mid-run used to get the pre-read hash in the state
-          // while the archive held different bytes (and the next
-          // incremental then trusted the wrong hash). So the hash is
-          // computed from the same stream that feeds the archive /
-          // the plain copy: for a plain copy it is final as soon as
-          // the copy finishes; for a ZIP it resolves when the stream
-          // has been fully consumed (after finalize, below).
-          const fileInfo = { path: file, size: stats.size, mtime: stats.mtimeMs, hash: null };
-          const hashState = { hash: null };
-
-          // File is readable: copy it as-is, add it to the ZIP, or
-          // encrypt it into the .tvb
-          if (plainCopy) {
-            const copied = await this._copyPlainFile(file, sourceBase, copyDir, (n) => {
-              bytesDone += n;
-              fileCounted += n;
-              emitLive(relativePath);
-            });
-            // The plain copy finished here: its hash IS the hash of
-            // the backed-up bytes.
-            fileInfo.hash = copied.hash;
-            fileInfo.size = copied.size;
-          } else if (useTvb && !useLayered) {
-            // Encrypted backup: the TVB writer streams the file
-            // (hash tee -> deflate? -> cipher -> .tvb) and returns
-            // the hash of the original bytes for the state file —
-            // final as soon as the file is written, like a plain
-            // copy. A source error fails ONE file (the writer
-            // accounts for the partial entry so the container stays
-            // valid); an output error (disk full) fails the whole
-            // run (see the per-file catch). A layered backup does
-            // NOT take this branch — its files go into the ZIP
-            // (the else below), which streams into the .tvb.
-            const added = await tvbWriter.addFile(relativePath, file, stats, (n) => {
-              bytesDone += n;
-              fileCounted += n;
-              emitLive(relativePath);
-            });
-            hashState.hash = added.hash;
-            fileInfo.hash = added.hash;
-          } else {
-            // Counted read stream: archiver reads the file through it
-            // while compressing, so the bytes that flow ARE the real
-            // work. The stream passes through a hashing Transform so
-            // the hash is of the exact bytes archiver received
-            // (pipe() applies backpressure, so a huge file cannot
-            // grow the buffer unboundedly).
-            const hash = crypto.createHash('sha256');
-            const tee = new Transform({
-              transform(chunk, encoding, callback) {
-                hash.update(chunk);
-                bytesDone += chunk.length;
-                fileCounted += chunk.length;
-                emitLive(relativePath);
-                callback(null, chunk);
-              },
-              flush(callback) { hashState.hash = hash.digest('hex'); callback(); }
-            });
-            const rs = fs.createReadStream(file);
-            // Stop support: requestCancel() destroys this stream, so
-            // a stop while the gate waits settles it at once.
-            this._activeStreams = { rs: rs, tee: null };
-            // Gate: wait until the stream has its first chunk (or EOF)
-            // BEFORE handing it to archiver. A file that fails to open
-            // or read at all (deleted mid-run, transient error) is then
-            // caught by the per-file catch below and counted as one
-            // failed file — instead of stalling archiver's queue and
-            // failing the whole run. The gate's error listener must
-            // CAPTURE the error into gateError (not just reject the
-            // gate promise): the stream fills its buffer synchronously
-            // after the first chunk, so an error can fire before the
-            // await continuation runs — a bare once('error', reject)
-            // would swallow it and the run would hang in finalize on
-            // the stalled stream.
-            let gateError = null;
-            const onGateError = (err) => { if (!gateError) gateError = err; };
-            rs.on('error', onGateError);
-            await new Promise((resolve) => {
-              rs.once('readable', resolve);
-              rs.once('error', resolve);
-              rs.once('end', resolve);
-            });
-            rs.removeListener('error', onGateError);
-            if (gateError) throw gateError;
-            // A stream error needs its own listener (otherwise it is
-            // an uncaught exception) and it must fail the run: see
-            // onStreamError — archiver alone never reports it.
-            rs.on('error', onStreamError);
-            tee.on('error', onStreamError);
-            rs.pipe(tee);
-            this._activeStreams = { rs: rs, tee: tee };
-            archive.append(tee, { name: relativePath, stats });
-            // From here the stream belongs to archiver (a stop aborts
-            // the archive instead of destroying the stream).
-            this._activeStreams = null;
-          }
-          backedUpInfo.set(relativePath, { info: fileInfo, hashState: hashState });
-          result.files_backed_up++;
-          result.total_bytes += fileSize;
-          this.log('info', `Backed up: ${relativePath}`);
-          filesSeen++;
-        } catch (err) {
-          // A stop turns into a cancelled run, not a failed file:
-          // rethrow so the outer catch handles the cleanup.
-          if (this._cancelRequested || (err && err.code === 'BACKUP_CANCELLED')) throw new BackupCancelled();
-          // An output error (disk full, dead drive) fails the whole
-          // run — it is not one failed file.
-          if (err && err.code === 'TVB_OUTPUT_FAILED') throw err;
-          // A file that fails on the actual read (locked between the
-          // probe and the read, deleted mid-run, I/O error) is a
-          // locked skip when the OS says so, a failure otherwise —
-          // never a silent success.
-          if (err && (err.code === 'EACCES' || err.code === 'EPERM' || err.code === 'EBUSY')) {
-            result.locked_files_skipped++;
-            result.files_skipped++;
-            this.log('warn', `[SKIPPED-LOCKED] ${file}: ${err.code} - VSS deferred`);
-            result.error_messages.push(`SKIPPED-LOCKED: ${file}: ${err.code}`);
-          } else {
-            result.files_failed++;
-            result.error_messages.push(`Failed to backup ${file}: ${err.message}`);
-            this.log('error', `Failed to backup ${file}: ${err.message}`);
-          }
-          markSkipped(fileSize, file, fileCounted);
-        }
+        } // end while (true) — VSS retry loop
       }
 
       if (useLayered) {
@@ -1016,9 +1189,15 @@ class BackupEngine {
         // the backup. If a hash somehow never resolved (a stream
         // that never flushed), fall back to one fresh read rather
         // than recording a null hash the next incremental would
-        // misread as "unchanged".
+        // misread as "unchanged". A plain copy / .tvb entry already
+        // carries its hash in info.hash (set when the copy/add
+        // finished) — re-hashing it here would read the LIVE file
+        // again, which fails outright for a locked file that was
+        // copied from the shadow copy (EACCES after the copy loop
+        // fails the whole run). Only re-hash when NO hash was
+        // recorded anywhere.
         if (entry.hashState.hash) entry.info.hash = entry.hashState.hash;
-        else entry.info.hash = await this.calculateHash(entry.info.path);
+        else if (!entry.info.hash) entry.info.hash = await this.calculateHash(entry.info.path);
         backupState.state[relativePath] = entry.info;
       }
       backupState.save();
@@ -1087,6 +1266,11 @@ class BackupEngine {
       this._activeOutput = null;
       this._activeTvb = null;
       this._activeStreams = null;
+      // VSS: delete every shadow copy this run created — success,
+      // failure, or cancel (releaseAll is idempotent when no
+      // snapshot was created). Runs before _writeLog, so the log
+      // file carries the final VSS status.
+      await this._releaseVss(result);
     }
 
     this._writeLog(logFile, result);
@@ -1177,6 +1361,8 @@ class BackupEngine {
       // Stop support: a waiter the finalize race listens on (see the
       // full backup — the flag itself starts false in the constructor).
       this._cancelWait = new Promise((resolve) => { this._cancelResolve = resolve; });
+      // VSS: fresh per-run counters (files rescued, snapshot seconds).
+      this._resetVssRunState();
       // Get previous state
       const prevState = backupState.state;
 
@@ -1274,189 +1460,269 @@ class BackupEngine {
         emitLive(name);
       };
 
+      incFileLoop:
       for (const file of currentFiles) {
         let stats = null;
         try { stats = fs.statSync(file); } catch (e) {}
         const fileSize = stats ? stats.size : 0;
         let fileCounted = 0;
-        try {
-          // Stop requested (between files): end the run now — the
-          // outer catch deletes the partial artifact and records
-          // the run as cancelled.
-          if (this._cancelRequested) throw new BackupCancelled();
-          const relativePath = path.relative(sourceBaseInc, file).replace(/\\/g, '/');
-          currentFileName = relativePath;
-
-          if (this.jobConfig.shouldExclude(file)) {
-            this.log('debug', `Excluded: ${relativePath}`);
-            result.files_skipped++;
-            markSkipped(fileSize, relativePath, 0);
-            continue;
-          }
-
-          if (!this.jobConfig.shouldInclude(file)) {
-            result.files_skipped++;
-            markSkipped(fileSize, relativePath, 0);
-            continue;
-          }
-
-          // Check if file is locked (VSS not implemented - skip locked files)
+        // VSS (2026-11-29): the path actually read this iteration.
+        // Normally the live file; when this file turns out locked,
+        // the retry below points it at the same file inside the
+        // volume's shadow copy, and readBase follows it (plain
+        // copies compute the relative path from the base, so both
+        // must move together). stats is the stat of the path
+        // actually read — refreshed from the snapshot on retry, so
+        // the size/mtime in the ZIP / .tvb index describe the bytes
+        // that were really copied.
+        const vss = { readPath: file, readBase: sourceBaseInc, stats: stats, vssRetried: false };
+        // One retry, from the shadow copy, for a file that turns out
+        // locked. The `continue`s inside the body are all labelled
+        // incFileLoop (they leave the whole file, not just this attempt);
+        // a bare `continue` retries the attempt.
+        while (true) {
           try {
-            fs.accessSync(file, fs.constants.R_OK);
-          } catch (e) {
-            if (e.code === 'EACCES' || e.code === 'EPERM') {
+            // Stop requested (between files): end the run now — the
+            // outer catch deletes the partial artifact and records
+            // the run as cancelled.
+            if (this._cancelRequested) throw new BackupCancelled();
+            const relativePath = path.relative(sourceBaseInc, file).replace(/\\/g, '/');
+            currentFileName = relativePath;
+
+            if (this.jobConfig.shouldExclude(file)) {
+              this.log('debug', `Excluded: ${relativePath}`);
+              result.files_skipped++;
+              markSkipped(fileSize, relativePath, 0);
+              continue incFileLoop;
+            }
+
+            if (!this.jobConfig.shouldInclude(file)) {
+              result.files_skipped++;
+              markSkipped(fileSize, relativePath, 0);
+              continue incFileLoop;
+            }
+
+            // Does this file need backing up? Size + mtime first (cheap):
+            // only when they match do we hash to confirm it is really
+            // unchanged. The old code hashed every file in full before
+            // even looking at size/mtime, so a changed 10 GB file was
+            // read twice for no reason.
+            const prevInfo = prevState[relativePath];
+            let currentInfo = null;
+            let needsBackup;
+            // mtime is stored as stats.mtimeMs (a number) by
+            // getFileInfo — comparing it with stats.mtime (a Date)
+            // is always false and would re-back up every file.
+            if (prevInfo && vss.stats && prevInfo.size === vss.stats.size && prevInfo.mtime === vss.stats.mtimeMs) {
+              // The hash confirms the file is really unchanged — but
+              // a LOCKED file cannot be hashed at all. Its size and
+              // mtime already match the last backup, so there is
+              // nothing to copy: treat it as unchanged WITHOUT
+              // spending a shadow copy on it. A snapshot just to
+              // confirm "still the same" would cost a snapshot — and
+              // on a manual run a UAC prompt — on every incremental
+              // that contains a locked file, and on a scheduled run
+              // (no UAC possible) the old code failed the whole run
+              // as incomplete for exactly this case. The residual
+              // risk is a file whose content changed with identical
+              // size AND identical mtime, which the hash would have
+              // caught; mtime has millisecond precision, so that
+              // needs deliberate tampering, not ordinary use.
+              let hashConfirmed = true;
+              try {
+                currentInfo = await this.getFileInfo(vss.readPath);
+              } catch (e) {
+                if (this._isLockedError(e)) {
+                  currentInfo = prevInfo;
+                  needsBackup = false;
+                  hashConfirmed = false;
+                } else throw e;
+              }
+              if (hashConfirmed) needsBackup = this._needsBackup(file, prevInfo, currentInfo);
+            } else {
+              needsBackup = true; // new file, or size/mtime changed
+            }
+
+            if (needsBackup) {
+              // A file that vanished after collection must not fail the
+              // whole run (same guard as full backups).
+              if (!stats) {
+                result.files_failed++;
+                result.error_messages.push(`Failed to backup ${file}: file disappeared before it could be read`);
+                this.log('error', `Failed to backup ${file}: file disappeared before it could be read`);
+                markSkipped(0, relativePath, 0);
+                // No state update: the next run retries it.
+                continue incFileLoop;
+              }
+              // Locked-file probe — AFTER the needsBackup decision:
+              // an unchanged file is never read at all (its hash was
+              // confirmed above, or it is a locked file whose
+              // size+mtime match — see there), so probing it first
+              // would spend a shadow copy — and on a manual run a
+              // UAC prompt — just to confirm "still the same". Only
+              // a file that actually needs copying is probed.
+              // accessSync fails for a file the OS will not let us
+              // open. On the FIRST sight of a lock, try the volume's
+              // shadow copy instead of skipping (the retry re-runs
+              // this probe against the snapshot path, so a snapshot
+              // that cannot be read either still ends in the skip
+              // below). NOTE: on Windows access() checks permissions,
+              // not the share lock, so a file locked by another
+              // process often passes this probe and fails at the read
+              // instead — the per-file catch below retries those the
+              // same way.
+              try {
+                fs.accessSync(vss.readPath, fs.constants.R_OK);
+              } catch (e) {
+                if (this._isLockedError(e) && !vss.vssRetried) {
+                  // First sight of this lock: try the shadow copy.
+                  if (await this._applyVssRetry(file, vss)) continue;
+                }
+                if (this._isLockedError(e)) {
+                  result.locked_files_skipped++;
+                  result.files_skipped++;
+                  this.log('warn', `[SKIPPED-LOCKED] ${relativePath}: ${e.code} — VSS unavailable, or the file is unreadable even from the shadow copy`);
+                  result.error_messages.push(`SKIPPED-LOCKED: ${relativePath}: ${e.code}`);
+                  markSkipped(fileSize, relativePath, 0);
+                  continue incFileLoop;
+                }
+              }
+              // The state must record the hash of the bytes that
+              // actually went into this backup (same rule as full
+              // backups): the plain-copy hash is final when the copy
+              // finishes; the ZIP hash resolves after finalize; the
+              // .tvb hash is final when addFile returns.
+              const incHashState = { hash: null };
+              if (plainCopyInc) {
+                const copied = await this._copyPlainFile(vss.readPath, vss.readBase, copyDirInc, (n) => {
+                  bytesDone += n;
+                  fileCounted += n;
+                  emitLive(relativePath);
+                });
+                currentInfo = { path: file, size: copied.size, mtime: vss.stats.mtimeMs, hash: copied.hash };
+                result.files_backed_up++;
+                result.total_bytes += fileSize;
+                filesNeedingBackup++;
+                this.log('info', `Incremental update: ${relativePath}`);
+                filesSeen++;
+              } else if (useTvbInc && !useLayeredInc) {
+                // See the full-backup loop: one streamed, encrypted
+                // entry; a source error fails one file, an output
+                // error fails the whole run. A layered backup does
+                // NOT take this branch — its files go into the ZIP
+                // (the else below), which streams into the .tvb.
+                const added = await tvbWriterInc.addFile(relativePath, vss.readPath, vss.stats, (n) => {
+                  bytesDone += n;
+                  fileCounted += n;
+                  emitLive(relativePath);
+                });
+                incHashState.hash = added.hash;
+                currentInfo = { path: file, size: vss.stats.size, mtime: vss.stats.mtimeMs, hash: added.hash };
+                result.files_backed_up++;
+                result.total_bytes += fileSize;
+                filesNeedingBackup++;
+                this.log('info', `Incremental update: ${relativePath}`);
+                filesSeen++;
+              } else {
+                const hash = crypto.createHash('sha256');
+                const tee = new Transform({
+                  transform(chunk, encoding, callback) {
+                    hash.update(chunk);
+                    bytesDone += chunk.length;
+                    fileCounted += chunk.length;
+                    emitLive(relativePath);
+                    callback(null, chunk);
+                  },
+                  flush(callback) { incHashState.hash = hash.digest('hex'); callback(); }
+                });
+                const rs = fs.createReadStream(vss.readPath);
+                // Stop support: requestCancel() destroys this stream,
+                // so a stop while the gate waits settles it at once.
+                this._activeStreams = { rs: rs, tee: null };
+                // Same gate as full backups: a file that fails to open
+                // or read at all is one failed file, not a failed run
+                // (the error is captured, never swallowed — see the
+                // full-backup gate comment).
+                let gateError = null;
+                const onGateError = (err) => { if (!gateError) gateError = err; };
+                rs.on('error', onGateError);
+                await new Promise((resolve) => {
+                  rs.once('readable', resolve);
+                  rs.once('error', resolve);
+                  rs.once('end', resolve);
+                });
+                rs.removeListener('error', onGateError);
+                if (gateError) throw gateError;
+                // See the full-backup loop: the stream error must fail
+                // the run through onStreamError, archiver never does.
+                rs.on('error', onStreamError);
+                tee.on('error', onStreamError);
+                rs.pipe(tee);
+                this._activeStreams = { rs: rs, tee: tee };
+                archive.append(tee, { name: relativePath, stats: vss.stats });
+                // From here the stream belongs to archiver (a stop aborts
+                // the archive instead of destroying the stream).
+                this._activeStreams = null;
+                // State records the LIVE path (see the full loop:
+                // the snapshot path is gone once the run ends).
+                currentInfo = { path: file, size: vss.stats.size, mtime: vss.stats.mtimeMs, hash: null };
+                result.files_backed_up++;
+                result.total_bytes += fileSize;
+                filesNeedingBackup++;
+                this.log('info', `Incremental update: ${relativePath}`);
+                filesSeen++;
+              }
+              if (currentInfo) {
+                backupState.set(file, currentInfo);
+                incBackedUp.set(relativePath, { info: currentInfo, hashState: incHashState });
+              }
+            } else {
+              result.files_skipped++;
+              this.log('debug', `Skipped (unchanged): ${relativePath}`);
+              markSkipped(fileSize, relativePath, 0);
+              // Unchanged: refresh the state entry with the (identical)
+              // info so the state stays in sync.
+              if (currentInfo) backupState.set(file, currentInfo);
+            }
+            // Count a file the shadow copy actually saved: a retry
+            // that ended unchanged read nothing from the snapshot, so
+            // it does not count.
+            if (vss.vssRetried && needsBackup) { this._vssFilesCopied++; this.log('info', `VSS: copied ${relativePath} from the shadow copy`); }
+            break; // file done — leave the retry loop
+          } catch (err) {
+            // A stop turns into a cancelled run, not a failed file:
+            // rethrow so the outer catch handles the cleanup.
+            if (this._cancelRequested || (err && err.code === 'BACKUP_CANCELLED')) throw new BackupCancelled();
+            // An output error (disk full, dead drive) fails the whole
+            // run — it is not one failed file (see the full backup).
+            if (err && err.code === 'TVB_OUTPUT_FAILED') throw err;
+            // A file that fails on the actual read (locked between the
+            // probe and the read, deleted mid-run, I/O error) gets one
+            // retry from the volume's shadow copy when the OS says it
+            // is locked (see the full backup — same rule); bytes
+            // already counted for the failed attempt are taken back
+            // so the progress bar is not double-charged.
+            if (this._isLockedError(err) && !vss.vssRetried) {
+              if (await this._applyVssRetry(file, vss)) {
+                bytesDone = Math.max(0, bytesDone - fileCounted);
+                fileCounted = 0;
+                continue; // retry the attempt from the snapshot
+              }
+            }
+            if (this._isLockedError(err)) {
               result.locked_files_skipped++;
               result.files_skipped++;
-              this.log('warn', `[SKIPPED-LOCKED] ${relativePath}: ${e.code} - VSS deferred`);
-              result.error_messages.push(`SKIPPED-LOCKED: ${relativePath}: ${e.code}`);
-              markSkipped(fileSize, relativePath, 0);
-              continue;
-            }
-          }
-
-          // Does this file need backing up? Size + mtime first (cheap):
-          // only when they match do we hash to confirm it is really
-          // unchanged. The old code hashed every file in full before
-          // even looking at size/mtime, so a changed 10 GB file was
-          // read twice for no reason.
-          const prevInfo = prevState[relativePath];
-          let currentInfo = null;
-          let needsBackup;
-          // mtime is stored as stats.mtimeMs (a number) by
-          // getFileInfo — comparing it with stats.mtime (a Date)
-          // is always false and would re-back up every file.
-          if (prevInfo && stats && prevInfo.size === stats.size && prevInfo.mtime === stats.mtimeMs) {
-            currentInfo = await this.getFileInfo(file);
-            needsBackup = this._needsBackup(file, prevInfo, currentInfo);
-          } else {
-            needsBackup = true; // new file, or size/mtime changed
-          }
-
-          if (needsBackup) {
-            // A file that vanished after collection must not fail the
-            // whole run (same guard as full backups).
-            if (!stats) {
-              result.files_failed++;
-              result.error_messages.push(`Failed to backup ${file}: file disappeared before it could be read`);
-              this.log('error', `Failed to backup ${file}: file disappeared before it could be read`);
-              markSkipped(0, relativePath, 0);
-              // No state update: the next run retries it.
-              continue;
-            }
-            // The state must record the hash of the bytes that
-            // actually went into this backup (same rule as full
-            // backups): the plain-copy hash is final when the copy
-            // finishes; the ZIP hash resolves after finalize; the
-            // .tvb hash is final when addFile returns.
-            const incHashState = { hash: null };
-            if (plainCopyInc) {
-              const copied = await this._copyPlainFile(file, sourceBaseInc, copyDirInc, (n) => {
-                bytesDone += n;
-                fileCounted += n;
-                emitLive(relativePath);
-              });
-              currentInfo = { path: file, size: copied.size, mtime: stats.mtimeMs, hash: copied.hash };
-              result.files_backed_up++;
-              result.total_bytes += fileSize;
-              filesNeedingBackup++;
-              this.log('info', `Incremental update: ${relativePath}`);
-              filesSeen++;
-            } else if (useTvbInc && !useLayeredInc) {
-              // See the full-backup loop: one streamed, encrypted
-              // entry; a source error fails one file, an output
-              // error fails the whole run. A layered backup does
-              // NOT take this branch — its files go into the ZIP
-              // (the else below), which streams into the .tvb.
-              const added = await tvbWriterInc.addFile(relativePath, file, stats, (n) => {
-                bytesDone += n;
-                fileCounted += n;
-                emitLive(relativePath);
-              });
-              incHashState.hash = added.hash;
-              currentInfo = { path: file, size: stats.size, mtime: stats.mtimeMs, hash: added.hash };
-              result.files_backed_up++;
-              result.total_bytes += fileSize;
-              filesNeedingBackup++;
-              this.log('info', `Incremental update: ${relativePath}`);
-              filesSeen++;
+              this.log('warn', `[SKIPPED-LOCKED] ${file}: ${err.code} — VSS unavailable, or the file is unreadable even from the shadow copy`);
+              result.error_messages.push(`SKIPPED-LOCKED: ${file}: ${err.code}`);
             } else {
-              const hash = crypto.createHash('sha256');
-              const tee = new Transform({
-                transform(chunk, encoding, callback) {
-                  hash.update(chunk);
-                  bytesDone += chunk.length;
-                  fileCounted += chunk.length;
-                  emitLive(relativePath);
-                  callback(null, chunk);
-                },
-                flush(callback) { incHashState.hash = hash.digest('hex'); callback(); }
-              });
-              const rs = fs.createReadStream(file);
-              // Stop support: requestCancel() destroys this stream,
-              // so a stop while the gate waits settles it at once.
-              this._activeStreams = { rs: rs, tee: null };
-              // Same gate as full backups: a file that fails to open
-              // or read at all is one failed file, not a failed run
-              // (the error is captured, never swallowed — see the
-              // full-backup gate comment).
-              let gateError = null;
-              const onGateError = (err) => { if (!gateError) gateError = err; };
-              rs.on('error', onGateError);
-              await new Promise((resolve) => {
-                rs.once('readable', resolve);
-                rs.once('error', resolve);
-                rs.once('end', resolve);
-              });
-              rs.removeListener('error', onGateError);
-              if (gateError) throw gateError;
-              // See the full-backup loop: the stream error must fail
-              // the run through onStreamError, archiver never does.
-              rs.on('error', onStreamError);
-              tee.on('error', onStreamError);
-              rs.pipe(tee);
-              this._activeStreams = { rs: rs, tee: tee };
-              archive.append(tee, { name: relativePath, stats });
-              // From here the stream belongs to archiver (a stop aborts
-              // the archive instead of destroying the stream).
-              this._activeStreams = null;
-              currentInfo = { path: file, size: stats.size, mtime: stats.mtimeMs, hash: null };
-              result.files_backed_up++;
-              result.total_bytes += fileSize;
-              filesNeedingBackup++;
-              this.log('info', `Incremental update: ${relativePath}`);
-              filesSeen++;
+              result.files_failed++;
+              result.error_messages.push(`Failed to backup ${file}: ${err.message}`);
+              this.log('error', `Failed to backup ${file}: ${err.message}`);
             }
-            if (currentInfo) {
-              backupState.set(file, currentInfo);
-              incBackedUp.set(relativePath, { info: currentInfo, hashState: incHashState });
-            }
-          } else {
-            result.files_skipped++;
-            this.log('debug', `Skipped (unchanged): ${relativePath}`);
-            markSkipped(fileSize, relativePath, 0);
-            // Unchanged: refresh the state entry with the (identical)
-            // info so the state stays in sync.
-            if (currentInfo) backupState.set(file, currentInfo);
+            markSkipped(fileSize, file, fileCounted);
+            break; // handled — leave the retry loop
           }
-        } catch (err) {
-          // A stop turns into a cancelled run, not a failed file:
-          // rethrow so the outer catch handles the cleanup.
-          if (this._cancelRequested || (err && err.code === 'BACKUP_CANCELLED')) throw new BackupCancelled();
-          // An output error (disk full, dead drive) fails the whole
-          // run — it is not one failed file (see the full backup).
-          if (err && err.code === 'TVB_OUTPUT_FAILED') throw err;
-          if (err && (err.code === 'EACCES' || err.code === 'EPERM' || err.code === 'EBUSY')) {
-            result.locked_files_skipped++;
-            result.files_skipped++;
-            this.log('warn', `[SKIPPED-LOCKED] ${file}: ${err.code} - VSS deferred`);
-            result.error_messages.push(`SKIPPED-LOCKED: ${file}: ${err.code}`);
-          } else {
-            result.files_failed++;
-            result.error_messages.push(`Failed to backup ${file}: ${err.message}`);
-            this.log('error', `Failed to backup ${file}: ${err.message}`);
-          }
-          markSkipped(fileSize, file, fileCounted);
-        }
+        } // end while (true) — VSS retry loop
       }
 
       if (useLayeredInc) {
@@ -1510,8 +1776,13 @@ class BackupEngine {
         // the run (the complete ZIP is removed by the catch — a
         // cancelled run leaves no artifact behind).
         if (this._cancelRequested) throw new BackupCancelled();
+        // Same rule as the full backup: a plain copy / .tvb entry
+        // already carries its hash in info.hash — re-hashing the
+        // live file here would fail outright for a locked file
+        // copied from the shadow copy. Only re-hash when no hash
+        // was recorded anywhere (a ZIP stream that never flushed).
         if (entry.hashState.hash) entry.info.hash = entry.hashState.hash;
-        else entry.info.hash = await this.calculateHash(entry.info.path);
+        else if (!entry.info.hash) entry.info.hash = await this.calculateHash(entry.info.path);
       }
       // A plain-folder incremental gets the same SHA-256 manifest as
       // a full one, covering just this run's files.
@@ -1573,6 +1844,11 @@ class BackupEngine {
       this._activeOutput = null;
       this._activeTvb = null;
       this._activeStreams = null;
+      // VSS: delete every shadow copy this run created — success,
+      // failure, or cancel (releaseAll is idempotent when no
+      // snapshot was created). Runs before _writeLog, so the log
+      // file carries the final VSS status.
+      await this._releaseVss(result);
     }
 
     this._writeLog(logFile, result);
@@ -1707,6 +1983,9 @@ class BackupEngine {
         `  Files backed up: ${result.files_backed_up}`,
         `  Files skipped: ${result.files_skipped}`,
         `  Locked files skipped: ${result.locked_files_skipped}`,
+        `  Files copied from shadow copy (VSS): ${result.vss_files_copied || 0}`,
+        `  VSS snapshot time: ${result.vss_snapshot_seconds || 0}s`,
+        `  VSS status: ${result.vss_status || 'not started'}`,
         `  Files failed: ${result.files_failed}`,
         `  Total bytes: ${result.total_bytes}`,
         `  Duration: ${result.duration_seconds}s`,
