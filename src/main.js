@@ -670,6 +670,174 @@ const activeJobs = new Map();
 const activeEngines = new Map();
 let jobHistory = [];
 
+// ---------- Backup FIFO queue (review 2026-11-29, item 1) ----------
+// ONE backup runs at a time, globally. A scheduled job that becomes
+// due while another backup runs waits here (FIFO) instead of starting
+// in parallel, and a manual Run Now joins the same queue. Entries:
+//   { kind: 'scheduled', job }                          — template job
+//   { kind: 'manual-job', job, backupConfig, runType }  — job-run-backup
+//   { kind: 'manual-full' | 'manual-incremental',
+//     jobConfig, event, jobName }                       — ad-hoc manual run
+// lastScheduledRun is set only when a scheduled job actually STARTS,
+// never when it is queued, so a queued job stays due and is never
+// dropped. A run's cleanup (finally / after the record) pumps the
+// queue, so stopping a run lets the next queued job start.
+const backupQueue = [];
+let pumpActive = false;
+
+function isBackupRunning() {
+  for (const a of activeJobs.values()) {
+    if (a.status === 'running') return true;
+  }
+  return false;
+}
+
+function queueEntryMatches(entry, name, jobId) {
+  if (entry.kind === 'scheduled' || entry.kind === 'manual-job') {
+    return !!entry.job && (entry.job.name === name || (jobId && entry.job.id === jobId));
+  }
+  return !!entry.jobConfig && (entry.jobConfig.name === name || (jobId && entry.jobConfig.id === jobId));
+}
+
+// Same job running OR already waiting in the queue: a second start
+// (or a second enqueue) is ALREADY_RUNNING, never a duplicate entry.
+function isJobActiveOrQueued(name, jobId) {
+  for (const a of activeJobs.values()) {
+    if (a.name === name || (jobId && a.jobId === jobId)) return true;
+  }
+  return backupQueue.some((e) => queueEntryMatches(e, name, jobId));
+}
+
+// Queue log lines go to both the app log and the console, so the
+// Logs view and a device log both show the queue story.
+function queueLog(message) {
+  appendAppLog('info', message);
+  console.log(message);
+}
+
+function enqueueBackup(entry) {
+  backupQueue.push(entry);
+  const name = entry.job ? entry.job.name : entry.jobName;
+  const label = entry.kind === 'scheduled' ? `Job "${name}"` : `Manual backup "${name}"`;
+  queueLog(`[Scheduler] ${label} queued — another backup is running; it will start when the current run finishes.`);
+}
+
+// Start a due scheduled job now, or queue it behind the running
+// backup (and behind anything already queued — FIFO, no jumping).
+// The same-job guard is re-checked here: two overlapping 30s ticks
+// can both pass checkSchedules' check before either resolves drives,
+// and the second must not enqueue a duplicate of a job that just started.
+function startOrQueueScheduled(job, resolved) {
+  if (isJobActiveOrQueued(job.name, job.id)) return;
+  if (isBackupRunning() || backupQueue.length) {
+    enqueueBackup({ kind: 'scheduled', job });
+    return;
+  }
+  executeScheduledBackup(job, resolved);
+}
+
+// Drain the queue one run at a time. Re-entrant calls (a run's own
+// cleanup calls this while the outer pump is still looping) return
+// immediately — the outer loop picks up whatever was enqueued. A
+// bad entry never stalls the queue: it is logged and skipped.
+async function pumpBackupQueue() {
+  if (pumpActive) return;
+  if (isBackupRunning()) return;
+  pumpActive = true;
+  try {
+    while (!isBackupRunning()) {
+      const entry = backupQueue.shift();
+      if (!entry) break;
+      try {
+        if (entry.kind === 'scheduled') {
+          const job = entry.job;
+          if (!jobHistory.includes(job)) {
+            queueLog(`[Scheduler] Job "${job.name}" was deleted while queued — skipping it.`);
+            continue;
+          }
+          // Drives may have moved while the job waited: re-resolve now.
+          const resolved = await resolveJobPaths(job);
+          if (!jobHistory.includes(job)) {
+            queueLog(`[Scheduler] Job "${job.name}" was deleted while queued — skipping it.`);
+            continue;
+          }
+          if (resolved.source.found && (resolved.destination.found || resolved.destination.drivePresent !== false)) {
+            if (job.waitingForDrive) { delete job.waitingForDrive; saveWaitingState(); notifyJobsUpdated(); }
+            queueLog(`[Scheduler] Job "${job.name}" starting from the queue.`);
+            await executeScheduledBackup(job, resolved);
+          } else {
+            // Drive vanished while the job waited: park it as
+            // waiting-for-drive instead of failing it. It stays due
+            // (lastScheduledRun untouched) and checkSchedules retries
+            // it when the drive appears.
+            const missing = !resolved.source.found ? 'source' : 'destination';
+            const missingPath = !resolved.source.found ? resolved.source.path : resolved.destination.path;
+            if (!job.waitingForDrive) {
+              job.waitingForDrive = {
+                since: new Date().toISOString(), due: new Date().toISOString(),
+                which: missing, path: missingPath, label: driveMatchLabel(job, missing)
+              };
+              saveWaitingState();
+            }
+            const msg = `Job "${job.name}" is due but the ${missing} drive is missing (${missingPath}). Waiting for the drive — the job will run as soon as it appears.`;
+            appendAppLog('warn', msg);
+            console.log(`[Scheduler] ${msg}`);
+            notifyJobsUpdated();
+          }
+        } else if (entry.kind === 'manual-job') {
+          if (!jobHistory.includes(entry.job)) {
+            queueLog(`[Scheduler] Manual backup "${entry.job.name}" was deleted while queued — skipping it.`);
+            continue;
+          }
+          // Drives may have moved while the job waited: re-resolve
+          // now, and fail loudly (no record — same as the handler's
+          // missing-drive path) if the drive is gone.
+          const msrc = await driveResolver.resolvePathAsync(jobPathValue(entry.job.source), entry.job.sourceDriveMatch || entry.job.sourceVolumeLabel || null);
+          const mdst = await driveResolver.resolvePathAsync(jobPathValue(entry.job.destination), entry.job.destinationDriveMatch || entry.job.destinationVolumeLabel || null);
+          if (!jobHistory.includes(entry.job)) {
+            queueLog(`[Scheduler] Manual backup "${entry.job.name}" was deleted while queued — skipping it.`);
+            continue;
+          }
+          const mmissing = !msrc.found ? { which: 'source', res: msrc } : ((!mdst.found && mdst.drivePresent === false) ? { which: 'destination', res: mdst } : null);
+          if (mmissing) {
+            const merrText = `${mmissing.which === 'source' ? 'Source' : 'Destination'} drive not found: ${mmissing.res.path} — plug the disk back in and run again.`;
+            appendAppLog('error', `Manual backup "${entry.job.name}" FAILED: ${merrText}`);
+            notifyEmail('failed', { name: entry.job.name, type: entry.runType, files: 0, size: 0, duration: 0, error: merrText });
+            continue;
+          }
+          if (msrc.remapped) entry.backupConfig.source = msrc.path;
+          if (mdst.remapped) entry.backupConfig.destination = mdst.path;
+          queueLog(`[Scheduler] Manual backup "${entry.job.name}" starting from the queue.`);
+          await runManualJobBackup(entry.job, entry.backupConfig, entry.runType);
+        } else {
+          // Ad-hoc manual run (backup-run-full / incremental): no
+          // template to check, the config carries everything. Drives
+          // may have moved while it waited: re-resolve now.
+          const asrc = await driveResolver.resolvePathAsync(jobPathValue(entry.jobConfig.source), entry.jobConfig.sourceDriveMatch || entry.jobConfig.sourceVolumeLabel || null);
+          const adst = await driveResolver.resolvePathAsync(jobPathValue(entry.jobConfig.destination), entry.jobConfig.destinationDriveMatch || entry.jobConfig.destinationVolumeLabel || null);
+          const amissing = !asrc.found ? { which: 'source', res: asrc } : ((!adst.found && adst.drivePresent === false) ? { which: 'destination', res: adst } : null);
+          if (amissing) {
+            const aerrText = `${amissing.which === 'source' ? 'Source' : 'Destination'} drive not found: ${amissing.res.path}` +
+              (amissing.res.label ? ` (volume "${amissing.res.label}")` : '') + ' — plug the disk back in and run again.';
+            appendAppLog('error', `Manual ${entry.kind === 'manual-incremental' ? 'incremental ' : ''}backup "${entry.jobName}" FAILED: ${aerrText}`);
+            notifyEmail('failed', { name: entry.jobName, type: entry.kind === 'manual-incremental' ? 'incremental' : 'full', files: 0, size: 0, duration: 0, error: aerrText });
+            continue;
+          }
+          if (asrc.remapped) entry.jobConfig.source = asrc.path;
+          if (adst.remapped) entry.jobConfig.destination = adst.path;
+          queueLog(`[Scheduler] Manual backup "${entry.jobName}" starting from the queue.`);
+          await runManualBackup(entry.event, entry.jobConfig, entry.jobName, entry.kind === 'manual-incremental' ? 'incremental' : 'full');
+        }
+      } catch (e) {
+        console.error('[Scheduler] Queued backup failed to start:', e && e.message ? e.message : e);
+        appendAppLog('error', '[Scheduler] Queued backup failed to start: ' + (e && e.message ? e.message : e));
+      }
+    }
+  } finally {
+    pumpActive = false;
+  }
+}
+
 // Get jobs history file path
 function getHistoryPath() {
   return path.join(app.getPath('userData'), '.techvision', 'jobs', 'history.json');
@@ -725,6 +893,12 @@ function normalizeJobObject(job, defaultType = 'full') {
     options: job.options || {},
     lastScheduledRun: job.lastScheduledRun || null,
     runs: Array.isArray(job.runs) ? job.runs : [],
+    // Review 2026-11-29, item 6: a run record reloaded from
+    // history.json must keep its start time and origin — merge
+    // reads them off the normalized record (runFromRecord), so
+    // dropping them here would lose them on every restart.
+    startedAt: job.startedAt || null,
+    origin: job.origin || null,
     runCount: job.runCount ?? (Array.isArray(job.runs) ? job.runs.length : 0),
     loaded: job.loaded || false,
     // Name of the template file this job was loaded from, when it
@@ -760,6 +934,8 @@ function mergeJobEntries(entries) {
       status: rec.status || (rec.success ? 'completed' : 'failed'),
       success: rec.success,
       timestamp: rec.timestamp || new Date().toISOString(),
+      startedAt: rec.startedAt || null,
+      origin: rec.origin || null,
       files: rec.files ?? 0,
       size: rec.size ?? 0,
       duration: rec.duration ?? 0,
@@ -978,6 +1154,12 @@ function recordRun(jobName, jobRecord) {
     status: jobRecord.status,
     success: jobRecord.success,
     timestamp: jobRecord.timestamp,
+    // Review 2026-11-29, item 6: when the engine run started (its
+    // end time is `timestamp`) and what started it. A record for a
+    // run that never started (drive-wait timeout, vault skip) has
+    // startedAt null — it never had an engine run.
+    startedAt: jobRecord.startedAt !== undefined ? jobRecord.startedAt : null,
+    origin: jobRecord.origin || 'manual',
     files: jobRecord.files,
     size: jobRecord.size,
     duration: jobRecord.duration,
@@ -1083,7 +1265,8 @@ function saveJobHistory() {
         recordsToSave.push({
           id: r.id, jobId: j.id || r.jobId || null, name: j.name, type: r.type, status: r.status,
           success: r.success, source: j.source, destination: j.destination,
-          timestamp: r.timestamp, files: r.files, size: r.size,
+          timestamp: r.timestamp, startedAt: r.startedAt || null, origin: r.origin || null,
+          files: r.files, size: r.size,
           duration: r.duration, error: r.error || null, result: r.result || null
         });
       }
@@ -1457,7 +1640,8 @@ async function executeScheduledBackup(job, resolved) {
         id: `${job.name}-scheduled-skipped-${Date.now()}`, jobId: job.id || null, name: job.name,
         type: 'full', success: false, status: 'skipped',
         source: jobPathValue(job.source), destination: jobPathValue(job.destination),
-        timestamp: new Date().toISOString(), files: 0, size: 0, duration: 0,
+        timestamp: new Date().toISOString(), startedAt: null, origin: 'scheduled',
+        files: 0, size: 0, duration: 0,
         error: msg, result: null
       });
       job.lastScheduledRun = new Date().toISOString();
@@ -1480,7 +1664,8 @@ async function executeScheduledBackup(job, resolved) {
         id: `${job.name}-scheduled-skipped-${Date.now()}`, jobId: job.id || null, name: job.name,
         type: 'full', success: false, status: 'skipped',
         source: jobPathValue(job.source), destination: jobPathValue(job.destination),
-        timestamp: new Date().toISOString(), files: 0, size: 0, duration: 0,
+        timestamp: new Date().toISOString(), startedAt: null, origin: 'scheduled',
+        files: 0, size: 0, duration: 0,
         error: msg, result: null
       });
       job.lastScheduledRun = new Date().toISOString();
@@ -1492,6 +1677,9 @@ async function executeScheduledBackup(job, resolved) {
   }
   const useIncremental = job.allowIncremental && (job.runCount || 0) > 0;
   const jobId = `${job.name}-scheduled-${Date.now()}`;
+  // The engine run starts here: capture startedAt before the run so
+  // the record carries start time (timestamp is the end time).
+  const startedAt = new Date().toISOString();
   activeJobs.set(jobId, { name: job.name, jobId: job.id, status: 'running' });
   // The UI shows the job as RUNNING (with its Stop button) while the
   // run goes — it used to learn about the run only when it ended.
@@ -1506,7 +1694,8 @@ async function executeScheduledBackup(job, resolved) {
       id: jobId, name: job.name, type: useIncremental ? 'incremental' : 'full',
       success: result.success, status: runStatusOf(result),
       source: jobPathValue(jobConfig.source), destination: jobPathValue(jobConfig.destination),
-      timestamp: new Date().toISOString(), files: result.files_backed_up,
+      timestamp: new Date().toISOString(), startedAt: startedAt, origin: 'scheduled',
+      files: result.files_backed_up,
       size: result.total_bytes, duration: result.duration_seconds, result,
       error: runErrorLine(result)
     };
@@ -1525,7 +1714,8 @@ async function executeScheduledBackup(job, resolved) {
       id: jobId, jobId: job.id || null, name: job.name,
       type: useIncremental ? 'incremental' : 'full', success: false, status: 'failed',
       source: jobPathValue(job.source), destination: jobPathValue(job.destination),
-      timestamp: new Date().toISOString(), files: 0, size: 0, duration: 0,
+      timestamp: new Date().toISOString(), startedAt: startedAt, origin: 'scheduled',
+      files: 0, size: 0, duration: 0,
       error: errText, result: null
     });
     job.lastScheduledRun = new Date().toISOString();
@@ -1536,6 +1726,8 @@ async function executeScheduledBackup(job, resolved) {
   } finally {
     activeJobs.delete(jobId);
     activeEngines.delete(jobId);
+    // The run is over: let the next queued backup start.
+    pumpBackupQueue().catch(function (e) { console.error('[Scheduler] queue pump failed:', e && e.message ? e.message : e); });
   }
 }
 
@@ -1559,8 +1751,9 @@ async function checkSchedules() {
     const isWaiting = !!job.waitingForDrive;
     if (!isWaiting && !(next <= now && (!last || last < next))) continue;
     // A scheduled run can take longer than the 30s tick: never start
-    // the same job again while its scheduled run is still going.
-    if ([...activeJobs.values()].some(function (a) { return a.name === job.name; })) continue;
+    // the same job again while its scheduled run is still going, and
+    // never enqueue it twice while it waits in the queue.
+    if (isJobActiveOrQueued(job.name, job.id)) continue;
 
     // Removable drive? Resolve source + destination: the volume may
     // have come back on another letter, or be unplugged right now.
@@ -1571,7 +1764,8 @@ async function checkSchedules() {
     if (!jobHistory.includes(job)) continue;
     if (resolved.source.found && (resolved.destination.found || resolved.destination.drivePresent !== false)) {
       if (job.waitingForDrive) { delete job.waitingForDrive; saveWaitingState(); notifyJobsUpdated(); }
-      executeScheduledBackup(job, resolved);
+      // One backup at a time: start now, or queue behind the running one.
+      startOrQueueScheduled(job, resolved);
       continue;
     }
     const missing = !resolved.source.found ? 'source' : 'destination';
@@ -1600,7 +1794,8 @@ async function checkSchedules() {
         id: `${job.name}-scheduled-${Date.now()}`, jobId: job.id || null, name: job.name,
         type: 'full', success: false, status: 'failed',
         source: jobPathValue(job.source), destination: jobPathValue(job.destination),
-        timestamp: now.toISOString(), files: 0, size: 0, duration: 0,
+        timestamp: now.toISOString(), startedAt: null, origin: 'scheduled',
+        files: 0, size: 0, duration: 0,
         error: errText, result: null
       };
       recordRun(job.name, jobRecord);
@@ -1695,6 +1890,99 @@ function startScheduler() {
   console.log('[Scheduler] Started (checks every 30s while the app is open)');
 }
 
+// The actual manual run (full or incremental), shared by the
+// backup-run-full / backup-run-incremental handlers and by the FIFO
+// queue: the handler decides run-now vs queue, this runs the engine,
+// records the run and pumps the queue when it finishes (so a stop
+// lets the next queued backup start). Returns the job record, the
+// same shape the handlers always returned for an immediate run.
+async function runManualBackup(event, jobConfig, jobName, type) {
+  const isIncremental = type === 'incremental';
+  const engine = new BackupEngine(jobConfig);
+
+  // Real progress for the window that started the run: the renderer
+  // used to fake the bar (raced to 92% and froze). The engine now
+  // reports real bytes; forward them as they arrive. The payload
+  // carries the job id/name so the Jobs details progress bar can
+  // match the event to the running job (dictation #2).
+  engine.onProgress = (p) => {
+    try { if (event.sender && !event.sender.isDestroyed()) event.sender.send('backup-progress', Object.assign({}, p, { jobId: jobConfig.id || null, jobName })); } catch (e) {}
+  };
+
+  const jobId = `${jobName}-${Date.now()}`;
+  activeJobs.set(jobId, { name: jobName, jobId: jobConfig.id || null, status: 'running' });
+  activeEngines.set(jobId, engine);
+  // The UI shows the job as RUNNING (with its Stop button) while the
+  // run goes — it used to learn about the run only when it ended.
+  notifyJobsUpdated();
+
+  notifyEmail('started', { name: jobName, type: type, source: jobPathValue(jobConfig.source), destination: jobPathValue(jobConfig.destination) });
+
+  engine.logger = true; // Enable logging
+
+  // The engine run starts here: capture startedAt before the run so
+  // the record carries start time (timestamp is the end time).
+  const startedAt = new Date().toISOString();
+  // The engine returns failed results instead of throwing, but a
+  // setup failure (bad destination, engine bug) must still be
+  // recorded as a failed run — not an unhandled IPC rejection with
+  // no history entry and no email.
+  let result;
+  try {
+    result = isIncremental ? await engine.run_incremental_backup() : await engine.run_full_backup();
+  } catch (e) {
+    result = { success: false, files_backed_up: 0, total_bytes: 0, duration_seconds: 0, error_messages: [e.message], backup_path: '' };
+    appendAppLog('error', `Manual ${isIncremental ? 'incremental ' : ''}backup "${jobName}" FAILED: ${e.message}`);
+  }
+
+  const jobRecord = {
+    id: jobId,
+    jobId: jobConfig.id || null,
+    name: jobName,
+    type: type,
+    success: result.success,
+    status: runStatusOf(result),
+    source: jobPathValue(jobConfig.source),
+    destination: jobPathValue(jobConfig.destination),
+    timestamp: new Date().toISOString(),
+    startedAt: startedAt,
+    origin: 'manual',
+    files: result.files_backed_up,
+    size: result.total_bytes,
+    duration: result.duration_seconds,
+    result: result,
+    error: runErrorLine(result)
+  };
+
+  recordRun(jobName, jobRecord);
+  saveJobHistory();
+  notifyJobsUpdated();
+  activeJobs.delete(jobId);
+  activeEngines.delete(jobId);
+  // The run is over: let the next queued backup start.
+  pumpBackupQueue().catch(function (e) { console.error('[Scheduler] queue pump failed:', e && e.message ? e.message : e); });
+
+  // The run used a password the user typed: if the vault is unlocked,
+  // save it there (encrypted) so scheduled runs of this job work too.
+  // A failed store used to be swallowed silently — the job looked
+  // encrypted while no password was stored, so scheduled runs were
+  // then skipped with no explanation.
+  if (jobRecord.success && jobConfig.encryptionEnabled && vaultKey && jobConfig.id && jobConfig.encryptionPassword) {
+    try { vault.storeJobPassword(app.getPath('userData'), vaultKey, jobConfig.id, jobConfig.encryptionPassword); } catch (e) { appendAppLog('error', `Could not store the password for job "${jobName}" in the vault: ${e.message}. Scheduled encrypted backups of this job will be skipped until the password is stored.`); }
+  }
+  // After a successful manual run, store a typed ZIP password in
+  // the vault (same rule as the backup password above) so scheduled
+  // runs of this job work too.
+  if (jobRecord.success && jobConfig.zipPasswordEnabled && vaultKey && jobConfig.id && jobConfig.zipPassword) {
+    try { vault.storeSecret(app.getPath('userData'), vaultKey, 'job-zip-password:' + jobConfig.id, jobConfig.zipPassword); } catch (e) { appendAppLog('error', `Could not store the ZIP password for job "${jobName}" in the vault: ${e.message}. Scheduled backups of this job will be skipped until the ZIP password is stored.`); }
+  }
+  // A stopped run sends no finished/failed email — the user asked
+  // for the stop, it is not a failure.
+  if (!result.cancelled) notifyEmail(jobRecord.success ? 'finished' : 'failed', jobRecord);
+  console.log(isIncremental ? `[Main] Incremental backup completed: ${jobName}` : `[Main] Backup completed: ${jobName}, saved to history`);
+  return jobRecord;
+}
+
 // IPC Handlers
 
 // Backup operations
@@ -1739,88 +2027,19 @@ ipcMain.handle('backup-run-full', async (event, jobConfig) => {
   }
   // Never run the same job twice at once (manual + scheduled, or a
   // double-click): two engines would write the same backup folder
-  // and the same state file.
-  for (const [, a] of activeJobs) {
-    if (a.name === jobName || (jobConfig.id && a.jobId === jobConfig.id)) {
-      return { success: false, error: 'ALREADY_RUNNING', message: `A backup of "${jobName}" is already running.`, name: jobName, status: 'failed', type: 'full' };
-    }
+  // and the same state file. Queued counts too — a job waiting in
+  // the queue is already going to run.
+  if (isJobActiveOrQueued(jobName, jobConfig.id)) {
+    return { success: false, error: 'ALREADY_RUNNING', message: `A backup of "${jobName}" is already running.`, name: jobName, status: 'failed', type: 'full' };
   }
-  const engine = new BackupEngine(jobConfig);
-
-  // Real progress for the window that started the run: the renderer
-  // used to fake the bar (raced to 92% and froze). The engine now
-  // reports real bytes; forward them as they arrive. The payload
-  // carries the job id/name so the Jobs details progress bar can
-  // match the event to the running job (dictation #2).
-  engine.onProgress = (p) => {
-    try { if (event.sender && !event.sender.isDestroyed()) event.sender.send('backup-progress', Object.assign({}, p, { jobId: jobConfig.id || null, jobName })); } catch (e) {}
-  };
-
-  const jobId = `${jobName}-${Date.now()}`;
-  activeJobs.set(jobId, { name: jobName, jobId: jobConfig.id || null, status: 'running' });
-  activeEngines.set(jobId, engine);
-  // The UI shows the job as RUNNING (with its Stop button) while the
-  // run goes — it used to learn about the run only when it ended.
-  notifyJobsUpdated();
-
-  notifyEmail('started', { name: jobName, type: 'full', source: jobPathValue(jobConfig.source), destination: jobPathValue(jobConfig.destination) });
-
-  engine.logger = true; // Enable logging
-
-  // The engine returns failed results instead of throwing, but a
-  // setup failure (bad destination, engine bug) must still be
-  // recorded as a failed run — not an unhandled IPC rejection with
-  // no history entry and no email.
-  let result;
-  try {
-    result = await engine.run_full_backup();
-  } catch (e) {
-    result = { success: false, files_backed_up: 0, total_bytes: 0, duration_seconds: 0, error_messages: [e.message], backup_path: '' };
-    appendAppLog('error', `Manual backup "${jobName}" FAILED: ${e.message}`);
+  // One backup at a time: run now, or join the FIFO queue behind
+  // the running backup and return immediately — the caller gets
+  // { queued: true } and the run starts when its turn comes.
+  if (isBackupRunning() || backupQueue.length) {
+    enqueueBackup({ kind: 'manual-full', jobConfig: jobConfig, event: event, jobName: jobName });
+    return { success: true, queued: true, name: jobName };
   }
-  
-  const jobRecord = {
-    id: jobId,
-    jobId: jobConfig.id || null,
-    name: jobName,
-    type: 'full',
-    success: result.success,
-    status: runStatusOf(result),
-    source: jobPathValue(jobConfig.source),
-    destination: jobPathValue(jobConfig.destination),
-    timestamp: new Date().toISOString(),
-    files: result.files_backed_up,
-    size: result.total_bytes,
-    duration: result.duration_seconds,
-    result: result,
-    error: runErrorLine(result)
-  };
-
-  recordRun(jobName, jobRecord);
-  saveJobHistory();
-  notifyJobsUpdated();
-  activeJobs.delete(jobId);
-  activeEngines.delete(jobId);
-
-  // The run used a password the user typed: if the vault is unlocked,
-  // save it there (encrypted) so scheduled runs of this job work too.
-  // A failed store used to be swallowed silently — the job looked
-  // encrypted while no password was stored, so scheduled runs were
-  // then skipped with no explanation.
-  if (jobRecord.success && jobConfig.encryptionEnabled && vaultKey && jobConfig.id && jobConfig.encryptionPassword) {
-    try { vault.storeJobPassword(app.getPath('userData'), vaultKey, jobConfig.id, jobConfig.encryptionPassword); } catch (e) { appendAppLog('error', `Could not store the password for job "${jobName}" in the vault: ${e.message}. Scheduled encrypted backups of this job will be skipped until the password is stored.`); }
-  }
-  // After a successful manual run, store a typed ZIP password in
-  // the vault (same rule as the backup password above) so scheduled
-  // runs of this job work too.
-  if (jobRecord.success && jobConfig.zipPasswordEnabled && vaultKey && jobConfig.id && jobConfig.zipPassword) {
-    try { vault.storeSecret(app.getPath('userData'), vaultKey, 'job-zip-password:' + jobConfig.id, jobConfig.zipPassword); } catch (e) { appendAppLog('error', `Could not store the ZIP password for job "${jobName}" in the vault: ${e.message}. Scheduled backups of this job will be skipped until the ZIP password is stored.`); }
-  }
-  // A stopped run sends no finished/failed email — the user asked
-  // for the stop, it is not a failure.
-  if (!result.cancelled) notifyEmail(jobRecord.success ? 'finished' : 'failed', jobRecord);
-  console.log(`[Main] Backup completed: ${jobName}, saved to history`);
-  return jobRecord;
+  return runManualBackup(event, jobConfig, jobName, 'full');
 });
 
 ipcMain.handle('backup-run-incremental', async (event, jobConfig) => {
@@ -1858,73 +2077,19 @@ ipcMain.handle('backup-run-incremental', async (event, jobConfig) => {
     jobConfig.zipPassword = zpw;
   }
   // Never run the same job twice at once (see the full backup).
-  for (const [, a] of activeJobs) {
-    if (a.name === jobName || (jobConfig.id && a.jobId === jobConfig.id)) {
-      return { success: false, error: 'ALREADY_RUNNING', message: `A backup of "${jobName}" is already running.`, name: jobName, status: 'failed', type: 'incremental' };
-    }
+  // Queued counts too — a job waiting in the queue is already
+  // going to run.
+  if (isJobActiveOrQueued(jobName, jobConfig.id)) {
+    return { success: false, error: 'ALREADY_RUNNING', message: `A backup of "${jobName}" is already running.`, name: jobName, status: 'failed', type: 'incremental' };
   }
-  const engine = new BackupEngine(jobConfig);
-
-  // Real progress for the window that started the run (see full backup).
-  engine.onProgress = (p) => {
-    try { if (event.sender && !event.sender.isDestroyed()) event.sender.send('backup-progress', Object.assign({}, p, { jobId: jobConfig.id || null, jobName })); } catch (e) {}
-  };
-
-  const jobId = `${jobName}-${Date.now()}`;
-  activeJobs.set(jobId, { name: jobName, jobId: jobConfig.id || null, status: 'running' });
-  activeEngines.set(jobId, engine);
-  // The UI shows the job as RUNNING (with its Stop button) while the
-  // run goes — it used to learn about the run only when it ended.
-  notifyJobsUpdated();
-  notifyEmail('started', { name: jobName, type: 'incremental', source: jobPathValue(jobConfig.source), destination: jobPathValue(jobConfig.destination) });
-
-  engine.logger = true;
-
-  let result;
-  try {
-    result = await engine.run_incremental_backup();
-  } catch (e) {
-    result = { success: false, files_backed_up: 0, total_bytes: 0, duration_seconds: 0, error_messages: [e.message], backup_path: '' };
-    appendAppLog('error', `Manual incremental backup "${jobName}" FAILED: ${e.message}`);
+  // One backup at a time: run now, or join the FIFO queue behind
+  // the running backup and return immediately — the caller gets
+  // { queued: true } and the run starts when its turn comes.
+  if (isBackupRunning() || backupQueue.length) {
+    enqueueBackup({ kind: 'manual-incremental', jobConfig: jobConfig, event: event, jobName: jobName });
+    return { success: true, queued: true, name: jobName };
   }
-  
-  const jobRecord = {
-    id: jobId,
-    jobId: jobConfig.id || null,
-    name: jobName,
-    type: 'incremental',
-    success: result.success,
-    status: runStatusOf(result),
-    source: jobPathValue(jobConfig.source),
-    destination: jobPathValue(jobConfig.destination),
-    timestamp: new Date().toISOString(),
-    files: result.files_backed_up,
-    size: result.total_bytes,
-    duration: result.duration_seconds,
-    result: result,
-    error: runErrorLine(result)
-  };
-  
-  recordRun(jobName, jobRecord);
-  saveJobHistory();
-  notifyJobsUpdated();
-  activeJobs.delete(jobId);
-  activeEngines.delete(jobId);
-
-  if (jobRecord.success && jobConfig.encryptionEnabled && vaultKey && jobConfig.id && jobConfig.encryptionPassword) {
-    try { vault.storeJobPassword(app.getPath('userData'), vaultKey, jobConfig.id, jobConfig.encryptionPassword); } catch (e) { appendAppLog('error', `Could not store the password for job "${jobName}" in the vault: ${e.message}. Scheduled encrypted backups of this job will be skipped until the password is stored.`); }
-  }
-  // After a successful manual run, store a typed ZIP password in
-  // the vault (same rule as the backup password above) so scheduled
-  // runs of this job work too.
-  if (jobRecord.success && jobConfig.zipPasswordEnabled && vaultKey && jobConfig.id && jobConfig.zipPassword) {
-    try { vault.storeSecret(app.getPath('userData'), vaultKey, 'job-zip-password:' + jobConfig.id, jobConfig.zipPassword); } catch (e) { appendAppLog('error', `Could not store the ZIP password for job "${jobName}" in the vault: ${e.message}. Scheduled backups of this job will be skipped until the ZIP password is stored.`); }
-  }
-  // A stopped run sends no finished/failed email — the user asked
-  // for the stop, it is not a failure.
-  if (!result.cancelled) notifyEmail(jobRecord.success ? 'finished' : 'failed', jobRecord);
-  console.log(`[Main] Incremental backup completed: ${jobName}`);
-  return jobRecord;
+  return runManualBackup(event, jobConfig, jobName, 'incremental');
 });
 
 // Restore operations
@@ -4794,6 +4959,74 @@ ipcMain.handle('job-open-edit', async (event, jobId) => {
   return { success: false, error: 'Job not found' };
 });
 
+// The actual job-run-backup run, shared by the job-run-backup
+// handler and by the FIFO queue: the handler decides run-now vs
+// queue, this runs the engine, records the run and pumps the queue
+// when it finishes (so a stop lets the next queued backup start).
+// Returns the handler's usual shape: { success, job, result }.
+async function runManualJobBackup(job, backupConfig, runType) {
+  const jobName = job.name || 'Unnamed Job';
+  const useIncremental = runType === 'incremental';
+  const runJobId = `${jobName}-${Date.now()}`;
+  activeJobs.set(runJobId, { name: jobName, jobId: job.id, status: 'running' });
+  // The UI shows the job as RUNNING (with its Stop button) while the
+  // run goes — it used to learn about the run only when it ended.
+  notifyJobsUpdated();
+  notifyEmail('started', { name: jobName, type: runType, source: jobPathValue(backupConfig.source), destination: jobPathValue(backupConfig.destination) });
+
+  let result;
+  // The engine run starts here: capture startedAt before the run so
+  // the record carries start time (timestamp is the end time).
+  const startedAt = new Date().toISOString();
+  try {
+    const engine = new BackupEngine(backupConfig);
+    activeEngines.set(runJobId, engine);
+    // Scheduled runs never reported progress to the window, so a
+    // running job showed no % anywhere. Broadcast the engine's
+    // progress with the job id (dictation #2) — the Jobs details
+    // progress bar matches it to the selected job. Same payload
+    // shape as the manual runs, plus the identity.
+    engine.onProgress = (p) => {
+      try { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('backup-progress', Object.assign({}, p, { jobId: job.id || null, jobName })); } catch (e) {}
+    };
+    engine.logger = true;
+    result = useIncremental ? await engine.run_incremental_backup() : await engine.run_full_backup();
+  } catch (e) {
+    result = { success: false, files_backed_up: 0, total_bytes: 0, duration_seconds: 0, error_messages: [e.message], backup_path: '' };
+    appendAppLog('error', `Manual backup "${jobName}" FAILED: ${e.message}`);
+  }
+
+  const jobRecord = {
+    id: runJobId,
+    jobId: job.id || null,
+    name: jobName,
+    type: runType,
+    success: result.success,
+    status: runStatusOf(result),
+    source: jobPathValue(backupConfig.source),
+    destination: jobPathValue(backupConfig.destination),
+    timestamp: new Date().toISOString(),
+    startedAt: startedAt,
+    origin: 'manual',
+    files: result.files_backed_up,
+    size: result.total_bytes,
+    duration: result.duration_seconds,
+    result: result,
+    error: runErrorLine(result)
+  };
+  recordRun(jobName, jobRecord);
+  saveJobHistory();
+  notifyJobsUpdated();
+  activeJobs.delete(runJobId);
+  activeEngines.delete(runJobId);
+  // The run is over: let the next queued backup start.
+  pumpBackupQueue().catch(function (e) { console.error('[Scheduler] queue pump failed:', e && e.message ? e.message : e); });
+  // A stopped run sends no finished/failed email — the user asked
+  // for the stop, it is not a failure.
+  if (!result.cancelled) notifyEmail(jobRecord.success ? 'finished' : 'failed', jobRecord);
+  return { success: result.success, job: job, result: result };
+}
+
 ipcMain.handle('job-run-backup', async (event, jobId) => {
   // Entry gate (Problem 5): no saved state before the master password.
   if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
@@ -4803,10 +5036,10 @@ ipcMain.handle('job-run-backup', async (event, jobId) => {
   }
   const jobName = job.name || 'Unnamed Job';
   // Never run the same job twice at once (see backup-run-full).
-  for (const [, a] of activeJobs) {
-    if (a.name === jobName || a.jobId === job.id) {
-      return { success: false, error: 'ALREADY_RUNNING', message: `A backup of "${jobName}" is already running.`, name: jobName };
-    }
+  // Queued counts too — a job waiting in the queue is already
+  // going to run.
+  if (isJobActiveOrQueued(jobName, job.id)) {
+    return { success: false, error: 'ALREADY_RUNNING', message: `A backup of "${jobName}" is already running.`, name: jobName };
   }
   // Resolve removable drives first (the old handler skipped this
   // entirely, so a job whose disk had moved letters failed inside
@@ -4856,57 +5089,21 @@ ipcMain.handle('job-run-backup', async (event, jobId) => {
 
   const useIncremental = backupConfig.allowIncremental === true && (job.runCount > 0 || (job.runs && job.runs.length > 0));
   const runType = useIncremental ? 'incremental' : 'full';
-  const runJobId = `${jobName}-${Date.now()}`;
-  activeJobs.set(runJobId, { name: jobName, jobId: job.id, status: 'running' });
-  // The UI shows the job as RUNNING (with its Stop button) while the
-  // run goes — it used to learn about the run only when it ended.
-  notifyJobsUpdated();
-  notifyEmail('started', { name: jobName, type: runType, source: jobPathValue(backupConfig.source), destination: jobPathValue(backupConfig.destination) });
-
-  let result;
-  try {
-    const engine = new BackupEngine(backupConfig);
-    activeEngines.set(runJobId, engine);
-    // Scheduled runs never reported progress to the window, so a
-    // running job showed no % anywhere. Broadcast the engine's
-    // progress with the job id (dictation #2) — the Jobs details
-    // progress bar matches it to the selected job. Same payload
-    // shape as the manual runs, plus the identity.
-    engine.onProgress = (p) => {
-      try { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('backup-progress', Object.assign({}, p, { jobId: job.id || null, jobName })); } catch (e) {}
-    };
-    engine.logger = true;
-    result = useIncremental ? await engine.run_incremental_backup() : await engine.run_full_backup();
-  } catch (e) {
-    result = { success: false, files_backed_up: 0, total_bytes: 0, duration_seconds: 0, error_messages: [e.message], backup_path: '' };
-    appendAppLog('error', `Manual backup "${jobName}" FAILED: ${e.message}`);
+  // Re-check after the awaits above: a second call for the same job
+  // can pass the first check while this one is still resolving
+  // drives, and the second must be ALREADY_RUNNING, not queued
+  // behind the first (it IS the same job).
+  if (isJobActiveOrQueued(jobName, job.id)) {
+    return { success: false, error: 'ALREADY_RUNNING', message: `A backup of "${jobName}" is already running.`, name: jobName };
   }
-
-  const jobRecord = {
-    id: runJobId,
-    jobId: job.id || null,
-    name: jobName,
-    type: runType,
-    success: result.success,
-    status: runStatusOf(result),
-    source: jobPathValue(backupConfig.source),
-    destination: jobPathValue(backupConfig.destination),
-    timestamp: new Date().toISOString(),
-    files: result.files_backed_up,
-    size: result.total_bytes,
-    duration: result.duration_seconds,
-    result: result,
-    error: runErrorLine(result)
-  };
-  recordRun(jobName, jobRecord);
-  saveJobHistory();
-  notifyJobsUpdated();
-  activeJobs.delete(runJobId);
-  activeEngines.delete(runJobId);
-  // A stopped run sends no finished/failed email — the user asked
-  // for the stop, it is not a failure.
-  if (!result.cancelled) notifyEmail(jobRecord.success ? 'finished' : 'failed', jobRecord);
-  return { success: result.success, job: job, result: result };
+  // One backup at a time: run now, or join the FIFO queue behind
+  // the running backup and return immediately — the caller gets
+  // { queued: true } and the run starts when its turn comes.
+  if (isBackupRunning() || backupQueue.length) {
+    enqueueBackup({ kind: 'manual-job', job: job, backupConfig: backupConfig, runType: runType });
+    return { success: true, queued: true, name: jobName };
+  }
+  return runManualJobBackup(job, backupConfig, runType);
 });
 
 // Stop a running backup. jobId is the job's id (job.id); the name is

@@ -354,29 +354,56 @@
         tds[2].appendChild(stopBtn);
       }
       tr.dataset.dest = job.destination || '';
-      tr.addEventListener('click', function () { openDrawer(job); });
+      // Review 1 #2: the row carries its JOB IDENTITY, not just its
+      // destination string — the storage lookup resolves the job by
+      // id (never by name: two jobs may share a name) and falls back
+      // to the latest run's own destination when the merged job has
+      // none (see storageDestForJob).
+      tr.dataset.jobId = job.id || '';
+      tr.addEventListener('click', function () { selectStorageJob(job); openDrawer(job); });
       body.appendChild(tr);
     });
-    // The list was just re-built: if the mouse is still over a row,
-    // re-apply the hover — a re-render replaces the row element, and
-    // a stationary mouse fires no new mouseover to restore it.
-    if (storageHoverDest !== null) {
-      var hoveredRow = body.querySelector('tr:hover');
-      if (hoveredRow) showStorageHover(hoveredRow.dataset.dest || '');
-      else clearStorageHover();
-    }
+    // Review 1 #2 (sticky): the card keeps the last selected job's
+    // storage across re-builds — a rebuild never clears it, and the
+    // re-apply below keys off the stored selection, never off :hover
+    // (a fresh row under a stationary mouse may not match :hover yet,
+    // and the old guard cleared the card in exactly that case).
+    // loadJobs() calls refreshStorageCard() right after renderStats(),
+    // which re-renders the sticky selection; nothing more is needed
+    // here.
   }
-  /* Storage donut: EMPTY by default (dictation #1) — it shows a
-     job's storage only while a Recent row is hovered/selected, and
-     clears again on mouse-leave, even after a run finishes. The
-     latest backup's destination is still tracked in storageDest for
-     "Open Location" (it opens the latest backup's folder when
-     nothing is hovered), but it is never displayed on its own. A
-     failed read shows "—", never a fake number. A request token
-     keeps a slow hover read from overwriting a newer revert
-     (round 2 #6). */
+  /* Storage donut — review 1 #2 (supersedes dictation #1 and the
+     batch-1 "clears on leave" rule): EMPTY by default, but once a
+     Recent row is hovered/selected the card shows THAT job's storage
+     and KEEPS showing it — leaving the list, or a background refresh
+     rebuilding the list, never clears it back to dashes.
+     ROOT CAUSE (verified in code + rig probe): the old lookup keyed
+     the card off the row's bare destination string
+     (tr.dataset.dest). A job whose merged destination is empty —
+     e.g. a legacy run record with no jobId, keyed by NAME in main's
+     merge and carrying no destination and no template — resolved to
+     '' and the card showed all dashes, as if the row did not exist
+     at all. The lookup is now by JOB IDENTITY: the row carries its
+     job id, the job is found by id (never by name — two jobs may
+     share a name), and the destination resolves from the job, falling
+     back to the latest run's OWN destination when the merged job has
+     none (run records carry their destination; see
+     storageDestForJob). A row whose destination cannot be resolved
+     at all leaves the card exactly as it is — it never blanks it.
+     The latest backup's destination is still tracked in storageDest
+     for "Open Location" (it opens the latest backup's folder when
+     nothing is selected). A failed drive read shows "—", never a
+     fake number. A request token keeps a stale read from overwriting
+     a newer selection (round 2 #6). */
   var storageDest = '';
   var storageReq = 0;
+  var storageShownDest = ''; // destination currently displayed on the card
+  // Sticky selection: { jobId, dest } of the last row hovered or
+  // clicked. Set on hover/click, never cleared on mouse-leave or by
+  // a background refresh — the card keeps showing this job's storage
+  // until another row with a resolvable destination is selected.
+  var storageSelected = null;
+  var storageHoverTimer = null;
   /* Drive-usage reads, guarded (round 3): a dead share / sleeping
      drive answers slowly or never, so reads are cached per destination
      (30s), duplicate in-flight reads for the same destination share
@@ -438,12 +465,18 @@
       if (id === 'dashStoragePct') el.classList.toggle('donut-narrow', String(v).length >= 4);
     };
     if (!dest) {
+      // Empty by default — but ONLY when nothing is selected. A
+      // sticky selection is never cleared by an empty render (that
+      // was the old "revert on leave": a background refresh landing
+      // mid-hover discarded the hover read and left dashes).
+      if (storageSelected) return;
       if (req !== storageReq) return;
+      storageShownDest = '';
       set('dashStoragePct', '—');
       set('dashUsed', '—'); set('dashFree', '—'); set('dashTotal', '—');
-      // Empty by default (dictation #1): the card shows a job's
-      // storage only while a Recent row is hovered. When jobs exist
-      // the hint says so; with no jobs at all it says there are none.
+      // The card shows a job's storage only once a Recent row is
+      // hovered/selected. When jobs exist the hint says so; with no
+      // jobs at all it says there are none.
       var anyJob = jobs.some(function (j) { return j.type !== 'TEMPLATE'; });
       set('dashStorageDrive', anyJob ? 'Hover a backup job to see its storage.' : 'No backups yet — run a job to see storage.');
       if (arc) arc.setAttribute('stroke-dasharray', '0 339.292');
@@ -451,11 +484,12 @@
     }
     set('dashStorageDrive', dest);
     if (!api || typeof api.getDriveUsage !== 'function') return;
-    // A hover preview switches the card to another job's drive: show
-    // the neutral placeholder at once instead of the previous job's
-    // numbers while the read is in flight. The default card (no hover)
-    // keeps its old values until the fresh read lands — no flicker.
-    if (storageHoverDest !== null) {
+    // Switching the card to another job's drive: show the neutral
+    // placeholder at once instead of the previous job's numbers
+    // while the read is in flight. Re-rendering the SAME drive the
+    // card already shows keeps its old values until the fresh read
+    // lands — no flicker on background refreshes.
+    if (dest !== storageShownDest) {
       set('dashStoragePct', '—');
       set('dashUsed', '—'); set('dashFree', '—'); set('dashTotal', '—');
     }
@@ -463,6 +497,10 @@
       var r = await getDriveUsageCached(dest);
       if (req !== storageReq) return;
       if (!r || !r.success) {
+        // The drive itself is unreadable (unplugged, sleeping): the
+        // card says so plainly for THIS destination instead of
+        // showing another drive's numbers.
+        storageShownDest = dest;
         set('dashStoragePct', '—');
         set('dashUsed', '—'); set('dashFree', '—'); set('dashTotal', '—');
         set('dashStorageDrive', dest + ' — could not read drive usage.');
@@ -472,6 +510,7 @@
       var total = r.total, free = r.free, used = Math.max(0, total - free);
       var pct = total > 0 ? Math.round((used / total) * 100) : 0;
       var C = 339.292;
+      storageShownDest = dest;
       if (arc) arc.setAttribute('stroke-dasharray', (pct / 100 * C).toFixed(1) + ' ' + C);
       set('dashStoragePct', pct + '%');
       set('dashUsed', formatBytes(used));
@@ -479,50 +518,90 @@
       set('dashTotal', formatBytes(total));
     } catch (e) {
       if (req !== storageReq) return;
+      storageShownDest = dest;
       set('dashStoragePct', '—');
     }
   }
   async function refreshStorageCard() {
     var pctEl = $('dashStoragePct'); if (!pctEl) return;
-    // Track the latest destination for "Open Location" only — the
-    // card itself stays empty unless a hover is on screen.
+    // Track the latest destination for "Open Location" only.
     var last = lastCompletedRun(jobs.filter(function (j) { return j.type !== 'TEMPLATE'; }));
     storageDest = last ? (last.destination || '') : '';
-    // A hover preview is on screen: a background refresh must not
-    // clobber it — the revert happens on mouseleave instead.
-    if (storageHoverDest !== null) return;
-    var req = ++storageReq;
-    await renderStorageFor('', req);
+    // Sticky (review 1 #2): a selection survives background refreshes
+    // — re-read ITS drive (cached, so this is cheap) instead of
+    // clearing the card. Only with no selection does the card go back
+    // to its empty default.
+    if (storageSelected) {
+      var req = ++storageReq;
+      await renderStorageFor(storageSelected.dest, req);
+      return;
+    }
+    var req2 = ++storageReq;
+    await renderStorageFor('', req2);
   }
-  /* Hover preview (round 2 #6, dictation #1): hovering a row in
-     Recent Backup Jobs shows THAT job's backup storage in the card
-     at once — its destination, donut %, Used/Free/Total. Leaving
-     the list reverts to EMPTY (the card shows nothing by default).
-     The hover never touches storageDest (the "Open Location"
-     cache), so the revert is a plain forced refresh. */
-  var storageHoverDest = null;
-  var storageHoverTimer = null;
+  /* Storage selection (round 2 #6, review 1 #2): hovering — or
+     clicking — a row in Recent Backup Jobs shows THAT job's backup
+     storage in the card at once: its destination, donut %,
+     Used/Free/Total. The selection is by job id (never by name) and
+     STICKY: leaving the list never clears it, and neither does a
+     background refresh. The selection never touches storageDest (the
+     "Open Location" cache). */
+  /* Resolve a job's destination for the card, by identity: the job's
+     own destination first, then the latest run's OWN destination.
+     The run fallback matters for jobs whose merged destination is
+     empty (a legacy run record with no template): their runs still
+     carry the destination they actually wrote to. A job with no
+     destination anywhere resolves to '' — and the card is left
+     exactly as it is (see selectStorageJob). */
+  function storageDestForJob(job) {
+    if (!job) return '';
+    if (job.destination) return job.destination;
+    var runs = job.runs || (job.raw && job.raw.runs) || [];
+    var best = null, bestT = -1;
+    runs.forEach(function (r) {
+      if (!r || !r.destination) return;
+      var t = r.timestamp ? new Date(r.timestamp).getTime() : 0;
+      if (!best || t >= bestT) { best = r; bestT = t; }
+    });
+    return best ? best.destination : '';
+  }
+  /* The selection itself: a row with no resolvable destination never
+     blanks the card — the last shown storage stays until a row WITH
+     a destination is selected. */
+  function selectStorageJob(job) {
+    if (!job) return;
+    var dest = storageDestForJob(job);
+    if (!dest) return;
+    if (storageSelected && storageSelected.jobId === job.id && storageSelected.dest === dest) return;
+    storageSelected = { jobId: job.id || '', dest: dest };
+    var req = ++storageReq;
+    renderStorageFor(dest, req);
+  }
   /* Debounced (round 3): sweeping the mouse across rows used to fire
      a drive read per row. The read only starts 150ms after the mouse
-     settles on a row, so a quick pass costs nothing. */
-  function showStorageHover(dest) {
+     settles on a row, so a quick pass costs nothing. The hover
+     resolves the row's JOB by id — never by name and never by the
+     bare destination string alone. */
+  function showStorageHover(jobId, dest) {
     if (storageHoverTimer) { clearTimeout(storageHoverTimer); storageHoverTimer = null; }
-    if (dest === storageHoverDest) return;
+    if (storageSelected && storageSelected.jobId === jobId && storageSelected.dest === dest) return;
     storageHoverTimer = setTimeout(function () {
       storageHoverTimer = null;
-      if (dest === storageHoverDest) return;
-      storageHoverDest = dest;
-      var req = ++storageReq;
-      renderStorageFor(dest, req);
+      var job = null;
+      if (jobId) {
+        for (var i = 0; i < jobs.length; i++) { if (jobs[i].id === jobId) { job = jobs[i]; break; } }
+      }
+      if (job) selectStorageJob(job);
+      else if (dest) {
+        // The row's job is gone from the list (deleted mid-hover):
+        // fall back to the row's own destination rather than nothing.
+        if (!storageSelected || storageSelected.dest !== dest) {
+          storageSelected = { jobId: jobId || '', dest: dest };
+          var req = ++storageReq;
+          renderStorageFor(dest, req);
+        }
+      }
     }, 150);
-  }
-  function clearStorageHover() {
-    // A hover that has not fired yet must not fire after the mouse
-    // left — otherwise it would re-show a preview nobody is on.
-    if (storageHoverTimer) { clearTimeout(storageHoverTimer); storageHoverTimer = null; }
-    if (storageHoverDest === null) return;
-    storageHoverDest = null;
-    refreshStorageCard();
   }
 
   /* ---------- history list ---------- */
@@ -644,7 +723,14 @@
        on navigation. A view reached from elsewhere (Back button, jump
        button, Quick Action) shows in the main area on the right while
        the sidebar stays exactly as the user left it. */
-    if (name === 'jobs') renderJobsView();
+    if (name === 'jobs') {
+      /* Review 1 #3: opening the Jobs page never auto-selects a row
+         — the table is full-width with no details panel until the
+         user clicks a row. (Background refreshes via loadJobs() keep
+         the selection; only entering the view clears it.) */
+      jobsSelectedId = null;
+      renderJobsView();
+    }
     if (name === 'logs') { renderLogs(currentLogTab); startLogsAutoRefresh(); }
     else stopLogsAutoRefresh();
     /* The dashboard has nowhere to go back to — hiding its back bar
@@ -665,7 +751,13 @@
     if (name === 'dashboard' || name === 'jobs' || name === 'logs') {
       lastBackupView = name; applyModuleUI('backup');
       setBackTitle('Backup');
-      setAppTitle('Backup Dashboard', 'Manage backups, monitor jobs, and protect your data.');
+      /* Review 1 #7: the big top title is the PAGE title, not the
+         module name — "Backup Dashboard" stays only on the Dashboard
+         itself. Jobs and Logs carry their own titles (their view
+         heads already say "Jobs" / "Logs"). */
+      if (name === 'dashboard') setAppTitle('Backup Dashboard', 'Manage backups, monitor jobs, and protect your data.');
+      else if (name === 'jobs') setAppTitle('Jobs', 'Every backup job — pick one to see its details, run it, or edit it.');
+      else setAppTitle('Logs', 'Today\'s tasks, what finished, what failed or is still waiting for its drive — and the full log.');
     }
     if (name === 'settings') {
       /* A full page, not a drawer: it belongs to the Backup module
@@ -678,17 +770,21 @@
     if (name === 'wizard') {
       /* In-place wizard: it belongs to the Backup module but is NOT
          a lastBackupView — Back / Cancel returns to the view it was
-         opened from (wizardReturnView). */
+         opened from (wizardReturnView). Review 1 #7: the header is
+         "< Back" + "Backup" (the module name) — the card keeps its
+         own title "New Backup Job" (h1 #wizardTitle, unchanged). */
       applyModuleUI('backup');
-      setBackTitle('New Backup Job');
-      setAppTitle('New Backup Job', 'Five quick steps — pick folders, options and encryption.');
+      setBackTitle('Backup');
+      setAppTitle('Backup', 'Five quick steps — pick folders, options and encryption.');
     }
     if (name === 'restore') {
       /* Same rule as the wizard: Back / Cancel returns to
-         wizardReturnView, never to the dashboard unconditionally. */
+         wizardReturnView, never to the dashboard unconditionally.
+         Review 1 #7: the header is "< Back" + "Backup" — the card
+         keeps its own title "Restore Backup" (unchanged). */
       applyModuleUI('backup');
-      setBackTitle('Restore');
-      setAppTitle('Restore Backup', 'Pick a .zip backup file and a folder to restore it into.');
+      setBackTitle('Backup');
+      setAppTitle('Backup', 'Pick a .zip backup file and a folder to restore it into.');
     }
     if (name === 'cloud') {
       lastBackupView = name;
@@ -755,9 +851,17 @@
     var h = document.createElement('h3'); h.className = 'job-name'; h.textContent = job.name;
     var meta = document.createElement('div'); meta.className = 'job-meta';
     var pill = document.createElement('span'); pill.className = 'pill ' + pillClass(status, run.type || 'full'); pill.textContent = status;
-    var when = document.createElement('span'); when.textContent = ' ' + formatDate(run.timestamp);
+    /* Review 1 #6: every run shows its start time, its end time and
+       whether it was scheduled or manual. End time is the existing
+       timestamp field; start time is run.startedAt (ISO string, or
+       null when the run never started — shown as "—"); origin is
+       run.origin ('scheduled' | 'manual', "—" when unknown, e.g. a
+       run still waiting for its drive). */
+    var started = document.createElement('span'); started.textContent = ' Started ' + (run.startedAt ? formatDate(run.startedAt) : '—');
+    var when = document.createElement('span'); when.textContent = ' Ended ' + formatDate(run.timestamp);
+    var origin = document.createElement('span'); origin.textContent = ' ' + (run.origin === 'scheduled' ? 'Scheduled' : run.origin === 'manual' ? 'Manual' : '—');
     var files = document.createElement('span'); files.textContent = ' ' + safeNum(run.files, 0) + ' files · ' + formatBytes(run.size);
-    meta.appendChild(pill); meta.appendChild(when); meta.appendChild(files);
+    meta.appendChild(pill); meta.appendChild(started); meta.appendChild(when); meta.appendChild(origin); meta.appendChild(files);
     body.appendChild(h); body.appendChild(meta);
     var pathLine = document.createElement('div'); pathLine.className = 'job-path';
     pathLine.textContent = (job.source || '—') + '  →  ' + (job.destination || '—');
@@ -817,7 +921,8 @@
       var r = it.run;
       return (it.job.id || it.job.name) + '|' + (r.timestamp || '') + '|' +
         String(r.status || (r.success ? 'COMPLETED' : 'FAILED')).toUpperCase() + '|' +
-        safeNum(r.files, 0) + '|' + (r.size || 0) + '|' + (r.error || '') + '|' + (it.waiting ? 'W' : '');
+        safeNum(r.files, 0) + '|' + (r.size || 0) + '|' + (r.error || '') + '|' + (it.waiting ? 'W' : '') + '|' +
+        (r.startedAt || '') + '|' + (r.origin || '');
     }).join('\n');
     if (sig === lastLogsSig) return;
     lastLogsSig = sig;
@@ -3183,6 +3288,18 @@
         : await api.runFullBackup(cfg);
       if (stopProgress) stopProgress();
       currentRunJobId = null;
+      // Review 1 (queue): a run that lands while another backup is
+      // active returns IMMEDIATELY { success: true, queued: true } —
+      // it is NOT an error and NOT a completion. Hide the progress
+      // card (nothing is running yet for this job), say it is queued,
+      // and refresh the lists; main starts it when the current backup
+      // finishes and notifies jobs-updated then.
+      if (result && result.queued) {
+        hideProgress();
+        toast('Backup queued', (job.name || 'Backup') + ' is queued — it will start when the current backup finishes.', '');
+        await loadJobs();
+        return;
+      }
       if (result && result.status === 'cancelled') {
         // Stopped by the user: the bar never reaches 100% (the run
         // did not finish), and it is neither a success nor a failure.
@@ -4439,7 +4556,10 @@
     });
     var jeb = $('jobsEditBtn'); if (jeb) jeb.addEventListener('click', function () { var j = selectedJob(); if (j) openJobWizard(j); });
     var jdb = $('jobsDeleteBtn'); if (jdb) jdb.addEventListener('click', deleteSelectedJob);
-    var jrf = $('jobsRefreshBtn'); if (jrf) jrf.addEventListener('click', function () { playManualRefreshAnim(); refreshJobs(); });
+    /* Review 1 #4: the labeled Jobs Refresh button is gone (removed
+       from the toolbar in index.html) — the topbar ⟳ icon next to
+       the gear is the only refresh now, and it already refreshes the
+       Jobs list (refreshJobs → loadJobs), so nothing is lost. */
     var jch = $('jobsClearHistoryBtn'); if (jch) jch.addEventListener('click', function () {
       if (!api || typeof api.clearJobHistory !== 'function') return;
       askConfirm('Delete ALL jobs? This removes every job template, its run history, its waiting state and its schedule. This cannot be undone.', async function () {
@@ -4457,6 +4577,26 @@
     var jdr = $('jobsDetailsRun'); if (jdr) jdr.addEventListener('click', function () { var j = selectedJob(); if (j) runBackup(j, false); });
     var jdrs = $('jobsDetailsRestore'); if (jdrs) jdrs.addEventListener('click', function () { var j = selectedJob(); if (j) openRestore(j); });
     var jde = $('jobsDetailsEdit'); if (jde) jde.addEventListener('click', function () { var j = selectedJob(); if (j) openJobWizard(j); });
+    /* Review 1 #3: click-outside clears the Jobs selection — clicking
+       empty space in the main area (not a row, not the details panel,
+       not the toolbar / chips / header / topbar) hides the details
+       panel and returns the table to full width. The toolbar buttons
+       keep working on the selection while it exists; with nothing
+       selected they are disabled and their handlers no-op
+       (selectedJob() returns null), so they can never act on a stale
+       selection. (A row click re-renders the table first, which
+       detaches the clicked row — its closest() then finds no .main
+       ancestor, so the handler below returns without clearing the
+       just-made selection.) */
+    document.addEventListener('click', function (ev) {
+      if (currentView !== 'jobs' || !jobsSelectedId) return;
+      var t = ev.target;
+      if (!t || !t.closest) return;
+      if (t.closest('#jobsTableBody, #jobsDetails, .jobs-toolbar, .jobs-chips, .view-head, .topbar, .backbar')) return;
+      if (!t.closest('.main')) return;
+      jobsSelectedId = null;
+      renderJobsView();
+    });
     /* Live % for the Jobs details progress bar (dictation #2): one
        persistent backup-progress subscription, separate from the
        progress card's per-run one. Manual runs carry the job id in
@@ -4489,19 +4629,20 @@
     /* Round 2 #10: Backup Settings and Check Storage were removed
        from Quick Actions — the gear (top bar) opens Settings, and
        the storage card re-reads on its own. */
-    /* Recent Backup Jobs hover (round 2 #6): the row under the mouse
-       drives the Backup Storage card; leaving the list reverts. */
+    /* Recent Backup Jobs hover (round 2 #6, review 1 #2): the row
+       under the mouse drives the Backup Storage card — by job id,
+       and STICKY: there is no mouseleave handler any more, so
+       leaving the list never clears the card. */
     var drb = $('dashRecentBody');
     if (drb) {
       drb.addEventListener('mouseover', function (e) {
         var tr = e.target && e.target.closest ? e.target.closest('tr') : null;
         if (!tr || !drb.contains(tr)) return;
-        showStorageHover(tr.dataset.dest || '');
+        showStorageHover(tr.dataset.jobId || '', tr.dataset.dest || '');
       });
-      drb.addEventListener('mouseleave', clearStorageHover);
     }
     var dopen = $('dashOpenLocation'); if (dopen) dopen.addEventListener('click', function () {
-      var dest = storageHoverDest === null ? storageDest : storageHoverDest;
+      var dest = (storageSelected && storageSelected.dest) || storageDest;
       if (dest && api && typeof api.openPath === 'function') api.openPath(dest).catch(function () {});
     });
 
