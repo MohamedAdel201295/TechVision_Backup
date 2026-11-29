@@ -329,7 +329,7 @@
           <label for="vaultNewPassConfirm">Confirm master password</label>
           <input type="password" id="vaultNewPassConfirm" placeholder="Repeat the master password" autocomplete="new-password">
         </div>
-        <p id="vaultResetWarning" style="display:none; color:#e07b7b; margin:0 0 8px; font-size:12px;">You are creating a NEW master password because the old one is lost. Every password saved with the old one — encrypted backups, Cloud servers, email and Tailscale — will stop working and cannot be recovered. Only do this if you are sure.</p>
+        <p id="vaultResetWarning" style="display:none; color:#e07b7b; margin:0 0 8px; font-size:12px;">You are creating a NEW master password because the old one is lost. Every password saved with the old one — encrypted backups, Cloud servers, email and Tailscale — will stop working and cannot be recovered. The saved jobs, history, settings, Cloud servers, WireGuard and VPN setup are wiped too, so the program starts blank. A backup copy of everything is kept on disk first, so nothing is silently destroyed. Only do this if you are sure.</p>
         <button class="btn" type="button" id="vaultSetupBtn" style="margin-top:4px;">Set master password</button>
       </div>
       <div id="vaultChangeBox" style="display:none;">
@@ -518,7 +518,7 @@
       </div>
       <div class="card cloud-section cloud-server-users">
       <h3 style="margin:0 0 4px;font-size:14px;">Users</h3>
-      <p class="cloud-muted" style="margin:0 0 8px;">Each user sees only their own folder. Give a user the whole drive (D:\) or one folder (D:\HR). Passwords are stored hashed, never in plain text.</p>
+      <p class="cloud-muted" style="margin:0 0 8px;">Each user sees only their own folders — give a user the whole drive (D:\) or one folder (D:\HR), or several folders at once. Passwords are stored hashed, never in plain text.</p>
       <div id="cloudUsersList" class="job-list"></div>
       <div class="cloud-form-grid">
       <div class="field">
@@ -542,6 +542,34 @@
       </div>
       </div>
       <button class="btn" type="button" id="cloudUserAddBtn">＋ Add user</button>
+      <div id="cloudUserEditForm" style="display:none; margin-top:12px; border-top:1px solid var(--border); padding-top:12px;">
+        <h3 style="margin:0 0 8px;font-size:14px;">Edit user — <span id="cloudEditTitle"></span></h3>
+        <div class="cloud-form-grid">
+          <div class="field">
+            <label for="cloudEditName">User name</label>
+            <input type="text" id="cloudEditName" autocomplete="off">
+          </div>
+          <div class="field">
+            <label for="cloudEditPass">New password (blank keeps the old one)</label>
+            <input type="password" id="cloudEditPass" placeholder="Leave blank to keep" autocomplete="new-password">
+            <div class="hint">At least 12 characters when you set a new one.</div>
+          </div>
+        </div>
+        <div class="field">
+          <label>Folders this user can see</label>
+          <div id="cloudEditRoots"></div>
+          <button class="btn" type="button" id="cloudEditAddRootBtn" style="margin-top:6px;">＋ Add folder</button>
+          <div class="hint">Each folder appears as its own folder at the top of the user's Cloud. A user needs at least one folder.</div>
+        </div>
+        <div class="toggle-row">
+          <div><div class="t-label">Can write</div><div class="t-sub">Upload, delete, rename.</div></div>
+          <label class="switch"><input type="checkbox" id="cloudEditCanWrite" checked><span class="slider"></span></label>
+        </div>
+        <div style="display:flex; gap:8px; margin-top:10px;">
+          <button class="btn btn-primary" type="button" id="cloudEditSaveBtn">Save changes</button>
+          <button class="btn" type="button" id="cloudEditCancelBtn">Cancel</button>
+        </div>
+      </div>
       </div>
     </div>
     <div id="cloudClientPanel" style="display:none;">
@@ -611,6 +639,7 @@
       <div id="cloudBrowser" class="card cloud-section" style="display:none; margin-top:16px;">
         <div class="cloud-browser-head">
           <div id="cloudCrumbs" class="cloud-crumbs"></div>
+          <select id="cloudServerSwitch" title="Switch between the servers you are connected to" style="display:none; max-width:260px;"></select>
         </div>
         <div class="cloud-conn-banner" id="cloudConnBanner" style="display:none;"></div>
         <div class="cloud-browser-toolbar">
@@ -654,6 +683,7 @@
       <h3 style="margin:14px 0 4px;font-size:16px;">Map network — open a server as a drive</h3>
       <div class="card cloud-section">
       <p class="cloud-muted" style="margin:0 0 8px;">Files open directly from the drive — no download. Edits save back to the server.</p>
+      <div class="hint" id="cloudMapElevated"></div>
       <div class="field">
         <label for="cloudMapServer">Server</label>
         <select id="cloudMapServer"></select>
@@ -1106,21 +1136,7 @@
           </div>
         </section>
         <section class="restore-step">
-          <div class="restore-step-head"><span class="restore-step-num">2</span><h3>Restore From</h3></div>
-          <div class="restore-mode-card">
-            <div class="restore-mode-title">↺ Restore All</div>
-            <div class="restore-mode-sub">Restore every file in the backup.</div>
-          </div>
-        </section>
-        <section class="restore-step">
-          <div class="restore-step-head"><span class="restore-step-num">3</span><h3>Restore To</h3></div>
-          <div class="field">
-            <div class="radio-row">
-              <label><input type="radio" name="restoreDest" value="original" id="restoreDestOriginal"> Original Location <span style="color:var(--muted-2);font-size:12px;">(Recommended)</span></label>
-              <label><input type="radio" name="restoreDest" value="custom" id="restoreDestCustom" checked> Custom Location</label>
-            </div>
-            <div class="hint" id="restoreOriginalHint" style="display:none;">Open Restore from a job to use its original location.</div>
-          </div>
+          <div class="restore-step-head"><span class="restore-step-num">2</span><h3>Restore To</h3></div>
           <div class="field">
             <label for="restoreTo">Destination folder</label>
             <div class="input-row">
@@ -1236,6 +1252,24 @@
     <button class="btn btn-ghost" type="button" id="cloudPromptCancel">Cancel</button>
   </div>
 </div>
+<div class="backdrop" id="cloudCredBackdrop"></div>
+<div class="confirm-modal" id="cloudCredModal" role="dialog" aria-labelledby="cloudCredTitle" style="display:none;">
+  <h3 id="cloudCredTitle">Sign in to open this file</h3>
+  <p id="cloudCredSub">This server needs a user name and password before the file can open. They are saved on this device, so you only enter them once.</p>
+  <div class="field">
+    <label for="cloudCredUser">User name</label>
+    <input type="text" id="cloudCredUser" autocomplete="username">
+  </div>
+  <div class="field">
+    <label for="cloudCredPass">Password</label>
+    <input type="password" id="cloudCredPass" placeholder="Password of this user" autocomplete="current-password">
+  </div>
+  <p class="field-error" id="cloudCredError" style="display:none;"></p>
+  <div class="confirm-actions">
+    <button class="btn btn-primary" type="button" id="cloudCredOpen">Open</button>
+    <button class="btn btn-ghost" type="button" id="cloudCredCancel">Cancel</button>
+  </div>
+</div>
 <div class="backdrop" id="vaultBackdrop"></div>
 <div class="confirm-modal" id="vaultModal" role="alertdialog" aria-labelledby="vaultModalTitle" style="display:none;">
   <h3 id="vaultModalTitle">🔒 Unlock the vault</h3>
@@ -1250,7 +1284,7 @@
     <button class="btn btn-ghost" type="button" id="vaultUnlockSkip">Skip for now</button>
   </div>
   <button class="btn btn-ghost" type="button" id="vaultResetBtn" style="display:none; margin-top:10px;">I forgot it — create a new master password instead</button>
-  <p style="font-size:12px; color:var(--muted); margin:10px 0 0;">Skipping leaves the vault locked: scheduled encrypted backups will not run, and manual runs will ask for the job password instead.</p>
+  <p style="font-size:12px; color:var(--muted); margin:10px 0 0;">Skipping leaves the program blank: no jobs, history or settings are shown until the correct master password is entered. Scheduled backups will not run while it is locked, and manual runs will ask for the job password instead.</p>
 </div>
 <div class="backdrop" id="masterKeyBackdrop"></div>
 <div class="confirm-modal" id="masterKeyModal" role="alertdialog" aria-labelledby="masterKeyTitle" style="display:none;">
@@ -1273,6 +1307,14 @@
   <div class="confirm-actions">
     <button class="btn btn-primary" type="button" id="jobPwRun">Run backup</button>
     <button class="btn btn-ghost" type="button" id="jobPwCancel">Cancel</button>
+  </div>
+</div>
+<div id="gateOverlay">
+  <div class="gate-card">
+    <div class="gate-lock">🔒</div>
+    <h2>TechVision is locked</h2>
+    <p>Enter your master password to see your jobs, history, settings, Cloud servers and VPN setup. Without it, the program stays blank.</p>
+    <button class="btn btn-primary" type="button" id="gateUnlockBtn">Enter master password</button>
   </div>
 </div>
 <div class="toasts" id="toasts" aria-live="polite"></div>

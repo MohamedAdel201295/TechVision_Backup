@@ -145,6 +145,76 @@ function tailnetFromDns(dnsName) {
   return null;
 }
 
+// A MagicDNS name as Tailscale reports it, normalised for use as a
+// server address: lower-cased, no trailing dot (some Tailscale
+// builds report the FQDN with one). Returns null for anything that
+// is not a plausible "machine.tailnet.ts.net" name.
+function normalizeMagicDnsName(name) {
+  const n = String(name || '').trim().toLowerCase().replace(/\.$/, '');
+  if (!n || n.indexOf('.') < 0 || /[^a-z0-9.-]/.test(n)) return null;
+  return n;
+}
+
+// Is this IPv4 address inside Tailscale's CGNAT range
+// (100.64.0.0/10)? That is the only range a Tailscale IP ever comes
+// from — a LAN address (192.168.x, 10.x) is never one.
+function isTailscaleIpv4(ip) {
+  const p = String(ip || '').trim().split('.');
+  if (p.length !== 4) return false;
+  const nums = p.map((x) => Number(x));
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  return nums[0] === 100 && nums[1] >= 64 && nums[1] <= 127;
+}
+
+// One `tailscale status --json` read, parsed — or null when the CLI
+// is missing, not running, or its output cannot be parsed. Shared
+// by the two lookups below so each of them spawns the CLI once.
+async function readTailscaleStatusJson() {
+  try {
+    const r = await runCli(['status', '--json'], 8000);
+    if (!r || r.notFound || r.timedOut || !r.stdout) return null;
+    const j = JSON.parse(r.stdout);
+    return (j && typeof j === 'object') ? j : null;
+  } catch (e) { return null; }
+}
+
+// This machine's own MagicDNS name ("machine.tailnet.ts.net"), or
+// null when Tailscale is not installed / not running. The Cloud
+// server records it in its config so it can put it in the
+// certificate SANs and advertise it to clients (see cloud-server.js:
+// it is the one alternate name for the server that a remote
+// Tailscale client can actually reach under a different Windows
+// server name — the 1219 retry).
+async function tailscaleSelfDnsName() {
+  const j = await readTailscaleStatusJson();
+  if (!j) return null;
+  return normalizeMagicDnsName(j.Self && j.Self.DNSName);
+}
+
+// The MagicDNS name of the tailnet node that owns `ip` — this
+// machine itself or one of its peers — or null when the address is
+// not a Tailscale address of any node this machine can see (or
+// Tailscale is not running). The Cloud client uses this to derive
+// an alternate name for a server it reached by Tailscale IP, even
+// when the server itself is too old to advertise one.
+async function tailscaleDnsNameForIp(ip) {
+  const target = String(ip || '').trim();
+  if (!isTailscaleIpv4(target)) return null;
+  const j = await readTailscaleStatusJson();
+  if (!j) return null;
+  const nodes = [];
+  if (j.Self) nodes.push(j.Self);
+  const peerMap = j.Peer || {};
+  for (const id of Object.keys(peerMap)) nodes.push(peerMap[id] || {});
+  for (const n of nodes) {
+    const ips = Array.isArray(n.TailscaleIPs) ? n.TailscaleIPs : [];
+    if (ips.some((a) => String(a || '').trim() === target)) {
+      return normalizeMagicDnsName(n.DNSName);
+    }
+  }
+  return null;
+}
+
 async function getStatus() {
   const r = await runCli(['status', '--json'], 10000);
   if (r.notFound) return { installed: false, connected: false, error: 'Tailscale is not installed on this computer.' };
@@ -163,6 +233,7 @@ async function getStatus() {
     peers.push({
       id,
       name: p.HostName || p.DNSName || id,
+      dnsName: normalizeMagicDnsName(p.DNSName),
       ip: (p.TailscaleIPs && p.TailscaleIPs[0]) || null,
       os: p.OS || '',
       online: !!p.Online,
@@ -185,6 +256,7 @@ async function getStatus() {
     needsLogin: backend === 'NeedsLogin',
     authUrl: j.AuthURL || null,
     selfName: self.HostName || null,
+    selfDnsName: normalizeMagicDnsName(self.DNSName),
     selfIp,
     deviceId: self.ID || null, // the node ID the Tailscale API needs
     tailnet: tailnetFromDns(self.DNSName),
@@ -601,6 +673,7 @@ module.exports = {
   installAndConnect, downloadFile, verifySignature, parseSignatureResult, extractLoginUrl, MSI_URL,
   disableKeyExpiry, enableKeyExpiry, getKeyExpiryState, verifyApiAuth, disableKeyExpiryViaApi, exchangeOAuthToken, getDeviceRoutes, approveRoutes, pickLanSubnet, tailnetFromDns, buildInstallScript,
   parseTasklistOutput, guiRunning, ensureGuiRunning, backendState,
+  normalizeMagicDnsName, isTailscaleIpv4, tailscaleSelfDnsName, tailscaleDnsNameForIp,
 };
 
 /* ---------- Auto-install (Windows only) ----------

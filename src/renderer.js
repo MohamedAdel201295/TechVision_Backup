@@ -1110,11 +1110,19 @@
 
   /* ---------- TechVision Cloud ---------- */
   var cloudCfg = null;           // last cloud-get-config result
+  var cloudSelectedUser = null;  // server user whose card is selected (shows Delete + Edit)
+  var cloudEditingUser = null;   // server user open in the Edit form, if any
   var cloudPanel = 'home';       // 'home' | 'server' | 'client' | 'mapdrive'
   var wgPanel = 'server';        // 'server' | 'nat' — WireGuard tabs
   var cloudSelected = null;      // saved server record being connected to
   var cloudPendingProbe = null;  // { fingerprint, certPem, changed } awaiting trust
-  var cloudConn = null;          // { serverId, info } while connected
+  var cloudConn = null;          // { serverId, info } of the VIEWED connection
+  // Every live connection, keyed by server record id: two records
+  // for the same server (Mohamed / Mohamed 2) stay connected at the
+  // same time — connecting one must never flip the other one to
+  // "not connected". cloudConn above is the one the file browser is
+  // showing; badges, the Map panel and the poller read this map.
+  var cloudConns = {};
   var cloudPath = '';            // current remote path, '' = root, '/' separators
   var cloudTransferTimer = null;
 
@@ -1127,6 +1135,12 @@
     if (!api || typeof api.cloudGetConfig !== 'function') return;
     try {
       cloudCfg = await api.cloudGetConfig();
+      // Entry gate: while locked the config comes back empty — the
+      // panels render with no servers and no clients, never the
+      // saved ones.
+      if (cloudCfg && cloudCfg.locked) {
+        cloudCfg = { openMode: 'direct', server: { enabled: false, port: 8443, running: false, users: [], fingerprint: null, accessMode: 'normal', ddnsHostname: '' }, clients: [] };
+      }
       renderCloudOpenMode();
       renderCloudHome();
       if (cloudPanel === 'server') renderCloudServer();
@@ -1189,11 +1203,12 @@
     var sp = $('cloudServerModePort'); if (sp) sp.textContent = String(s.port || 8443);
     var su = $('cloudServerModeUsers'); if (su) su.textContent = String((s.users || []).length);
     var cb = $('cloudClientModeBadge');
+    var _liveCount = Object.keys(cloudConns).length;
     if (cb) {
-      cb.textContent = cloudConn ? 'Connected' : 'Not connected';
-      cb.className = 'pill ' + (cloudConn ? 'pill-completed' : 'pill-pending');
+      cb.textContent = _liveCount ? 'Connected' + (_liveCount > 1 ? ' (' + _liveCount + ')' : '') : 'Not connected';
+      cb.className = 'pill ' + (_liveCount ? 'pill-completed' : 'pill-pending');
     }
-    var ca = $('cloudClientModeAddr'); if (ca) ca.textContent = cloudConn ? (cloudConn.name || '—') : '—';
+    var ca = $('cloudClientModeAddr'); if (ca) ca.textContent = cloudConn ? ((cloudConn.name || '—') + ' — user ' + (cloudConn.info && cloudConn.info.user ? cloudConn.info.user : '—')) : '—';
     var cc = $('cloudClientModeCount'); if (cc) cc.textContent = String(((cloudCfg.clients) || []).length);
   }
 
@@ -1441,30 +1456,93 @@
       }
       users.forEach(function (u) {
         var card = document.createElement('div');
-        card.className = 'job-card';
+        card.className = 'job-card' + (cloudSelectedUser === u.name ? ' selected' : '');
+        // Click a row to select it — Delete and Edit appear beside
+        // it, like the Jobs details-on-click pattern. Nothing is
+        // deleted or edited by the click itself.
+        card.addEventListener('click', function () {
+          cloudSelectedUser = (cloudSelectedUser === u.name) ? null : u.name;
+          if (cloudSelectedUser !== u.name) closeCloudUserEdit();
+          renderCloudServer();
+        });
         var body = document.createElement('div'); body.className = 'job-body';
         var h = document.createElement('h3'); h.className = 'job-name'; h.textContent = u.name;
         var meta = document.createElement('div'); meta.className = 'job-meta';
-        meta.textContent = (u.canWrite ? 'Read + write' : 'Read-only') + ' — ' + u.root;
-        meta.title = u.root;
+        var roots = (u.roots && u.roots.length) ? u.roots : [u.root];
+        meta.textContent = (u.canWrite ? 'Read + write' : 'Read-only') + ' — ' + roots.join(' · ');
+        meta.title = roots.join('\n');
         var acts = document.createElement('div'); acts.className = 'drawer-actions';
-        var del = document.createElement('button'); del.className = 'btn btn-danger btn-sm'; del.type = 'button'; del.textContent = '🗑 Delete user';
-        del.addEventListener('click', function () {
-          askConfirm('Delete user "' + u.name + '"? They will no longer be able to connect.', async function () {
-            if (!api || typeof api.cloudUserRemove !== 'function') return cloudMissing();
-            try {
-              var r = await api.cloudUserRemove(u.name);
-              if (r && r.success) { toast('User deleted', u.name + ' was removed.', 'success'); await loadCloud(); }
-              else toast('Delete failed', (r && r.error) || 'Could not delete user.', 'error');
-            } catch (e) { toast('Delete error', e && e.message ? e.message : 'Could not delete user.', 'error'); }
+        if (cloudSelectedUser === u.name) {
+          var edit = document.createElement('button'); edit.className = 'btn btn-sm'; edit.type = 'button'; edit.textContent = '✎ Edit user';
+          edit.addEventListener('click', function (ev) { ev.stopPropagation(); openCloudUserEdit(u); });
+          acts.appendChild(edit);
+          var del = document.createElement('button'); del.className = 'btn btn-danger btn-sm'; del.type = 'button'; del.textContent = '🗑 Delete user';
+          del.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            askConfirm('Delete user "' + u.name + '"? They will no longer be able to connect.', async function () {
+              if (!api || typeof api.cloudUserRemove !== 'function') return cloudMissing();
+              try {
+                var r = await api.cloudUserRemove(u.name);
+                if (r && r.success) { cloudSelectedUser = null; closeCloudUserEdit(); toast('User deleted', u.name + ' was removed.', 'success'); await loadCloud(); }
+                else toast('Delete failed', (r && r.error) || 'Could not delete user.', 'error');
+              } catch (e) { toast('Delete error', e && e.message ? e.message : 'Could not delete user.', 'error'); }
+            });
           });
-        });
-        acts.appendChild(del);
+          acts.appendChild(del);
+        }
         body.appendChild(h); body.appendChild(meta);
         card.appendChild(body); card.appendChild(acts);
         list.appendChild(card);
       });
     }
+    // The edited user vanished (deleted from another view): close
+    // the form instead of editing a ghost.
+    if (cloudEditingUser && !(users || []).some(function (x) { return x.name === cloudEditingUser; })) closeCloudUserEdit();
+  }
+
+  // --- Edit user form (Server tab) ---
+  function cloudEditRootRow(value) {
+    var row = document.createElement('div');
+    row.style.cssText = 'display:flex; gap:8px; margin-bottom:6px;';
+    var input = document.createElement('input');
+    input.type = 'text'; input.className = 'cloud-edit-root'; input.autocomplete = 'off';
+    input.placeholder = 'D:\\ or D:\\HR'; input.style.flex = '1'; input.value = value || '';
+    var browse = document.createElement('button');
+    browse.className = 'btn'; browse.type = 'button'; browse.textContent = 'Browse…';
+    browse.addEventListener('click', async function () {
+      if (!api || typeof api.showOpenDialog !== 'function') return cloudMissing();
+      try {
+        var pick = await api.showOpenDialog({ properties: ['openDirectory'] });
+        if (pick && !pick.canceled && pick.filePaths && pick.filePaths.length) input.value = pick.filePaths[0];
+      } catch (e) { toast('Browse error', e && e.message ? e.message : 'Could not open the folder picker.', 'error'); }
+    });
+    var remove = document.createElement('button');
+    remove.className = 'btn'; remove.type = 'button'; remove.textContent = '✕'; remove.title = 'Remove this folder';
+    remove.addEventListener('click', function () {
+      var rows = document.querySelectorAll('#cloudEditRoots .cloud-edit-root');
+      if (rows.length <= 1) { toast('One folder is required', 'A user needs at least one folder.', 'warning'); return; }
+      row.remove();
+    });
+    row.appendChild(input); row.appendChild(browse); row.appendChild(remove);
+    return row;
+  }
+  function openCloudUserEdit(u) {
+    cloudEditingUser = u.name;
+    var t = $('cloudEditTitle'); if (t) t.textContent = u.name;
+    var n = $('cloudEditName'); if (n) n.value = u.name;
+    var p = $('cloudEditPass'); if (p) p.value = '';
+    var w = $('cloudEditCanWrite'); if (w) w.checked = !!u.canWrite;
+    var box = $('cloudEditRoots');
+    if (box) {
+      box.innerHTML = '';
+      var roots = (u.roots && u.roots.length) ? u.roots : [u.root];
+      roots.forEach(function (r) { box.appendChild(cloudEditRootRow(r)); });
+    }
+    var f = $('cloudUserEditForm'); if (f) { f.style.display = ''; f.scrollIntoView({ block: 'nearest' }); }
+  }
+  function closeCloudUserEdit() {
+    cloudEditingUser = null;
+    var f = $('cloudUserEditForm'); if (f) f.style.display = 'none';
   }
 
   function renderCloudClientList() {
@@ -1499,11 +1577,11 @@
       // Connect again — Disconnect lives here on the card too (round
       // 2 #8), next to the badge, so Connect / Disconnect / Forget
       // are all together on the card.
-      if (cloudConn && cloudConn.serverId === srv.id) {
+      if (cloudConns[srv.id]) {
         var badge = document.createElement('span'); badge.className = 'cloud-connected-badge'; badge.textContent = '● Connected';
         acts.appendChild(badge);
         var disc = document.createElement('button'); disc.className = 'btn btn-ghost btn-sm'; disc.type = 'button'; disc.textContent = 'Disconnect';
-        disc.addEventListener('click', function () { cloudDisconnect(); });
+        disc.addEventListener('click', function () { cloudDisconnect(srv.id); });
         acts.appendChild(disc);
       } else {
         // One click when the password is saved on this device: connect
@@ -1521,7 +1599,22 @@
         forget = document.createElement('button'); forget.className = 'btn btn-ghost btn-sm'; forget.type = 'button'; forget.textContent = '🔑 Forget password';
         forget.addEventListener('click', async function () {
           if (!api || typeof api.cloudClientForgetPassword !== 'function') return cloudMissing();
-          try { var r = await api.cloudClientForgetPassword(srv.id); if (r && r.success) { toast('Cloud', 'Saved password forgotten — you will type it next time.', 'success'); await loadCloud(); } else toast('Forget failed', (r && r.error) || 'Could not forget the password.', 'error'); }
+          try {
+            var r = await api.cloudClientForgetPassword(srv.id);
+            if (r && r.success) {
+              // Forget disconnects the server (main drops the session),
+              // so the renderer must drop its side too: no Connected
+              // badge, no file browser, no poller, no pending trust
+              // offer and no connect box for that server. The card
+              // re-renders from the reloaded config, which now has no
+              // fingerprint — so nothing Trust-related shows until the
+              // user trusts the server again on the next connect.
+              if (cloudConns[srv.id]) await cloudDisconnect(srv.id);
+              closeCloudConnect();
+              toast('Cloud', 'Saved password forgotten — disconnected. The next open will ask for the user name and password again.', 'success');
+              await loadCloud();
+            } else toast('Forget failed', (r && r.error) || 'Could not forget the password.', 'error');
+          }
           catch (e) { toast('Forget error', e && e.message ? e.message : 'Could not forget the password.', 'error'); }
         });
       }
@@ -1530,7 +1623,7 @@
         askConfirm('Remove server "' + srv.name + '" from the list?', async function () {
           if (!api || typeof api.cloudClientRemove !== 'function') return cloudMissing();
           try {
-            if (cloudConn && cloudConn.serverId === srv.id) await cloudDisconnect();
+            if (cloudConns[srv.id]) await cloudDisconnect(srv.id);
             await api.cloudClientRemove(srv.id); await loadCloud();
           }
           catch (e) { toast('Remove error', e && e.message ? e.message : 'Could not remove server.', 'error'); }
@@ -1592,7 +1685,9 @@
     servers.forEach(function (srv) {
       var o = document.createElement('option');
       o.value = srv.id;
-      o.textContent = srv.name + ' — ' + srv.host + ':' + srv.port + ' (' + (srv.accessMode === 'tailscale' ? 'Tailscale' : srv.accessMode === 'wireguard' ? 'WireGuard' : 'Normal') + ')';
+      // The user name is part of the option: two records for the
+      // same server (Mohamed / Mohamed 2) used to look identical.
+      o.textContent = srv.name + ' — user ' + (srv.user || '—') + ' — ' + srv.host + ':' + srv.port + ' (' + (srv.accessMode === 'tailscale' ? 'Tailscale' : srv.accessMode === 'wireguard' ? 'WireGuard' : 'Normal') + ')';
       sel.appendChild(o);
     });
     if (prevServer) { for (var i = 0; i < sel.options.length; i++) if (sel.options[i].value === prevServer) { sel.value = prevServer; break; } }
@@ -1605,7 +1700,6 @@
       statusEl.textContent = 'No servers yet — add one in the Client tab first.';
       return;
     }
-    if (mapBtn) mapBtn.disabled = false;
     var status = null;
     try {
       if (api && typeof api.cloudMapdriveStatus === 'function') status = await api.cloudMapdriveStatus();
@@ -1635,7 +1729,8 @@
       cloudMapCurrentLetter = mapping.letter;
       if (disBtn) disBtn.style.display = '';
       if (expBtn) expBtn.style.display = '';
-      statusEl.textContent = 'Mapped: ' + mapping.letter + ': → ' + (mapping.name || mapping.host) + ' (' + mapping.host + ':' + mapping.port + ')';
+      statusEl.textContent = 'Mapped: ' + mapping.letter + ': → ' + (mapping.name || mapping.host) + ' (' + mapping.host + ':' + mapping.port + ')'
+        + (mapping.connected === false ? ' — disconnected. The drive is still there — connect in the Client tab to use it again.' : '');
     } else if (mapping && mapping.status === 'password-needed') {
       cloudMapCurrentLetter = null;
       if (disBtn) disBtn.style.display = 'none';
@@ -1662,9 +1757,34 @@
     // Say the connection state here too, before the user presses Map:
     // mapping needs a live Client connection to this server (the
     // guard in cloudMapDriveAction), not just a saved record.
-    var connectedHere = !!(cloudConn && cloudConn.serverId === serverId);
+    var connectedHere = !!cloudConns[serverId];
     if (srvHint) srvHint.textContent = (hasPassword ? 'Pick a saved server from the Client tab.' : 'This server has no saved password — connect once in the Client tab first.')
       + (connectedHere ? '' : ' Not connected — connect in the Client tab before mapping.');
+    // The Map button stays disabled until this server is connected:
+    // pressing it while not connected used to flash a small toast
+    // and yank the user to the Client tab. The hint above says why.
+    // It also follows the MAIN process's session state for a mapped
+    // drive: after a Client disconnect the renderer may still hold
+    // a stale connection entry (a session dropped in main), but the
+    // status payload says connected:false — the button must not
+    // stay enabled on that stale entry.
+    if (mapBtn) mapBtn.disabled = !connectedHere || (mapping && mapping.connected === false);
+    // The not-connected error lives INLINE in the status line (under
+    // the button) and stays there across re-renders — it is the same
+    // message the refused Map press shows, not a toast that vanishes.
+    if (!connectedHere && (!mapping || mapping.status === 'not-mapped')) {
+      statusEl.textContent = 'Not connected — connect in the Client tab first, then map the drive.';
+    }
+    // Which session this drive belongs to: the mapping is created
+    // in the session the app runs in, never the other one — an
+    // elevated run maps in the admin session, a normal run in the
+    // user session.
+    var elevEl = $('cloudMapElevated');
+    if (elevEl) {
+      if (status && status.elevated === true) elevEl.textContent = 'Running as administrator — this mapping belongs to the admin session. It shows in an administrator Explorer / command prompt, not in a normal one.';
+      else if (status && status.elevated === false) elevEl.textContent = 'Running as a normal user — this mapping belongs to your user session.';
+      else elevEl.textContent = '';
+    }
   }
 
   async function cloudMapDriveAction() {
@@ -1675,23 +1795,29 @@
     if (!serverId) { toast('No server', 'Add a server in the Client tab first.', 'error'); return; }
     if (!api || typeof api.cloudMapdriveMap !== 'function') return cloudMissing();
     var statusEl = $('cloudMapStatus');
+    // Not connected to this server: say so INLINE in the Map panel
+    // status line and STAY here — no small toast, no jump to the
+    // Client tab. The button is disabled in this state already; this
+    // is the backstop for a race between render and press.
+    var connectedHere = !!cloudConns[serverId];
+    if (!connectedHere) {
+      if (statusEl) statusEl.textContent = 'Not connected — connect in the Client tab first, then map the drive.';
+      return;
+    }
     if (statusEl) statusEl.textContent = 'Mapping… (Windows may ask for administrator permission once, to trust the server certificate.)';
     try {
       var r = await api.cloudMapdriveMap(serverId, letterSel ? letterSel.value : 'Z', !!(recBox && recBox.checked));
       if (r && r.success) {
-        toast('Drive mapped', 'The server is now drive ' + r.letter + ': — open files straight from it.', 'success');
+        toast('Drive mapped', 'The server is now drive ' + r.letter + ':' + (r.viaAltHost ? ' — reached under its alternate address (' + (r.host || '') + '), because Windows allows only one login per server name.' : ' — open files straight from it.'), 'success');
         cloudMapInvalidateCache();
       } else if (r && r.error === 'password-needed') {
         toast('Password needed', 'Save the server password in the Client tab first — connect once with the password, and it is saved on this device.', 'error');
       } else if (r && r.error === 'not-connected') {
-        // Client-connection guard: never attempt the mapping when
-        // the Client is not connected to this server. Say so, then
-        // jump to the Client tab with this server selected, so
-        // Connect is one click away — then he maps from here.
-        toast('Not connected', 'You are not connected to this server in the Client tab. Connect first, then map the drive.', 'error');
-        var srv = (cloudCfg && cloudCfg.clients || []).find(function (c) { return c.id === serverId; });
-        if (srv) selectCloudServer(srv);
-        showCloudPanel('client');
+        // Backstop for the same guard in the main process (the
+        // connection dropped between the check above and the call):
+        // inline and stay, exactly like the local check.
+        if (statusEl) statusEl.textContent = 'Not connected — connect in the Client tab first, then map the drive.';
+        return;
       } else {
         toast('Mapping failed', (r && r.error) || 'Could not map the drive.', 'error');
       }
@@ -1893,7 +2019,9 @@
       }
       // `selected` is a local copy, so closeCloudConnect() clearing
       // cloudSelected below cannot lose the server name.
-      cloudConn = { serverId: selected.id, info: r.info, name: selected.name };
+      var _conn = { serverId: selected.id, info: r.info, name: selected.name };
+      cloudConns[selected.id] = _conn;
+      cloudConn = _conn;
       cloudMapInvalidateCache();
       closeCloudConnect();
       cloudPath = '';
@@ -1931,25 +2059,48 @@
     }
   }
 
-  async function cloudDisconnect() {
+  // Disconnect ONE server (serverId, default = the viewed one).
+  // The other live connections are never touched: their sessions
+  // stay, their cards keep the Connected badge, and if the
+  // disconnected one was the viewed one the browser switches to
+  // another still-connected server instead of hiding.
+  async function cloudDisconnect(serverId) {
     cloudHideContextMenu();
-    if (cloudConn && api && typeof api.cloudClientDisconnect === 'function') {
-      try { await api.cloudClientDisconnect(cloudConn.serverId); } catch (e) {}
+    var targetId = serverId || (cloudConn && cloudConn.serverId);
+    if (targetId && api && typeof api.cloudClientDisconnect === 'function') {
+      try { await api.cloudClientDisconnect(targetId); } catch (e) {}
     }
-    cloudStopPoller();
-    cloudLinkDown = false;
-    cloudReloginTried = false;
-    cloudSetConnBanner(false);
-    cloudConn = null;
-    cloudMapInvalidateCache();
-    cloudPath = '';
-    cloudSelectedEntry = null;
-    cloudClipboard = null;
-    var browser = $('cloudBrowser'); if (browser) browser.style.display = 'none';
+    if (targetId) delete cloudConns[targetId];
+    var wasViewed = !!(cloudConn && cloudConn.serverId === targetId);
+    if (wasViewed) {
+      cloudStopPoller();
+      cloudLinkDown = false;
+      cloudReloginTried = false;
+      cloudSetConnBanner(false);
+      cloudConn = null;
+      cloudMapInvalidateCache();
+      cloudPath = '';
+      cloudSelectedEntry = null;
+      cloudClipboard = null;
+      var remaining = Object.keys(cloudConns);
+      if (remaining.length) {
+        cloudConn = cloudConns[remaining[0]];
+        renderCloudHome();
+        // The server card must go back to Connect/Open instead of keeping
+        // its "Connected" badge.
+        renderCloudClientList();
+        if (cloudPanel === 'mapdrive') renderMapdrivePanel();
+        await cloudBrowse('');
+        cloudStartPoller();
+        return;
+      }
+      var browser = $('cloudBrowser'); if (browser) browser.style.display = 'none';
+    }
     renderCloudHome();
     // The server card must go back to Connect/Open instead of keeping
     // its "Connected" badge.
     renderCloudClientList();
+    if (cloudPanel === 'mapdrive') renderMapdrivePanel();
   }
 
   /* ---------- Cloud client auto-refresh ----------
@@ -2044,7 +2195,9 @@
         certPem: certPem, user: srv.user, password: null,
       });
       if (r && r.success) {
-        cloudConn = { serverId: srv.id, info: r.info, name: srv.name };
+        var _reConn = { serverId: srv.id, info: r.info, name: srv.name };
+        cloudConns[srv.id] = _reConn;
+        cloudConn = _reConn;
         cloudMapInvalidateCache();
         cloudLinkDown = false;
         cloudSetConnBanner(false);
@@ -2361,18 +2514,24 @@
       // Word/Excel/PowerPoint — no temp copy, saves go back.
       if (cloudIsOfficeDoc(entry.name) && api && typeof api.cloudOfficeOpen === 'function') {
         try {
-          var o = await api.cloudOfficeOpen(cloudConn.serverId, entry.rel);
+          var o = await cloudDirectOpenWithCredPrompt('office', cloudConn.serverId, entry.rel);
+          if (o && o.cancelled) return; // credential prompt cancelled: do not open at all
           if (o && o.success) { cloudSetLastOpenMode('direct'); return; }
         } catch (e) {}
       }
       // (b2) Media (round 2 #11): play it straight from the server —
       // the player streams ranges over WebDAV, so a video starts
       // without downloading first. Falls through to temp when the
-      // direct open is unavailable (certificate declined, no player).
+      // direct open is unavailable (certificate declined, not
+      // connected). A PLAYER failure is different: Chrome must never
+      // open for media, and the file must not silently drop to temp
+      // either — the app shows the real reason and stops there.
       if (cloudIsMediaFile(entry.name) && api && typeof api.cloudMediaOpen === 'function') {
         try {
-          var md = await api.cloudMediaOpen(cloudConn.serverId, entry.rel);
+          var md = await cloudDirectOpenWithCredPrompt('media', cloudConn.serverId, entry.rel);
+          if (md && md.cancelled) return; // credential prompt cancelled: do not open at all
           if (md && md.success) { cloudSetLastOpenMode('direct'); return; }
+          if (md && md.playerFailed) { toast('Could not open in the media player', (md && md.error) || 'The media player could not open this file.', 'error'); return; }
         } catch (e) {}
       }
     }
@@ -2451,7 +2610,7 @@
     if (crumbs) {
       crumbs.innerHTML = '';
       var rootBtn = document.createElement('button');
-      rootBtn.className = 'cloud-crumb'; rootBtn.type = 'button'; rootBtn.textContent = (cloudConn && cloudConn.name ? cloudConn.name : 'Server') + ' /';
+      rootBtn.className = 'cloud-crumb'; rootBtn.type = 'button'; rootBtn.textContent = (cloudConn && cloudConn.name ? cloudConn.name : 'Server') + ' — user ' + (cloudConn && cloudConn.info && cloudConn.info.user ? cloudConn.info.user : '—') + ' /';
       rootBtn.addEventListener('click', function () { cloudBrowse(''); });
       crumbs.appendChild(rootBtn);
       var parts = cloudPath ? cloudPath.split('/') : [];
@@ -2504,6 +2663,38 @@
       if (prevSel && e.name === prevSel) { cloudSelectedEntry = entry; row.classList.add('selected'); }
     });
     cloudUpdateToolbar();
+    cloudUpdateServerSwitch();
+  }
+
+  // Server switcher in the file browser head: shown only while two
+  // or more servers are connected — picking one switches the file
+  // browser to that user's files (each user is read with their own
+  // permissions and roots).
+  function cloudUpdateServerSwitch() {
+    var sel = $('cloudServerSwitch');
+    if (!sel) return;
+    var ids = Object.keys(cloudConns);
+    sel.innerHTML = '';
+    if (ids.length < 2) { sel.style.display = 'none'; return; }
+    sel.style.display = '';
+    ids.forEach(function (id) {
+      var c = cloudConns[id];
+      var o = document.createElement('option');
+      o.value = id;
+      o.textContent = (c.name || 'Server') + ' — user ' + (c.info && c.info.user ? c.info.user : '—');
+      sel.appendChild(o);
+    });
+    if (cloudConn) sel.value = cloudConn.serverId;
+  }
+  async function cloudSwitchServer(serverId) {
+    if (!cloudConns[serverId]) return;
+    cloudConn = cloudConns[serverId];
+    cloudPath = '';
+    cloudSelectedEntry = null;
+    cloudClipboard = null;
+    renderCloudHome();
+    cloudUpdateServerSwitch();
+    await cloudBrowse('');
   }
 
   async function cloudDownload(relPath) {
@@ -2577,6 +2768,174 @@
     if (modal) modal.style.display = 'none';
     if (back) back.classList.remove('show');
     cloudPromptCallback = null;
+  }
+
+  /* ---------- App-owned credential prompt (2026-11-28) ----------
+     A direct Cloud open (Office doc or media) with no SAVED password
+     asks here, in the app's own window — never the browser's auth
+     popup, never Windows Security, never credentials in the URL.
+     Submit: the typed password is verified against the server first
+     (DAV PROPFIND, no session is created); only a verified password
+     is saved to the vault and seeded, and only then does the file
+     open. Cancel: nothing opens, nothing is saved, and the next open
+     asks again — the cancel is never remembered. A wrong password
+     shows a retry message inside this same modal. Mapped-drive opens
+     never reach this code (cloudTryMappedOpen runs first), so they
+     never prompt. */
+  var cloudCredResolve = null;
+  var cloudCredServerId = null;
+  function cloudCredShowError(msg) {
+    var e = $('cloudCredError');
+    if (!e) return;
+    if (msg) { e.textContent = msg; e.style.display = ''; } else { e.textContent = ''; e.style.display = 'none'; }
+  }
+  function cloudCloseCredModal() {
+    var modal = $('cloudCredModal'); var back = $('cloudCredBackdrop');
+    if (modal) modal.style.display = 'none';
+    if (back) back.classList.remove('show');
+    var p = $('cloudCredPass'); if (p) p.value = '';
+    cloudCredShowError(null);
+    cloudCredResolve = null;
+    cloudCredServerId = null;
+  }
+  // Cancel: the file does NOT open and nothing is saved. The cancel
+  // is never remembered — the next open asks again.
+  function cloudCredCancel() {
+    var resolve = cloudCredResolve;
+    cloudCloseCredModal();
+    if (resolve) resolve({ ok: false });
+  }
+  // Asks for the user name + password for one server. Resolves
+  // { ok: true, user, password } on Open (after a verified save
+  // attempt) or { ok: false } on Cancel. The password field is
+  // cleared the moment the modal closes, so the typed value never
+  // stays in the DOM.
+  function cloudAskOpenCredentials(serverId, userHint) {
+    return new Promise(function (resolve) {
+      var modal = $('cloudCredModal'); var back = $('cloudCredBackdrop');
+      if (!modal) return resolve({ ok: false });
+      var u = $('cloudCredUser'); if (u) u.value = userHint || '';
+      var p = $('cloudCredPass'); if (p) p.value = '';
+      cloudCredShowError(null);
+      modal.style.display = 'block';
+      if (back) back.classList.add('show');
+      cloudCredResolve = resolve;
+      cloudCredServerId = serverId;
+      setTimeout(function () { if (p) p.focus(); else if (u) u.focus(); }, 30);
+    });
+  }
+  function cloudCredSubmit() {
+    if (!cloudCredResolve) return;
+    var resolve = cloudCredResolve;
+    var serverId = cloudCredServerId;
+    var user = (($('cloudCredUser') || {}).value || '').trim();
+    var password = (($('cloudCredPass') || {}).value || '');
+    if (!user || !password) { cloudCredShowError('Enter the user name and password.'); return; }
+    var btn = $('cloudCredOpen'); if (btn) btn.disabled = true;
+    cloudCredShowError(null);
+    (async function () {
+      try {
+        if (!api || typeof api.cloudOpenVerifyPassword !== 'function') { cloudCredShowError('Could not check the password. Try again.'); return; }
+        var v = await api.cloudOpenVerifyPassword(serverId, user, password);
+        if (!v || !v.ok) {
+          if (v && v.code === 'wrong-password') cloudCredShowError('Wrong user name or password. Try again.');
+          else if (v && v.code === 'locked') cloudCredShowError('Too many failed logins. Try again later.');
+          else cloudCredShowError((v && v.error) || 'Could not reach the server. Try again.');
+          return; // stays open for a retry; nothing was saved or seeded
+        }
+        // Verified: save it to the vault (unlock/create-key flows
+        // included), then close and open the file. A skipped unlock
+        // still opens this session — the password was verified — but
+        // nothing was saved, so the next launch asks again.
+        await cloudSaveOpenPasswordFlow(serverId, user, password);
+        cloudCloseCredModal();
+        resolve({ ok: true, user: user, password: password });
+      } catch (e) {
+        cloudCredShowError('Could not check the password. Try again.');
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    })();
+  }
+  // Wait until the vault modal (unlock or create-key) closes, then
+  // report whether the save retry ran. The unlock retry fires
+  // fire-and-forget after the modal hides, so the waiter re-checks
+  // the saved state instead of trusting the modal alone.
+  function cloudWaitVaultSaveDone(getDone) {
+    return new Promise(function (resolve) {
+      var deadline = Date.now() + 8000;
+      var timer = setInterval(function () {
+        if (getDone()) { clearInterval(timer); resolve(true); return; }
+        if (Date.now() > deadline) { clearInterval(timer); resolve(getDone()); return; }
+        var m = $('vaultModal');
+        var closed = !m || m.style.display === 'none';
+        if (closed) {
+          api.vaultStatus().then(function (st) {
+            if (st && st.locked) { clearInterval(timer); resolve(false); }
+          }).catch(function () {});
+        }
+      }, 200);
+    });
+  }
+  // Save a verified Cloud password for the direct open. Returns true
+  // when it is in the vault. False (skipped unlock / no vault yet)
+  // still lets the open proceed this session — the password was
+  // already verified — but the next launch prompts again.
+  async function cloudSaveOpenPasswordFlow(serverId, user, password) {
+    if (!api || typeof api.cloudClientSave !== 'function' || typeof api.vaultStatus !== 'function') return false;
+    var rec = null;
+    try { rec = ((cloudCfg && cloudCfg.clients) || []).find(function (c) { return c.id === serverId; }); } catch (e) {}
+    if (!rec) return false;
+    var saveOnce = async function () {
+      try {
+        var r = await api.cloudClientSave({ id: rec.id, name: rec.name, host: rec.host, port: rec.port, user: user, accessMode: rec.accessMode, password: password, fingerprint: rec.fingerprint, certPem: rec.certPem });
+        if (r && r.success && !r.passwordNotSaved) { try { await loadCloud(); } catch (e) {} return true; }
+        return r;
+      } catch (e) { return { success: false }; }
+    };
+    var first = await saveOnce();
+    if (first === true) return true;
+    if (first && first.passwordNotSaved && first.needsMasterKey) {
+      // The create-key retry fires fire-and-forget after the vault
+      // is set up — resolve the wait FROM the retry itself. Waiting
+      // only for Skip hangs forever after a successful create (the
+      // modal never closes and the open never retries).
+      var done = false, skipped = false;
+      await new Promise(function (resolve) {
+        var retry = function () { saveOnce().then(function (ok) { done = ok === true; resolve(); }); };
+        askCreateMasterKey('the Cloud server password', retry, function () { skipped = true; resolve(); });
+      });
+      if (!done && skipped) {
+        done = await cloudWaitVaultSaveDone(function () { return done; });
+        if (!done) { var again = await saveOnce(); return again === true; }
+      }
+      return done;
+    }
+    if (first && first.passwordNotSaved && first.needsUnlock) {
+      var unlocked = false;
+      var retry2 = function () { saveOnce().then(function (ok) { unlocked = ok === true; }); };
+      showVaultUnlockModal(retry2, 'Unlock the vault to save the Cloud server password for next time.');
+      if (!unlocked) unlocked = await cloudWaitVaultSaveDone(function () { return unlocked; });
+      if (!unlocked) { var again2 = await saveOnce(); return again2 === true; }
+      return unlocked;
+    }
+    return false;
+  }
+  // Direct open (Office or media) with the credential prompt in front
+  // of it. Returns the handler result, or { cancelled: true } when
+  // the user cancelled the prompt — the caller must NOT fall through
+  // to temp then. The open is retried exactly ONCE after a successful
+  // prompt; a second password-needed result is treated as a cancel.
+  async function cloudDirectOpenWithCredPrompt(kind, serverId, rel) {
+    var call = kind === 'office' ? api.cloudOfficeOpen : api.cloudMediaOpen;
+    var r = await call(serverId, rel);
+    if (r && r.code === 'password-needed') {
+      var ans = await cloudAskOpenCredentials(serverId, r.user || '');
+      if (!ans || !ans.ok) return { cancelled: true };
+      r = await call(serverId, rel);
+      if (r && r.code === 'password-needed') return { cancelled: true };
+    }
+    return r;
   }
 
   /* ---------- schedule display ---------- */
@@ -3018,6 +3377,108 @@
       }
     } catch (e) { /* vault stays locked; encrypted runs will ask instead */ }
   }
+  // Tray Master Password (2026-11-28): the window was hidden to the
+  // tray, which locked the vault — showing it again asks for the
+  // master password, the same unlock modal as at startup. The
+  // "I forgot it" reset button stays hidden (showVaultUnlockModal
+  // hides it): the key is locked, not lost. "Skip for now" still
+  // works — the app keeps running with a locked vault, exactly
+  // like skipping the startup prompt.
+  async function showVaultModalOnTrayRestore() {
+    if (!api || typeof api.vaultStatus !== 'function') return;
+    try {
+      var st = await api.vaultStatus();
+      if (st.exists && st.locked) {
+        // Entry gate: the hide already blanked the UI (gate-closed);
+        // make sure it is blank behind the modal even if that event
+        // was missed, then ask for the key.
+        gateClosed = true; blankUI(); showGateOverlay();
+        var _t = $('vaultModalText'); if (_t && vaultUnlockDefaultText) _t.textContent = vaultUnlockDefaultText;
+        showVaultUnlockModal(null, null);
+      }
+    } catch (e) { /* vault stays locked; encrypted runs will ask instead */ }
+  }
+  if (api && typeof api.onVaultShowUnlock === 'function') {
+    api.onVaultShowUnlock(function () { showVaultModalOnTrayRestore(); });
+  }
+  /* ---------- Master Password as the ENTRY GATE (Problem 5) ----------
+     Without the correct master password the program is BLANK: the
+     gate overlay covers the main area, no jobs / history / settings /
+     Cloud / WireGuard / VPN state is loaded, and Skip leaves it that
+     way (nothing is deleted — a later correct password brings back
+     exactly what was there). The overlay sits BELOW the modals, so
+     the unlock modal always appears on top of it. */
+  var gateClosed = true; // true until main says the gate opened
+  function showGateOverlay() {
+    var o = $('gateOverlay'); if (!o) return;
+    o.style.display = 'flex';
+    var b = $('gateUnlockBtn'); if (b) b.textContent = 'Enter master password';
+  }
+  function hideGateOverlay() {
+    var o = $('gateOverlay'); if (o) o.style.display = 'none';
+  }
+  function blankUI() {
+    // Drop everything the UI shows from saved state, then re-render
+    // the visible views from the (gated, empty) main responses.
+    jobs = [];
+    settings = {};
+    cloudCfg = null;
+    vpnStatusCache = null;
+    wgStatusCache = null;
+    try { renderStats(); } catch (e) {}
+    try { refreshStorageCard(); } catch (e) {}
+    try { renderJobsView(); } catch (e) {}
+    try { loadSettings(); } catch (e) {} // gated: defaults only while locked
+    if (currentView === 'cloud') { try { loadCloud(); } catch (e) {} }
+    if (currentView === 'vpn') { try { loadVpn(); } catch (e) {} }
+    if (currentView === 'wireguard') { try { loadWireGuard(); } catch (e) {} }
+    if (currentView === 'logs') { try { renderLogs(currentLogTab); } catch (e) {} }
+  }
+  function onGateOpened() {
+    gateClosed = false;
+    hideGateOverlay();
+    loadSettings();
+    loadJobs();
+    refreshVaultStatus();
+    if (currentView === 'cloud') loadCloud();
+    if (currentView === 'vpn') loadVpn();
+    if (currentView === 'wireguard') loadWireGuard();
+  }
+  async function checkGateOnStartup() {
+    // Startup loads NOTHING until the gate opens (main loads nothing
+    // either). Vault exists + locked -> unlock modal over a blank UI.
+    // No vault yet -> create prompt over a blank UI ("Not now" leaves
+    // it blank — the old "usable with no key" hole is closed).
+    gateClosed = true;
+    showGateOverlay();
+    try {
+      var st = await api.vaultStatus();
+      if (st && st.exists && st.locked) { checkVaultOnStartup(); refreshVaultStatus(); return; }
+      if (st && !st.exists) { checkVaultOnStartup(); refreshVaultStatus(); return; }
+      if (st && !st.locked) { onGateOpened(); return; }
+    } catch (e) { /* stay blank behind the prompt */ }
+    checkVaultOnStartup();
+    refreshVaultStatus();
+  }
+  if (api && typeof api.onGateOpened === 'function') {
+    api.onGateOpened(function () { onGateOpened(); });
+  }
+  if (api && typeof api.onGateLocked === 'function') {
+    api.onGateLocked(function () { gateClosed = true; blankUI(); showGateOverlay(); });
+  }
+  // The overlay's own button: locked with a vault -> unlock modal;
+  // no vault yet -> the create-key prompt (same as startup). The
+  // once-per-launch flag is reset: a manual click is a new intent,
+  // not the automatic prompt repeating.
+  document.addEventListener('click', function (ev) {
+    if (!ev.target || ev.target.id !== 'gateUnlockBtn') return;
+    if (gateClosed) { startupKeyPromptShown = false; checkVaultOnStartup(); }
+  });
+  // After a connect's auto-remap finishes, a dropped mapping may
+  // have come back: re-render the Map panel if it is open.
+  if (api && typeof api.onCloudMapdriveChanged === 'function') {
+    api.onCloudMapdriveChanged(function () { if (cloudPanel === 'mapdrive') renderMapdrivePanel(); });
+  }
   function hideVaultModal() {
     $('vaultModal').style.display = 'none';
     $('vaultBackdrop').classList.remove('show');
@@ -3031,7 +3492,7 @@
   // hidden — the reset happens in Settings, the one place a master
   // password is created.
   function startVaultReset() {
-    askConfirm('Creating a new master password REPLACES the vault. Every password saved with the old master password — encrypted backups, Cloud servers, email and Tailscale — will stop working and cannot be recovered. Are you sure you want to create a new one?', function () {
+    askConfirm('Creating a new master password REPLACES the vault. Every password saved with the old master password — encrypted backups, Cloud servers, email and Tailscale — will stop working and cannot be recovered. The saved jobs, history, settings, Cloud servers, WireGuard and VPN setup are wiped too, so the program starts blank. A backup copy of everything is kept on disk first, so nothing is silently destroyed. Are you sure you want to create a new one?', function () {
       hideVaultModal();
       openSettings();
       showSettingsView('security');
@@ -3163,6 +3624,17 @@
     if (!api || typeof api.vpnGetStatus !== 'function') return vpnMissing();
     var st;
     try { st = await api.vpnGetStatus(); } catch (e) { st = { installed: true, connected: false, error: e && e.message ? e.message : 'Could not read Tailscale status.' }; }
+    // Entry gate: while locked there is no status to show.
+    if (st && st.locked) {
+      vpnStatusCache = { locked: true };
+      var heroL = $('vpnHero'); if (heroL) heroL.className = 'card vpn-hero vpn-hero-idle';
+      var dotL = $('vpnStatusDot'); if (dotL) dotL.className = 'vpn-dot';
+      var txtL = $('vpnStatusText'); if (txtL) txtL.textContent = 'Locked';
+      var subL = $('vpnStatusSub'); if (subL) subL.textContent = 'Enter your master password to see the VPN.';
+      var btnL = $('vpnConnectBtn'); if (btnL) btnL.disabled = true;
+      renderVpnPeers([]);
+      return;
+    }
     vpnStatusCache = st || {};
     /* The hero tints with the state (06 look): green while connected,
        red on error, neutral otherwise — the dot and text say the same. */
@@ -3624,6 +4096,14 @@
     if (!api || typeof api.wgGetStatus !== 'function') return wgMissing();
     var st;
     try { st = await api.wgGetStatus(); } catch (e) { st = { installed: false, serverRunning: false, clientRunning: false, error: e && e.message ? e.message : 'Could not read WireGuard status.' }; }
+    // Entry gate: while locked there is no status to show.
+    if (st && st.locked) {
+      wgStatusCache = { locked: true };
+      var txtW = $('wgStatusText'); if (txtW) txtW.textContent = 'Locked';
+      var subW = $('wgStatusSub'); if (subW) subW.textContent = 'Enter your master password to see WireGuard.';
+      renderWgPeers([]);
+      return;
+    }
     wgStatusCache = st || {};
     /* Same state tint as the Tailscale hero (06 look). */
     var wh = $('wgHero');
@@ -4073,16 +4553,21 @@
           $('vaultNewPass').value = ''; $('vaultNewPassConfirm').value = '';
           if (vaultResetArmed) {
             vaultResetArmed = false;
-            toast('New master password set', 'The old vault was replaced. Saved passwords from the old master password are gone — save them again where needed.', 'success');
+            // Entry gate: the reset wiped the saved jobs, history,
+            // settings, Cloud, WireGuard and VPN setup — the program
+            // is blank now. The old state was copied to disk first;
+            // the toast names the backup so it can be found again.
+            toast('New master password set', 'The old vault was replaced and the saved jobs, history and settings were wiped — the program starts blank. A backup copy was kept' + (r.backupPath ? ' at ' + r.backupPath : '') + '. Saved passwords from the old master password are gone — save them again where needed.', 'success');
             // The reset cleared the "saved in the vault" flags on
             // disk: reload so the UI stops claiming passwords are
             // saved (SMTP placeholder, Tailscale credentials line,
             // Cloud client records).
-            try { await loadSettings(); } catch (e) {}
-            try { await loadCloud(); } catch (e) {}
+            onGateOpened();
             masterKeyPending = null;
           } else {
             toast('Vault set up', 'Master password saved. The vault is unlocked for this session.', 'success');
+            // Entry gate: first-time setup opens the gate.
+            onGateOpened();
             // A "Create a master key" prompt was waiting on this: run
             // the original action again now that the vault exists.
             if (masterKeyPending && masterKeyPending.retry) { var retry = masterKeyPending.retry; masterKeyPending = null; try { retry(); } catch (e) {} }
@@ -4107,8 +4592,9 @@
       refreshVaultStatus();
     });
     // No Lock button any more (Settings → Security keeps only
-    // create / change): the vault locks itself when the app closes,
-    // and the next launch asks for the master password again.
+    // create / change): the vault locks itself when the window
+    // hides to the tray and when the app closes, and the next
+    // show / launch asks for the master password again.
     // (The vault-lock IPC stays for tests; no UI calls it.)
     var vub = $('vaultUnlockBtn');
     if (vub) vub.addEventListener('click', async function () {
@@ -4119,13 +4605,19 @@
           $('vaultUnlockPass').value = '';
           var pend = vaultUnlockPending; vaultUnlockPending = null;
           hideVaultModal(); toast('Vault unlocked', 'Scheduled encrypted backups can run again.', 'success');
+          // Entry gate: the correct key opens the gate — everything
+          // saved loads and shows now.
+          onGateOpened();
           if (pend) { try { pend(); } catch (e) {} }
         }
         else { $('vaultUnlockError').classList.add('show'); }
       } catch (e) { $('vaultUnlockError').classList.add('show'); }
     });
     var vus = $('vaultUnlockSkip');
-    if (vus) vus.addEventListener('click', function () { vaultUnlockPending = null; hideVaultModal(); });
+    // Entry gate: Skip leaves the program BLANK (nothing loaded,
+    // nothing deleted) — the overlay stays until the correct master
+    // password is entered. A later unlock brings everything back.
+    if (vus) vus.addEventListener('click', function () { vaultUnlockPending = null; hideVaultModal(); gateClosed = true; blankUI(); showGateOverlay(); });
     var vrb = $('vaultResetBtn');
     if (vrb) vrb.addEventListener('click', function () { startVaultReset(); });
     var mkg = $('masterKeyGoBtn');
@@ -4141,6 +4633,9 @@
       hideMasterKeyModal();
       if (masterKeyPending && masterKeyPending.skip) { var skip = masterKeyPending.skip; masterKeyPending = null; try { skip(); } catch (e) {} }
       else masterKeyPending = null;
+      // Entry gate: skipping the first-run create prompt leaves the
+      // program blank (nothing is usable without a master password).
+      if (gateClosed) { blankUI(); showGateOverlay(); }
     });
     var vup = $('vaultUnlockPass');
     if (vup) vup.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') { ev.preventDefault(); $('vaultUnlockBtn').click(); } });
@@ -4592,6 +5087,43 @@
       } catch (e) {}
       doAdd();
     });
+    // Edit user form: add another folder row, save, cancel.
+    var cea = $('cloudEditAddRootBtn');
+    if (cea) cea.addEventListener('click', function () {
+      var box = $('cloudEditRoots'); if (box) box.appendChild(cloudEditRootRow(''));
+    });
+    var cec = $('cloudEditCancelBtn');
+    if (cec) cec.addEventListener('click', function () { closeCloudUserEdit(); });
+    var ces = $('cloudEditSaveBtn');
+    if (ces) ces.addEventListener('click', async function () {
+      if (!api || typeof api.cloudUserEdit !== 'function') return cloudMissing();
+      if (!cloudEditingUser) return;
+      var roots = [];
+      document.querySelectorAll('#cloudEditRoots .cloud-edit-root').forEach(function (el) {
+        var v = (el.value || '').trim();
+        if (v) roots.push(v);
+      });
+      try {
+        var r = await api.cloudUserEdit(cloudEditingUser, {
+          name: ($('cloudEditName') || {}).value || '',
+          password: ($('cloudEditPass') || {}).value || '',
+          roots: roots,
+          canWrite: $('cloudEditCanWrite') ? $('cloudEditCanWrite').checked : false,
+        });
+        if (r && r.success) {
+          var msg = 'User saved.';
+          if (r.user && r.user.renamed) {
+            msg += (r.updatedRecords > 0)
+              ? ' ' + r.updatedRecords + ' saved server record' + (r.updatedRecords === 1 ? '' : 's') + ' now log in as ' + r.user.name + '.'
+              : ' No saved server record pointed at this server — reconnect it by hand if you saved one.';
+          }
+          closeCloudUserEdit();
+          cloudSelectedUser = null;
+          toast('User saved', msg, 'success');
+          await loadCloud();
+        } else toast('Save failed', (r && r.error) || 'Could not save user.', 'error');
+      } catch (e) { toast('Save error', e && e.message ? e.message : 'Could not save user.', 'error'); }
+    });
     var cca = $('cloudClientAddBtn');
     if (cca) cca.addEventListener('click', async function () {
       if (!api || typeof api.cloudClientSave !== 'function') return cloudMissing();
@@ -4660,6 +5192,8 @@
     if (ccp) ccp.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') cloudConnectFlow(); });
     var cdb = $('cloudDisconnectBtn');
     if (cdb) cdb.addEventListener('click', function () { cloudDisconnect(); });
+    var cssw = $('cloudServerSwitch');
+    if (cssw) cssw.addEventListener('change', function () { cloudSwitchServer(cssw.value); });
     var cmb2 = $('cloudMapBtn');
     if (cmb2) cmb2.addEventListener('click', function () { cloudMapDriveAction(); });
     var cmd = $('cloudMapDisconnectBtn');
@@ -4750,6 +5284,25 @@
     if (cpi) cpi.addEventListener('keydown', function (ev) {
       if (ev.key === 'Enter') { var cb = cloudPromptCallback; var v = cpi.value || ''; closeCloudPrompt(); if (cb) cb(v); }
       if (ev.key === 'Escape') closeCloudPrompt();
+    });
+    // App-owned credential prompt (2026-11-28): Cancel (button,
+    // backdrop or Escape) means the file does not open — the cancel
+    // is never remembered, so the next open asks again.
+    var cco = $('cloudCredOpen');
+    if (cco) cco.addEventListener('click', function () { cloudCredSubmit(); });
+    var ccc = $('cloudCredCancel');
+    if (ccc) ccc.addEventListener('click', function () { cloudCredCancel(); });
+    var ccb = $('cloudCredBackdrop');
+    if (ccb) ccb.addEventListener('click', function () { cloudCredCancel(); });
+    var ccu = $('cloudCredUser');
+    if (ccu) ccu.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter') { var p = $('cloudCredPass'); if (p) p.focus(); }
+      if (ev.key === 'Escape') cloudCredCancel();
+    });
+    var ccp = $('cloudCredPass');
+    if (ccp) ccp.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter') cloudCredSubmit();
+      if (ev.key === 'Escape') cloudCredCancel();
     });
     if (api && typeof api.onCloudProgress === 'function') {
       api.onCloudProgress(function (p) {
@@ -4948,7 +5501,10 @@
     var rbb = $('restoreBackBtn');
     if (rbb) rbb.addEventListener('click', goBack);
 
-    loadSettings().then(function () { loadJobs(); checkVaultOnStartup(); refreshVaultStatus(); });
+    // Entry gate (Problem 5): startup loads NOTHING until the master
+    // password verifies. checkGateOnStartup shows the unlock / create
+    // prompt over a blank UI and loads only after the gate opens.
+    checkGateOnStartup();
     showView('dashboard');
   });
 })();

@@ -7,6 +7,7 @@ const { app, BrowserWindow, ipcMain, dialog, Tray, Menu, nativeImage } = require
 const os = require('os');
 const path = require('path');
 const fs = require('fs');
+const https = require('https');
 const { BackupEngine, JobConfig, BackupResult } = require('./techvision-core.js');
 const { RestoreEngine } = require('./restore.js');
 const mailer = require('./mailer.js');
@@ -15,6 +16,7 @@ const driveResolver = require('./drive-resolver.js');
 const cloudServerMod = require('./cloud-server.js');
 const cloudClient = require('./cloud-client.js');
 const cloudMapDrive = require('./cloud-mapdrive.js');
+const { createMediaProxy } = require('./cloud-media-proxy.js');
 const cloudSavebackMod = require('./cloud-saveback.js');
 const vpn = require('./vpn.js');
 const wireguard = require('./wireguard.js');
@@ -47,6 +49,85 @@ let vaultKey = null;
 // After any successful unlock: migrate any plaintext passwords still
 // sitting in cloud.json / settings.json into the vault. Never
 // throws — a failure here must never block the app.
+// ---------- Master Password as the ENTRY GATE (Problem 5, 2026-11-28) ----------
+// The gate is the vault key itself: `vaultKey !== null` means the
+// user entered the correct master password (or just created one) and
+// the program may load and show saved state. While it is null the
+// program is BLANK — no jobs, no history, no settings, no Cloud /
+// WireGuard / VPN state is loaded, and every IPC handler that reads
+// or writes saved state refuses (GATE_LOCKED). This is an ACCESS
+// gate, not at-rest encryption: jobs/settings files stay plaintext
+// on disk, exactly as before — the running program simply will not
+// show or use them without the key. See DESIGN-vault-gate.md.
+//   openGate()  — after any successful unlock/setup/reset: load the
+//                 saved state, resume the scheduler, start the
+//                 services that must never start before the gate
+//                 (Cloud server, Map reconnect, WG control), then
+//                 tell the renderer to load its views.
+//   closeGate() — on lock (tray hide / vault-lock): drop the
+//                 in-memory state and tell the renderer to blank.
+//                 Disk is untouched: Skip must never delete anything.
+let gateLoaded = false;
+let deferredServicesStarted = false;
+function isGateOpen() { return vaultKey !== null; }
+function notifyGateOpened() {
+  try { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('gate-opened'); } catch (e) {}
+}
+function notifyGateClosed() {
+  try { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('gate-closed'); } catch (e) {}
+}
+async function openGate() {
+  if (!isGateOpen() || gateLoaded) return;
+  gateLoaded = true;
+  loadStoredJobs(); // Load stored jobs on unlock — never before the gate
+  checkMissedSchedules(); // Email if the app was closed and a schedule was missed
+  startScheduler(); // Run scheduled jobs while the app is open (and unlocked)
+  startDeferredServices();
+  notifyGateOpened();
+}
+function startDeferredServices() {
+  if (deferredServicesStarted) return;
+  deferredServicesStarted = true;
+  // Cloud server: start it if it was left enabled — it must keep
+  // serving while the app lives in the tray. (Once running it keeps
+  // running while tray-locked: it has its own user auth.)
+  try {
+    if (getCloudConfig().server && getCloudConfig().server.enabled) {
+      // Learn this machine's Tailscale name BEFORE starting, so a
+      // certificate issued at start covers it (see
+      // refreshServerTailscaleHostname). A slow or missing Tailscale
+      // never blocks the start — the refresh gives up on its own.
+      // (P1 hunk relocated here from app.whenReady: the gate defers
+      // the auto-start to openGate, but the refresh-before-start
+      // order still applies.)
+      refreshServerTailscaleHostname().catch(() => {}).finally(() => {
+        getCloudServer().start().catch((e) => appendAppLog('error', '[Cloud] Auto-start failed: ' + (e && e.message ? e.message : e)));
+      });
+    }
+    // Map network drives: reconnect the ones the user asked to keep.
+    // Best-effort and silent — a missing server never blocks startup.
+    reconnectMapDrives().catch(() => {});
+    // WireGuard control channel: if the tunnel was left running
+    // (server or client), the listener starts again so the other
+    // gateway can wake this gateway's NAT. Best-effort — a bind
+    // failure never blocks the app.
+    refreshWgControl();
+  } catch (e) {}
+}
+function closeGate() {
+  // Drop the in-memory saved state: the next job/settings/cloud read
+  // must find nothing until the gate opens again and reloads it.
+  // Disk is untouched — a later correct password brings back exactly
+  // what was there. (A backup running right now keeps its engine;
+  // its completion record is written normally and shows after unlock.)
+  jobHistory = [];
+  cloudConfig = null;
+  wgConfig = null;
+  mapdriveState = null;
+  gateLoaded = false;
+  notifyGateClosed();
+}
+
 function afterVaultUnlocked() {
   try {
     if (vaultKey) {
@@ -76,6 +157,31 @@ function getClientPassword(rec) {
   } catch (e) {}
   return rec.password || null;
 }
+
+// Local loopback media proxy (2026-11-28): a non-WinINET player
+// (PotPlayer, VLC) cannot use the seeded Credential Manager login,
+// so it gets 401 from DAV and exits code 1. The proxy serves the
+// file to ANY player over plain HTTP on 127.0.0.1 with a one-time
+// token URL, fetching upstream from DAV with the app's own
+// credentials (Basic auth over pinned TLS). The resolver runs per
+// fetch, so it always uses the LIVE session first (the password
+// that just authenticated) and the saved record second — a token
+// minted before a disconnect finds no credentials and serves
+// nothing. Tokens carry no password and no DAV URL.
+function resolveMediaProxyCredentials(serverId) {
+  try {
+    const conn = cloudSessions.get(serverId);
+    const cfg = getCloudConfig();
+    const rec = (cfg.clients || []).find((c) => c.id === serverId);
+    if (!rec) return null;
+    const certPem = (conn && conn.certPem) || rec.certPem || null;
+    const user = (conn && conn.user) || rec.user;
+    const password = (conn && conn.password) || getClientPassword(rec);
+    if (!rec.host || !rec.port || !certPem || !user || !password) return null;
+    return { host: rec.host, port: rec.port, certPem, user, password };
+  } catch (e) { return null; }
+}
+const mediaProxy = createMediaProxy(resolveMediaProxyCredentials);
 
 function readSettingsFile() {
   try {
@@ -204,7 +310,84 @@ function getCloudServer() {
 // serverId -> { host, port, certPem, token, user, root, canWrite }
 const cloudSessions = new Map();
 
+// App-owned credential prompt (2026-11-28): serverIds whose direct-open
+// credentials were verified this session. A verified server never
+// prompts again until the next launch (or a disconnect / forget /
+// vault reset, which all clear the entry). The SET holds ids only —
+// never a password.
+const openCredResolved = new Set();
+
+// "Prompt on next open" (2026-11-28): serverIds whose next direct
+// open must show the app credential window EVEN THOUGH a password is
+// saved. Set by "Forget password": the user asked to type the
+// credentials again, and the connect-time auto-save must not silently
+// satisfy the open gate. Cleared only when the credentials are
+// verified (cloud-open-verify-password success) — a Cancel never
+// clears it, so the window keeps appearing on every open attempt
+// until the credentials are entered once. In-memory only: a fresh
+// launch has no saved prompt to satisfy anyway (no saved password
+// survives a launch without the vault), and a disconnect / record
+// remove / vault lock / vault reset clears it like openCredResolved.
+const promptOnNextOpen = new Set();
+
 // ---------- TechVision Cloud — Map network drive ----------
+
+// Tailscale MagicDNS name of THIS machine's Cloud server (2026-11-28,
+// 1219 fix): learned from `tailscale status` and stored in the server
+// config, so the certificate covers it and /api/info advertises it
+// to clients. Best-effort: a null result NEVER clears a name learned
+// earlier — Tailscale down at one start must not churn the
+// fingerprint on the next. Returns true when the stored name changed.
+async function refreshServerTailscaleHostname() {
+  try {
+    const name = await vpn.tailscaleSelfDnsName();
+    if (!name) return false;
+    const cfg = getCloudConfig();
+    if (!cfg.server) cfg.server = cloudServerMod.defaultServerConfig();
+    if (String(cfg.server.tailscaleHostname || '').trim().toLowerCase() === name) return false;
+    cfg.server.tailscaleHostname = name;
+    saveCloudConfig();
+    return true;
+  } catch (e) { return false; }
+}
+
+// The MagicDNS name of the server a client record points at, derived
+// on THIS machine from its own Tailscale peer list: the peer whose
+// Tailscale IP is the record's host. Null when the host is not a
+// Tailscale address or Tailscale cannot answer. Best-effort: a
+// failure never blocks a connect or a Map.
+async function deriveMagicDnsAlt(rec) {
+  try {
+    if (!rec || !rec.host) return null;
+    return await vpn.tailscaleDnsNameForIp(String(rec.host).trim());
+  } catch (e) { return null; }
+}
+
+// Build + persist the alternate addresses for a client record from
+// the addresses the server just reported and the locally derived
+// MagicDNS name (see buildAltHosts: the MagicDNS name goes first,
+// because it is the one alternate a remote Tailscale client can
+// actually reach). Returns the built list. When nothing usable comes
+// back, a previously saved list is KEPT (stale beats none) and the
+// reason is logged — a 1219 with no alternate must be diagnosable
+// from the Full log, not silent.
+async function refreshAltHosts(rec, serverAddrs) {
+  const derived = await deriveMagicDnsAlt(rec);
+  const built = cloudMapDrive.buildAltHosts(rec.host, serverAddrs, derived);
+  if (built.altHosts.length) {
+    rec.altHosts = built.altHosts;
+    saveCloudConfig();
+    return built.altHosts;
+  }
+  if (Array.isArray(rec.altHosts) && rec.altHosts.length) {
+    appendAppLog('warn', '[Cloud] No alternate addresses reported for ' + rec.host + ' — keeping the previously saved ones (' + rec.altHosts.join(', ') + '). If a second user mapping fails with error 1219, update the Cloud server on the server machine and restart it, then connect again.');
+    return rec.altHosts.filter((h) => h && String(h).toLowerCase() !== String(rec.host || '').toLowerCase());
+  }
+  appendAppLog('warn', '[Cloud] No alternate addresses available for ' + rec.host + ' — the server reported none (an older server version sends no addresses) and no Tailscale MagicDNS name could be derived on this machine. A second user mapping this server will fail with Windows error 1219 until the Cloud server on the server machine is updated and restarted, then this client connects again.');
+  rec.altHosts = [];
+  saveCloudConfig();
+  return [];
+}
 // State file: <userData>/.techvision/mapdrive.json —
 // { mappings: [{ serverId, letter, host, port, user, reconnect }] }.
 let mapdriveState = null;
@@ -440,6 +623,7 @@ const APP_ICON = path.join(ASSETS_PATH, 'TechVision_Logo.png');
 // Closing the main window only hides it to the tray.
 let tray = null;
 let isQuitting = false;
+let vaultLockedByTrayHide = false; // set when a tray hide locks the vault; cleared when the window shows again
 
 // Main window — the only window. The job wizard, restore wizard, log
 // viewer and settings used to be separate BrowserWindows; they are
@@ -1051,6 +1235,33 @@ function createMainWindow() {
     }
   });
 
+  // Tray Master Password (2026-11-28): hiding the window to the
+  // tray locks the vault, so showing it again asks for the master
+  // password — exactly like a fresh launch. The 'hide' event fires
+  // for BOTH hide paths (the X close above and the tray click),
+  // and for no other reason, so both go through the same lock.
+  // The flag records that this hide locked the vault: a window
+  // shown without it (first launch, a fresh window) shows the
+  // startup prompt on its own and must not get a second modal.
+  // Skip when already locked (startup prompt skipped) or when no
+  // vault exists — there is nothing to lock, and no modal to show.
+  mainWindow.on('hide', () => {
+    if (isQuitting) return;
+    if (vaultKey) {
+      vaultLockedByTrayHide = true;
+      lockVault();
+    }
+  });
+  mainWindow.on('show', () => {
+    if (!vaultLockedByTrayHide) return;
+    vaultLockedByTrayHide = false;
+    try {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('vault-show-unlock');
+      }
+    } catch (e) {}
+  });
+
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
@@ -1071,28 +1282,14 @@ app.whenReady().then(() => {
   // remember-me blob left over from the old build is deleted here
   // so it can never silently unlock the vault — and is never read.
   try { vault.clearUnlockBlob(app.getPath('userData')); } catch (e) {}
-  loadStoredJobs(); // Load stored jobs on startup
-  checkMissedSchedules(); // Email if the app was closed and a schedule was missed
-  startScheduler(); // Run scheduled jobs while the app is open
+  // Entry gate (Problem 5): NOTHING saved is loaded here. Jobs,
+  // history, settings, Cloud, WireGuard and VPN state load only in
+  // openGate(), after the master password verifies. The window opens
+  // blank with the unlock / create prompt; Skip leaves it blank.
   try { app.setAppUserModelId('com.techvision.backup'); } catch (e) {}
   applyAutoStart(); // Start with Windows, installed or portable
   createMainWindow();
   createTray(); // Keep running in the tray after the window closes
-  // Cloud server: start it if it was left enabled — it must keep
-  // serving while the app lives in the tray.
-  try {
-    if (getCloudConfig().server && getCloudConfig().server.enabled) {
-      getCloudServer().start().catch((e) => appendAppLog('error', '[Cloud] Auto-start failed: ' + (e && e.message ? e.message : e)));
-    }
-    // Map network drives: reconnect the ones the user asked to keep.
-    // Best-effort and silent — a missing server never blocks startup.
-    reconnectMapDrives().catch(() => {});
-    // WireGuard control channel: if the tunnel was left running
-    // (server or client), the listener starts again so the other
-    // gateway can wake this gateway's NAT. Best-effort — a bind
-    // failure never blocks the app.
-    refreshWgControl();
-  } catch (e) {}
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
@@ -1110,7 +1307,50 @@ app.on('window-all-closed', () => {
   }
 });
 
-app.on('before-quit', () => { isQuitting = true; });
+// Unmap every mapped drive the app owns (2026-11-28: a full Exit
+// from the tray must disconnect the Map network drives). The state
+// records are KEPT — the next launch's startup auto-reconnect
+// re-maps them — only the live Windows mapping is removed. X to the
+// tray does NOT call this: the app is still running.
+let quittingAfterUnmap = false;
+async function unmapAllMappedDrives() {
+  const state = getMapdriveState();
+  const letters = (state.mappings || []).map((m) => m.letter).filter(Boolean);
+  const results = [];
+  for (const letter of letters) {
+    try {
+      const r = await cloudMapDrive.unmapDrive(letter);
+      results.push(r);
+      if (!r.success && !r.alreadyGone) appendAppLog('warn', '[Cloud] Exit unmap of drive ' + letter + ': ' + (r.error || 'failed'));
+    } catch (e) {
+      results.push({ success: false, letter, error: e && e.message ? e.message : String(e) });
+      appendAppLog('warn', '[Cloud] Exit unmap of drive ' + letter + ': ' + (e && e.message ? e.message : String(e)));
+    }
+  }
+  return results;
+}
+
+app.on('before-quit', async (event) => {
+  isQuitting = true;
+  // A second process (no single-instance lock) must never unmap the
+  // running instance's drives: mappings live in the logon session,
+  // so a `net use /delete` from any process in the session removes
+  // them.
+  if (!gotSingleInstanceLock) return;
+  if (quittingAfterUnmap) return;
+  let state = null;
+  try { state = getMapdriveState(); } catch (e) {}
+  if (!state || !state.mappings || !state.mappings.length) return;
+  event.preventDefault();
+  quittingAfterUnmap = true;
+  try {
+    await Promise.race([
+      unmapAllMappedDrives(),
+      new Promise((resolve) => setTimeout(resolve, 15000)),
+    ]);
+  } catch (e) {}
+  app.quit();
+});
 
 // ---------- Scheduler ----------
 // The schedule a job is created with was saved but never executed:
@@ -1300,6 +1540,11 @@ async function executeScheduledBackup(job, resolved) {
 }
 
 async function checkSchedules() {
+  // Entry gate: while the master password has not been entered, no
+  // scheduled job runs, waits or is recorded — nothing runs blind
+  // and nothing is deleted. Missed runs are picked up by
+  // checkMissedSchedules() when the gate opens.
+  if (!isGateOpen()) return;
   const now = new Date();
   for (const job of jobHistory) {
     if (!job.schedule || !job.schedule.enabled) continue;
@@ -1454,6 +1699,8 @@ function startScheduler() {
 
 // Backup operations
 ipcMain.handle('backup-run-full', async (event, jobConfig) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   const jobName = jobConfig.name || `backup-${Date.now()}`;
   // Removable drive missing? Fail with a clear error (and an email)
   // instead of letting the engine fail on a path that does not exist.
@@ -1573,6 +1820,8 @@ ipcMain.handle('backup-run-full', async (event, jobConfig) => {
 });
 
 ipcMain.handle('backup-run-incremental', async (event, jobConfig) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   const jobName = jobConfig.name || `incremental-${Date.now()}`;
   {
     const src = await driveResolver.resolvePathAsync(jobPathValue(jobConfig.source), jobConfig.sourceDriveMatch || jobConfig.sourceVolumeLabel || null);
@@ -1674,9 +1923,18 @@ ipcMain.handle('backup-run-incremental', async (event, jobConfig) => {
 // options is optional: { overwrite: true } replaces existing files;
 // default (no option) leaves them alone and reports files_skipped.
 ipcMain.handle('restore-all', async (event, zipPath, restoreDir, password, options) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     const restoreEngine = new RestoreEngine();
-    const result = await restoreEngine.restore_all(zipPath, restoreDir, password || null, options || {});
+    // Live progress: the engine reports every file it settles
+    // (restored, skipped or failed) through onProgress, forwarded
+    // to the calling window as 'restore-progress' — the wizard bar
+    // shows files done / files total, never a timer.
+    const sender = event.sender;
+    const result = await restoreEngine.restore_all(zipPath, restoreDir, password || null, Object.assign({}, options || {}, {
+      onProgress: (p) => { try { if (sender && !sender.isDestroyed()) sender.send('restore-progress', p); } catch (e) {} },
+    }));
     // restore_all reports failures in its result object instead of
     // throwing (wrong password, hash mismatch) — honour it, or a
     // failed restore would be reported as success. Its counters are
@@ -1691,6 +1949,8 @@ ipcMain.handle('restore-all', async (event, zipPath, restoreDir, password, optio
 });
 
 ipcMain.handle('restore-single', async (event, zipPath, entryName, destPath, password, options) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     const restoreEngine = new RestoreEngine();
     const result = await restoreEngine.restoreFile(zipPath, entryName, destPath, password || null, options || {});
@@ -1851,14 +2111,20 @@ ipcMain.handle('zip-get-info', async (event, zipPath) => {
 
 // Job management
 ipcMain.handle('job-get-all', async () => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return [];
   return jobHistory;
 });
 
 ipcMain.handle('job-get-active', async () => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return [];
   return Array.from(activeJobs.values());
 });
 
 ipcMain.handle('job-clear-history', async () => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   // Delete means delete: clearing history used to empty the run
   // records while leaving every job template (and its schedule) on
   // disk, so the jobs came back on the next start and their missed
@@ -1897,6 +2163,8 @@ ipcMain.handle('job-clear-history', async () => {
 });
 
 ipcMain.handle('job-get-config', async (event, jobId) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return null;
   if (!jobId || jobId === 'null' || jobId === 'undefined') {
     // Edit opened the wizard with a job object: the wizard asks for the
     // config with no id, so hand it the pending job instead of null.
@@ -1930,6 +2198,8 @@ ipcMain.handle('get-drives', async () => {
 });
 
 ipcMain.handle('job-save-config', async (event, jobConfig) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   // A job password must never reach disk in a job file: strip every
   // password field before writing, whatever the caller sent.
   if (jobConfig) {
@@ -2029,6 +2299,8 @@ ipcMain.handle('job-save-config', async (event, jobConfig) => {
 });
 
 ipcMain.handle('job-list-stored', async () => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return [];
   const jobsDir = path.join(app.getPath('userData'), '.techvision', 'jobs');
   try {
     if (!fs.existsSync(jobsDir)) return [];
@@ -2047,17 +2319,23 @@ ipcMain.handle('job-list-stored', async () => {
 // it back with job-get-config (no id) when the view resets. No window
 // is created — the wizard and restore live in the main window now.
 ipcMain.handle('wizard-set-pending', async (event, job) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   if (job && typeof job === 'object') pendingWizardJob = job;
   return { success: true };
 });
 
 ipcMain.handle('restore-set-pending', async (event, job) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   if (job && typeof job === 'object') pendingRestoreJob = job;
   return { success: true };
 });
 
 // Full app log for the Logs view: the central app.log, newest last.
 ipcMain.handle('logs-get', async () => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED', lines: [] };
   try {
     const logPath = path.join(app.getPath('userData'), '.techvision', 'app.log');
     if (!fs.existsSync(logPath)) return { success: true, lines: [] };
@@ -2071,6 +2349,8 @@ ipcMain.handle('logs-get', async () => {
 
 // Refresh jobs
 ipcMain.handle('jobs-refresh', async (event, jobs) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: true }; // ignore: never apply renderer state while locked
   if (!Array.isArray(jobs)) {
     // If jobs parameter is not an array, keep existing jobHistory
     console.log('[Main] jobs-refresh called without valid jobs array, keeping existing history');
@@ -2084,6 +2364,8 @@ ipcMain.handle('jobs-refresh', async (event, jobs) => {
 
 // Settings
 ipcMain.handle('settings-get', async () => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { theme: 'dark', language: 'en', defaultBackupLocation: app.getPath('documents') }; // defaults only — no saved values
   const settingsPath = path.join(app.getPath('userData'), '.techvision', 'settings.json');
   try {
     if (fs.existsSync(settingsPath)) {
@@ -2100,6 +2382,8 @@ ipcMain.handle('settings-get', async () => {
 });
 
 ipcMain.handle('settings-save', async (event, settings) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   const settingsDir = path.join(app.getPath('userData'), '.techvision');
   if (!fs.existsSync(settingsDir)) {
     fs.mkdirSync(settingsDir, { recursive: true });
@@ -2162,6 +2446,8 @@ ipcMain.handle('settings-save', async (event, settings) => {
 // password is resolved from the vault (or the legacy field) here, so
 // mailer never sees a settings object without it.
 ipcMain.handle('email-test', async () => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   const r = await mailer.sendMail(app.getPath('userData'),
     'Test email from TechVision Backup',
     'This is a test notification from TechVision Backup.\n\nIf you got this, email notifications are set up correctly.\nTime: ' + new Date().toLocaleString(), resolveEmailSettings());
@@ -2176,6 +2462,7 @@ ipcMain.handle('vault-setup', async (event, masterPassword) => {
   try {
     vaultKey = vault.setupVault(app.getPath('userData'), masterPassword);
     afterVaultUnlocked();
+    await openGate(); // first run: the gate opens on empty state
     return { success: true };
   } catch (e) { return { success: false, error: e.message }; }
 });
@@ -2187,52 +2474,87 @@ ipcMain.handle('vault-setup', async (event, masterPassword) => {
    cleared with it, so the app stops claiming passwords are saved
    when they no longer are. Legacy PLAINTEXT passwords are NOT
    touched: they are not in the vault, and migration moves them into
-   the new vault on unlock. */
+   the new vault on unlock.
+   Entry gate (Problem 5): a create-new ALSO wipes the saved state
+   itself — jobs, history, settings, Cloud, WireGuard, Map — so the
+   program after a reset is blank, not showing the old jobs. The old
+   state is copied to `.techvision-backup-<timestamp>` FIRST and the
+   backup path is returned, so nothing is silently destroyed: quit
+   the app, rename the backup dir back to `.techvision`, relaunch
+   with the OLD master password, and everything comes back. */
 ipcMain.handle('vault-reset', async (event, masterPassword) => {
   try {
     const hadVault = vault.vaultExists(app.getPath('userData'));
+    // Back up FIRST: if the copy fails, the wipe never happens.
+    let backupPath = null;
+    try {
+      const b = vault.backupAppData(app.getPath('userData'));
+      backupPath = b && b.path ? b.path : null;
+    } catch (e) {
+      return { success: false, error: 'Could not back up the saved data before replacing the master password: ' + (e && e.message ? e.message : e) + ' Nothing was changed.' };
+    }
+    // The Cloud server holds the old users in memory: stop it before
+    // its config file is wiped, or it keeps serving the old users.
+    try { if (cloudServer) await getCloudServer().stop(); } catch (e) {}
     vaultKey = vault.resetVault(app.getPath('userData'), masterPassword);
-    if (hadVault) clearVaultSecretFlags();
+    // Wipe the saved state (never the new vault.json). Best-effort
+    // per file; failures are logged, never hidden.
+    try {
+      const wiped = vault.wipeAppDataForReset(app.getPath('userData'));
+      for (const f of (wiped.failed || [])) console.log('[Vault] Reset wipe could not remove: ' + f);
+    } catch (e) { console.log('[Vault] Reset wipe failed: ' + (e && e.message ? e.message : e)); }
+    // The wipe deleted settings.json / cloud.json outright, so there
+    // are no "saved in the vault" flags left to clear anywhere.
+    // (The old flag-clearing helper used to run here, but it re-created
+    // cloud.json after the wipe, so it was removed with the wipe.)
+    // The old vault is gone, so every saved password with it: direct
+    // opens must prompt again (see the app-owned credential prompt).
+    jobHistory = [];
+    cloudConfig = null;
+    wgConfig = null;
+    mapdriveState = null;
+    gateLoaded = false;
+    openCredResolved.clear();
+    promptOnNextOpen.clear();
+    // And every media-proxy token with them: the credentials they
+    // would fetch with no longer exist.
+    try { mediaProxy.revokeAll(); } catch (e) {}
     afterVaultUnlocked();
-    return { success: true, replaced: hadVault };
+    await openGate(); // the gate opens on the wiped, empty state
+    return { success: true, replaced: hadVault, backupPath: backupPath };
   } catch (e) { return { success: false, error: e.message }; }
 });
 
-/* Drop every "password is saved in the vault" flag after a vault
-   reset — the passwords they point at no longer exist. On disk AND
-   in main's in-memory cloud config (getCloudConfig caches it). Never
-   throws. */
-function clearVaultSecretFlags() {
-  try {
-    const sp = path.join(app.getPath('userData'), '.techvision', 'settings.json');
-    if (fs.existsSync(sp)) {
-      const s = JSON.parse(fs.readFileSync(sp, 'utf-8'));
-      if (s.email) delete s.email.smtpPassInVault;
-      if (s.vpn) { delete s.vpn.apiTokenInVault; delete s.vpn.oauthClientSecretInVault; }
-      fs.writeFileSync(sp, JSON.stringify(s, null, 2));
-    }
-  } catch (e) { console.log('[Vault] Could not clear settings vault flags: ' + (e && e.message ? e.message : e)); }
-  try {
-    const cfg = getCloudConfig();
-    for (const c of (cfg.clients || [])) delete c.passwordInVault;
-    saveCloudConfig();
-  } catch (e) { console.log('[Vault] Could not clear cloud vault flags: ' + (e && e.message ? e.message : e)); }
-}
 ipcMain.handle('vault-unlock', async (event, masterPassword) => {
   try {
     vaultKey = vault.unlockVault(app.getPath('userData'), masterPassword);
     afterVaultUnlocked();
+    await openGate(); // correct key: everything saved loads and shows
     return { success: true };
   } catch (e) { return { success: false, error: e.message }; }
 });
-ipcMain.handle('vault-lock', async () => {
+/* Lock the vault and drop everything derived from the key. Shared by
+   the vault-lock IPC (tests / Settings) and the tray-hide lock below:
+   one place, one behavior — the key, the resolved-open flags and the
+   media-proxy tokens all go away together. */
+function lockVault() {
   if (vaultKey) vault.lockVault(vaultKey);
   vaultKey = null;
+  // Entry gate: locking also drops the in-memory saved state and
+  // blanks the UI (tray hide and the vault-lock IPC share this).
+  closeGate();
+  // A locked vault cannot read saved passwords: direct opens must
+  // prompt again until the vault is unlocked (see the app-owned
+  // credential prompt).
+  openCredResolved.clear();
+  promptOnNextOpen.clear();
+  // Same for media-proxy tokens: no credentials, no fetch.
+  try { mediaProxy.revokeAll(); } catch (e) {}
   // Also drop any leftover remember-me blob from the old build, so
   // the next launch asks for the master password again.
   try { vault.clearUnlockBlob(app.getPath('userData')); } catch (e) {}
-  return { success: true };
-});
+}
+ipcMain.handle('vault-lock', async () => { lockVault(); return { success: true }; });
 
 // ---------- TechVision Cloud ----------
 // Config + server status. Passwords and the server private key never
@@ -2250,6 +2572,8 @@ function cloudAccessMode(v) {
   return 'normal';
 }
 ipcMain.handle('cloud-get-config', async () => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { locked: true, openMode: 'direct', server: { enabled: false, port: 8443, running: false, users: [], fingerprint: null, accessMode: 'normal', ddnsHostname: '' }, clients: [] };
   const cfg = getCloudConfig();
   const srv = getCloudServer();
   return {
@@ -2276,6 +2600,8 @@ ipcMain.handle('cloud-detect-ip', async () => {
 });
 
 ipcMain.handle('cloud-server-save', async (event, opts) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   const cfg = getCloudConfig();
   const port = parseInt(opts && opts.port, 10);
   if (!port || port < 1 || port > 65535) return { success: false, error: 'Port must be between 1 and 65535.' };
@@ -2294,8 +2620,13 @@ ipcMain.handle('cloud-server-save', async (event, opts) => {
   cfg.server.accessMode = accessMode;
   cfg.server.ddnsHostname = ddnsHostname;
   saveCloudConfig();
+  // A settings save is also a chance to learn this machine's
+  // Tailscale name (it may have appeared since the last start): a
+  // newly learned name restarts the server below, so the new
+  // certificate covers it — same as a DDNS change.
+  const tsChanged = await refreshServerTailscaleHostname();
   try {
-    if (wasRunning && (portChanged || ddnsChanged)) {
+    if (wasRunning && (portChanged || ddnsChanged || tsChanged)) {
       await getCloudServer().stop();
       if (cfg.server.enabled) await getCloudServer().start();
     } else if (cfg.server.enabled && !wasRunning) {
@@ -2312,10 +2643,15 @@ ipcMain.handle('cloud-server-save', async (event, opts) => {
 });
 
 ipcMain.handle('cloud-server-start', async () => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     const cfg = getCloudConfig();
     cfg.server.enabled = true;
     saveCloudConfig();
+    // Learn this machine's Tailscale name before starting, so a
+    // certificate issued at start covers it.
+    await refreshServerTailscaleHostname();
     const status = await getCloudServer().start();
     return { success: true, status };
   } catch (e) {
@@ -2327,6 +2663,8 @@ ipcMain.handle('cloud-server-start', async () => {
 });
 
 ipcMain.handle('cloud-server-stop', async () => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     const cfg = getCloudConfig();
     cfg.server.enabled = false;
@@ -2338,6 +2676,8 @@ ipcMain.handle('cloud-server-stop', async () => {
 });
 
 ipcMain.handle('cloud-user-add', async (event, u) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     const user = getCloudServer().addUser(u.name, u.password, u.root, u.canWrite);
     return { success: true, user };
@@ -2347,6 +2687,8 @@ ipcMain.handle('cloud-user-add', async (event, u) => {
 });
 
 ipcMain.handle('cloud-user-remove', async (event, name) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     getCloudServer().removeUser(name);
     return { success: true };
@@ -2356,9 +2698,74 @@ ipcMain.handle('cloud-user-remove', async (event, name) => {
 });
 
 ipcMain.handle('cloud-user-set-password', async (event, name, password) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     getCloudServer().setUserPassword(name, password);
     return { success: true };
+  } catch (e) {
+    return { success: false, error: e && e.message ? e.message : String(e) };
+  }
+});
+
+// Edit a user (rename / new password / roots list / read-write).
+// A rename follows saved client records that point at THIS server:
+// they log in as the new name, or they would keep logging in as a
+// user that no longer exists. This server is local, so a record
+// matches when its host is one of this machine's own addresses
+// (LAN, Tailscale, DDNS, localhost) on the same port. Records
+// pointing at other servers are left alone, and a rename with no
+// matching record reports updatedRecords: 0 — the user then has to
+// reconnect that record by hand. A changed password is written into
+// the vault for the matched records too (same secret key the
+// connect flow reads), so saved logins keep working silently.
+function localServerHosts(cfg) {
+  const hosts = new Set(['localhost', '127.0.0.1']);
+  try { for (const a of cloudServerMod.lanIPs()) hosts.add(String(a).toLowerCase()); } catch (e) {}
+  try {
+    const ddns = String((cfg.server && cfg.server.ddnsHostname) || '').trim().toLowerCase();
+    if (ddns) hosts.add(ddns);
+  } catch (e) {}
+  return hosts;
+}
+
+ipcMain.handle('cloud-user-edit', async (event, name, updates) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+  try {
+    const result = getCloudServer().editUser(name, updates);
+    let updatedRecords = 0;
+    let passwordUpdatedRecords = 0;
+    if (result.renamed || result.passwordChanged) {
+      const cfg = getCloudConfig();
+      const localHosts = localServerHosts(cfg);
+      const serverPort = cfg.server.port || 8443;
+      for (const rec of (cfg.clients || [])) {
+        if (rec.user !== name) continue;
+        if (rec.port !== serverPort) continue;
+        if (!localHosts.has(String(rec.host || '').toLowerCase())) continue;
+        if (result.renamed) rec.user = result.name;
+        updatedRecords++;
+        if (result.passwordChanged && vaultKey && updates && updates.password) {
+          try {
+            vault.storeSecret(app.getPath('userData'), vaultKey, 'cloud-client:' + rec.id, String(updates.password));
+            rec.passwordInVault = true;
+            delete rec.password;
+            passwordUpdatedRecords++;
+          } catch (e) {}
+        }
+      }
+      if (updatedRecords > 0) saveCloudConfig();
+      // A live session keeps the old user name in main's session
+      // map — drop it so the next request re-logs in with the new
+      // name (the vault password above makes that silent).
+      if (result.renamed) {
+        for (const [id, s] of cloudSessions) {
+          if (s && s.user === name) cloudSessions.delete(id);
+        }
+      }
+    }
+    return { success: true, user: result, updatedRecords, passwordUpdatedRecords };
   } catch (e) {
     return { success: false, error: e && e.message ? e.message : String(e) };
   }
@@ -2378,6 +2785,8 @@ ipcMain.handle('cloud-user-set-password', async (event, name, password) => {
 // and the renderer is told (needsMasterKey) so it can offer to
 // create one and retry; the app is never blocked on this.
 ipcMain.handle('cloud-client-save', async (event, s) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     const cfg = getCloudConfig();
     const host = String(s.host || '').trim();
@@ -2404,6 +2813,11 @@ ipcMain.handle('cloud-client-save', async (event, s) => {
     // plaintext password, when no new password was sent.
     if (existing && existing.passwordInVault) rec.passwordInVault = true;
     if (existing && existing.password) rec.password = existing.password;
+    // Keep the alternate addresses learned at connect time (from
+    // /api/info): a re-save after a connect must not wipe them, or
+    // the Map tab loses the addresses it retries under when Windows
+    // refuses a second user with error 1219.
+    if (existing && Array.isArray(existing.altHosts)) rec.altHosts = existing.altHosts.slice();
     let passwordNotSaved = false;
     let needsMasterKey = false;
     let needsUnlock = false;
@@ -2437,20 +2851,54 @@ ipcMain.handle('cloud-client-save', async (event, s) => {
 });
 
 ipcMain.handle('cloud-client-forget-password', async (event, id) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   const cfg = getCloudConfig();
   const rec = (cfg.clients || []).find((c) => c.id === id);
   if (!rec) return { success: false, error: 'Server not found.' };
+  // (1) Forget means disconnected: drop the live session exactly the
+  // way cloud-client-disconnect does (server logout + session delete
+  // + stop save-back), so the user is actually signed out — the
+  // browser, the badge and the file list all go away with it.
+  const conn = cloudSessions.get(id);
+  if (conn) {
+    try { await cloudClient.logout(conn); } catch (e) { /* local drop is enough */ }
+  }
+  cloudSessions.delete(id);
+  try { cloudSaveback.stop(id); } catch (e) {}
+  // The session is gone, so its media-proxy tokens are too: a token
+  // minted before the Forget must not keep serving the file.
+  try { mediaProxy.revokeServer(id); } catch (e) {}
+  // (3) The next direct open must show the app credential window
+  // again, even though the connect auto-saves the typed password:
+  // the flag forces the open gate to answer password-needed until
+  // the credentials are verified once. Cancel never clears it.
+  promptOnNextOpen.add(id);
   rec.password = null;
   rec.passwordInVault = false;
+  openCredResolved.delete(id);
+  // (2) Trust reset: the fingerprint and pinned cert belong to the
+  // saved credentials. Forgetting them means the next connect starts
+  // from scratch — nothing Trust-related shows for this server until
+  // the user probes and trusts it again, which re-installs the cert
+  // on the next connect (Trust & connect).
+  rec.fingerprint = null;
+  rec.certPem = null;
   try { if (vaultKey) vault.removeSecret(app.getPath('userData'), vaultKey, 'cloud-client:' + id); } catch (e) {}
   saveCloudConfig();
+  appendAppLog('info', '[Cloud] Saved password forgotten for ' + (rec.name || rec.host) + ' — disconnected, trust cleared, next open will ask for the credentials again.');
   return { success: true };
 });
 
 ipcMain.handle('cloud-client-remove', async (event, id) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   const cfg = getCloudConfig();
   cfg.clients = cfg.clients.filter((c) => c.id !== id);
   cloudSessions.delete(id);
+  try { mediaProxy.revokeServer(id); } catch (e) {}
+  openCredResolved.delete(id);
+  promptOnNextOpen.delete(id);
   saveCloudConfig();
   return { success: true };
 });
@@ -2498,6 +2946,8 @@ async function wgTunnelToPeerCheck(host) {
 }
 
 ipcMain.handle('cloud-client-connect', async (event, opts) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     // No password typed: use the one saved for this server, so a
     // reconnect is one click. A password the user types wins, and a
@@ -2520,7 +2970,36 @@ ipcMain.handle('cloud-client-connect', async (event, opts) => {
     // (memory only, never written to disk): the record may not have
     // one — e.g. after "Forget password" while still connected — and
     // Office/media opens need a password to seed or they prompt.
-    cloudSessions.set(opts.serverId, Object.assign({}, conn, { user: info.user, root: info.root, canWrite: info.canWrite, password }));
+    cloudSessions.set(opts.serverId, Object.assign({}, conn, { user: info.user, root: info.root, roots: info.roots || [info.root], canWrite: info.canWrite, password }));
+    // Alternate addresses of this server: what /api/info reported,
+    // plus the server's Tailscale MagicDNS name derived locally
+    // (a server too old to report addresses still gets a usable
+    // retry that way). See refreshAltHosts — it also logs when
+    // there is nothing at all, so a later 1219 is diagnosable.
+    if (rec) {
+      try { await refreshAltHosts(rec, info && info.addrs); } catch (e) { /* saved altHosts stand */ }
+    }
+    // Seed the login into Windows Credential Manager NOW, at connect
+    // time, automatically and without asking: the first direct open
+    // (Office, media player) must not prompt — seeding only at open
+    // time used to be too late for a player that had already asked.
+    // Best-effort: a failure never blocks the connect.
+    if (rec) { try { await seedCloudCredentialsForOpen(opts.serverId, rec); } catch (e) {} }
+    // WebDAV AuthForwardServerList (2026-11-28): the redirector
+    // (WinHTTP) only forwards a stored credential for servers on
+    // this list — without it, non-Office files opened from the
+    // mapped drive prompt. One UAC prompt, only when an entry is
+    // actually missing, and the WebClient restart happens here at
+    // connect time, before any mapping exists. Best-effort: a
+    // failure never blocks the connect — the Intranet-zone fix
+    // (in seedCloudCredentialsForOpen) still covers Office.
+    if (rec) {
+      try {
+        const a = await cloudMapDrive.ensureAuthForwardServerList(cloudMapDrive.zoneHostsFor(rec));
+        if (a.success && a.added) console.log(`[Cloud] WebDAV server list updated for ${rec.host} (WebClient restarted).`);
+        else if (!a.success) appendAppLog('warn', `[Cloud] Could not add ${rec.host} to the WebDAV server list (${a.error || 'unknown error'}) — non-Office files from the mapped drive may still ask for the Cloud login.`);
+      } catch (e) {}
+    }
     // A typed password that just authenticated is remembered for next
     // time — in the vault when it is unlocked. When there is no
     // master password yet it is NOT written to cloud.json in plain
@@ -2540,6 +3019,16 @@ ipcMain.handle('cloud-client-connect', async (event, opts) => {
         if (!vault.vaultExists(app.getPath('userData'))) needsMasterKey = true;
       }
     }
+    // A connect re-establishes any mapping that dropped while the
+    // Client was disconnected (2026-11-28: auto-remap). Fire and
+    // forget: a down server's probe can take seconds and must never
+    // slow the connect, and a failed re-map never changes the
+    // connect result. The Map panel re-renders when it finishes.
+    try {
+      reconnectMapDrives().then(function () {
+        try { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('cloud-mapdrive-changed'); } catch (e) {}
+      }).catch(function () {});
+    } catch (e) {}
     return { success: true, info, passwordNotSaved, needsMasterKey };
   } catch (e) {
     return { success: false, error: e && e.message ? e.message : String(e) };
@@ -2547,18 +3036,40 @@ ipcMain.handle('cloud-client-connect', async (event, opts) => {
 });
 
 ipcMain.handle('cloud-client-disconnect', async (event, serverId) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   const conn = cloudSessions.get(serverId);
   if (conn) {
     try { await cloudClient.logout(conn); } catch (e) { /* local drop is enough */ }
   }
   cloudSessions.delete(serverId);
+  openCredResolved.delete(serverId);
+  // The session is gone, so its media-proxy tokens are too.
+  try { mediaProxy.revokeServer(serverId); } catch (e) {}
+  // NOTE: promptOnNextOpen is deliberately NOT cleared here. It
+  // means "the user asked to type the credentials again" (set by
+  // Forget), and a plain disconnect does not satisfy that request —
+  // only a verified credential entry does. Clearing it here would
+  // silently drop the Forget request the moment the renderer
+  // disconnects after forgetting (which it does).
   // No session, no save-back: a disconnected server's temp copies
   // stop being watched (their edits stay in the temp copy).
   try { cloudSaveback.stop(serverId); } catch (e) {}
+  // The mapping itself is NOT removed here — a disconnect only ends
+  // the Client session; the drive stays mapped. But the Map panel
+  // must follow the Client state: it re-renders only on
+  // 'cloud-mapdrive-changed', and the connect path already sends
+  // it, so the disconnect path sends it too. Without this the panel
+  // keeps showing the old connected state (enabled Map button,
+  // "Mapped" with no "disconnected" note) until something else
+  // happens to re-render it.
+  try { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('cloud-mapdrive-changed', serverId); } catch (e) {}
   return { success: true };
 });
 
 ipcMain.handle('cloud-client-list', async (event, serverId, relPath) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   const conn = cloudSessions.get(serverId);
   if (!conn) return { success: false, error: 'Not connected to this server.', code: 'auth' };
   try {
@@ -2576,6 +3087,8 @@ ipcMain.handle('cloud-client-list', async (event, serverId, relPath) => {
 });
 
 ipcMain.handle('cloud-client-download', async (event, serverId, relPath, destDir) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   const conn = cloudSessions.get(serverId);
   if (!conn) return { success: false, error: 'Not connected to this server.' };
   const dest = path.join(destDir, path.basename(relPath));
@@ -2594,6 +3107,8 @@ ipcMain.handle('cloud-client-download', async (event, serverId, relPath, destDir
 });
 
 ipcMain.handle('cloud-client-upload', async (event, serverId, localPath, remoteDir) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   const conn = cloudSessions.get(serverId);
   if (!conn) return { success: false, error: 'Not connected to this server.' };
   try {
@@ -2611,6 +3126,8 @@ ipcMain.handle('cloud-client-upload', async (event, serverId, localPath, remoteD
 });
 
 ipcMain.handle('cloud-client-mkdir', async (event, serverId, relPath) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   const conn = cloudSessions.get(serverId);
   if (!conn) return { success: false, error: 'Not connected to this server.' };
   try { await cloudClient.mkdir(conn, relPath); return { success: true }; }
@@ -2618,6 +3135,8 @@ ipcMain.handle('cloud-client-mkdir', async (event, serverId, relPath) => {
 });
 
 ipcMain.handle('cloud-client-delete', async (event, serverId, relPath) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   const conn = cloudSessions.get(serverId);
   if (!conn) return { success: false, error: 'Not connected to this server.' };
   try { await cloudClient.remove(conn, relPath); return { success: true }; }
@@ -2625,6 +3144,8 @@ ipcMain.handle('cloud-client-delete', async (event, serverId, relPath) => {
 });
 
 ipcMain.handle('cloud-client-rename', async (event, serverId, from, to) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   const conn = cloudSessions.get(serverId);
   if (!conn) return { success: false, error: 'Not connected to this server.' };
   try { await cloudClient.rename(conn, from, to); return { success: true }; }
@@ -2632,6 +3153,8 @@ ipcMain.handle('cloud-client-rename', async (event, serverId, from, to) => {
 });
 
 ipcMain.handle('cloud-client-copy', async (event, serverId, from, to) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   const conn = cloudSessions.get(serverId);
   if (!conn) return { success: false, error: 'Not connected to this server.' };
   try { await cloudClient.copy(conn, from, to); return { success: true }; }
@@ -2642,6 +3165,8 @@ ipcMain.handle('cloud-client-copy', async (event, serverId, from, to) => {
 // as a "FileNameW" list of local paths. The renderer asks for that list
 // when pasting, so a copy in Explorer can land on the server.
 ipcMain.handle('cloud-clipboard-files', async () => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return [];
   try {
     const buf = require('electron').clipboard.readBuffer('FileNameW');
     return cloudClient.parseClipboardFiles(buf);
@@ -2651,6 +3176,8 @@ ipcMain.handle('cloud-clipboard-files', async () => {
 // Upload local paths (files and folders) into a remote folder — the
 // other half of pasting from Windows Explorer.
 ipcMain.handle('cloud-client-upload-files', async (event, serverId, localPaths, remoteDir) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   const conn = cloudSessions.get(serverId);
   if (!conn) return { success: false, error: 'Not connected to this server.' };
   try {
@@ -2676,6 +3203,8 @@ ipcMain.handle('cloud-client-upload-files', async (event, serverId, localPaths, 
 // files, and one temp file can never run it.
 const CLOUD_PROGRAM_EXTS = new Set(['exe', 'msi', 'bat', 'cmd', 'com', 'scr']);
 ipcMain.handle('cloud-client-open', async (event, serverId, relPath) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   const conn = cloudSessions.get(serverId);
   if (!conn) return { success: false, error: 'Not connected to this server.' };
   const openExt = String(path.basename(relPath || '')).split('.').pop().toLowerCase();
@@ -2723,10 +3252,16 @@ ipcMain.handle('cloud-client-open', async (event, serverId, relPath) => {
 
 // ---------- TechVision Cloud — Map network drive ----------
 ipcMain.handle('cloud-mapdrive-status', async () => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { locked: true, success: false, error: 'GATE_LOCKED', mappings: [], freeLetters: [], elevated: null };
   try {
     const state = getMapdriveState();
     const cfg = getCloudConfig();
     const free = await cloudMapDrive.listFreeLetters();
+    // Whether the app itself runs elevated: the mapping belongs to
+    // the session the app runs in, so the panel says which one.
+    let elevated = null;
+    try { const el = await cloudMapDrive.isElevated(); if (el && el.success) elevated = !!el.elevated; } catch (e) {}
     const out = [];
     for (const m of state.mappings) {
       const rec = cfg.clients.find((c) => c.id === m.serverId);
@@ -2738,7 +3273,10 @@ ipcMain.handle('cloud-mapdrive-status', async () => {
       else {
         const st = await cloudMapDrive.getDriveStatus(m.letter);
         if (st.success && st.mapped) {
-          status = (st.remote === cloudMapDrive.davUrl(m.host, m.port)) ? 'mapped' : 'not-mapped';
+          // Windows reports the remote as \\host@SSL@port\dav, never
+          // as the https URL — compare with remoteMatchesDav, or the
+          // app keeps saying "Not mapped" about its own mapping.
+          status = cloudMapDrive.remoteMatchesDav(st.remote, m.host, m.port) ? 'mapped' : 'not-mapped';
           remote = st.remote || null;
         } else if (!st.success) { status = 'error'; error = st.error; }
       }
@@ -2746,15 +3284,22 @@ ipcMain.handle('cloud-mapdrive-status', async () => {
         serverId: m.serverId, letter: m.letter, host: m.host, port: m.port, user: m.user,
         reconnect: !!m.reconnect, status, error, remote,
         name: rec ? rec.name : m.serverId, hasPassword: !!(rec && getClientPassword(rec)),
+        // Whether the Client tab is connected to this server RIGHT
+        // NOW: the Map panel shows a mapped-but-disconnected drive
+        // as "still there, connect again to use it" instead of
+        // flipping to "Not mapped" when the session drops.
+        connected: cloudSessions.has(m.serverId),
       });
     }
-    return { success: true, mappings: out, freeLetters: free.success ? free.letters : [] };
+    return { success: true, mappings: out, freeLetters: free.success ? free.letters : [], elevated };
   } catch (e) {
     return { success: false, error: e && e.message ? e.message : String(e) };
   }
 });
 
 ipcMain.handle('cloud-mapdrive-map', async (event, serverId, letter, reconnect) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     const cfg = getCloudConfig();
     const rec = cfg.clients.find((c) => c.id === serverId);
@@ -2785,16 +3330,23 @@ ipcMain.handle('cloud-mapdrive-map', async (event, serverId, letter, reconnect) 
     // Certificate trust (once per server, admin): the saved record
     // holds certPem from the probe/trust flow. The fingerprint must
     // match the saved record before anything is installed — never
-    // install any other certificate.
+    // install any other certificate. Timings are kept for the Map
+    // trace: a failed Map logs the cert steps too (certutil -store
+    // Root can be slow), so the Full log shows the whole attempt.
+    const mapPreTrace = [];
     if (rec.certPem) {
       const fp = cloudServerMod.fingerprintOfCertPem(rec.certPem);
       if (rec.fingerprint && rec.fingerprint !== fp) {
         return { success: false, error: 'The saved certificate does not match this server. Remove the server in the Client tab and add it again.' };
       }
+      const tCert0 = Date.now();
       const trusted = await cloudMapDrive.isCertTrusted(rec.certPem);
+      mapPreTrace.push('cert check: ' + (trusted.success ? (trusted.trusted ? 'trusted' : 'not trusted yet') : 'FAILED — ' + (trusted.error || '')) + ' in ' + (Date.now() - tCert0) + 'ms');
       if (!trusted.success) return { success: false, error: trusted.error };
       if (!trusted.trusted) {
+        const tInst0 = Date.now();
         const inst = await cloudMapDrive.installCert(rec.certPem);
+        mapPreTrace.push('cert install: ' + (inst.success ? 'ok' : 'FAILED — ' + (inst.error || '')) + ' in ' + (Date.now() - tInst0) + 'ms');
         if (!inst.success) return { success: false, declined: !!inst.declined, error: inst.error };
       }
     } else {
@@ -2821,19 +3373,68 @@ ipcMain.handle('cloud-mapdrive-map', async (event, serverId, letter, reconnect) 
     if (covers === false) {
       return { success: false, error: 'The server certificate does not cover this address (' + rec.host + '). It was issued before this address existed on the server — restart the Cloud server on the server machine so it issues a new certificate covering it, then connect again in the Client tab (Trust & connect) and map the drive.' };
     }
-    const mapped = await cloudMapDrive.mapDrive({ letter: l, host: rec.host, port: rec.port, user: rec.user, password: getClientPassword(rec) });
-    if (!mapped.success) return { success: false, error: mapped.error };
+    // Refresh the alternate addresses from the LIVE session before
+    // mapping (2026-11-28: the saved list can be empty or stale — a
+    // record re-saved after its connect lost it, or the server's
+    // addresses changed since). The session is the source of truth;
+    // a failed refresh keeps the saved list. refreshAltHosts also
+    // derives the server's Tailscale MagicDNS name locally and logs
+    // when there is no alternate at all (a later 1219 with nothing
+    // to retry under must be diagnosable from the Full log).
+    try {
+      const live = cloudSessions.get(serverId);
+      if (live) {
+        const liveInfo = await cloudClient.info(live);
+        await refreshAltHosts(rec, liveInfo && liveInfo.addrs);
+      } else if (!Array.isArray(rec.altHosts) || !rec.altHosts.length) {
+        appendAppLog('warn', '[Cloud] Map ' + rec.host + ': no live session to refresh alternate addresses from, and none are saved — a second user mapping will fail with Windows error 1219.');
+      }
+    } catch (e) { /* saved altHosts stand */ }
+    // Alternate addresses for the same server (saved at connect time
+    // from /api/info): when a second user maps the same host, Windows
+    // refuses with error 1219 — one credential set per server NAME
+    // per logon session. mapDrive retries under another address for
+    // the same physical server, skipping any the cert does not cover.
+    const altHosts = Array.isArray(rec.altHosts) ? rec.altHosts.filter((h) => h && String(h).toLowerCase() !== String(rec.host).toLowerCase()) : [];
+    // Stale-credential check (2026-11-28): when the letter is already
+    // mapped to this server, mapDrive verifies the mapping with the
+    // CURRENT saved password (a DAV PROPFIND — the exact credential
+    // path the redirector uses) and drops + re-creates it on 401
+    // instead of silently reusing a dead mapping that locks the IP.
+    const mapped = await cloudMapDrive.mapDrive({ letter: l, host: rec.host, port: rec.port, user: rec.user, password: getClientPassword(rec), altHosts, coversHost: (h) => cloudServerMod.certCoversHost(rec.certPem, h), verifyCredentials: () => davProbeCredentials(rec.host, rec.port, rec.certPem, rec.user, getClientPassword(rec)) });
+    if (!mapped.success) {
+      // A failed Map MUST leave a trace in the app log: before this
+      // change the failure path logged nothing, so the Full log had
+      // no record of a Map that failed at all. The trace (cert
+      // steps, WebClient, net use exit code + output, verification
+      // attempts, timings) is what reveals the real cause on the
+      // device — the password is never in it (scrubbed in mapDrive).
+      appendAppLog('error', '[Cloud] Map failed: ' + rec.host + ':' + rec.port + ' as drive ' + l + ': ' + (mapped.error || ''));
+      for (const line of mapPreTrace) appendAppLog('error', '[Cloud] Map trace ' + l + ': ' + line);
+      if (Array.isArray(mapped.trace)) for (const line of mapped.trace) appendAppLog('error', '[Cloud] Map trace ' + l + ': ' + line);
+      return { success: false, error: mapped.error };
+    }
+    // mapDrive verifies the drive exists in this session before
+    // reporting success, so this record means a real, visible drive.
     state.mappings = state.mappings.filter((m) => m.serverId !== serverId && m.letter !== l);
-    state.mappings.push({ serverId, letter: l, host: rec.host, port: rec.port, user: rec.user, reconnect: !!reconnect });
+    state.mappings.push({ serverId, letter: l, host: mapped.host || rec.host, port: rec.port, user: rec.user, reconnect: !!reconnect });
     saveMapdriveState(state);
-    appendAppLog('info', '[Cloud] Mapped ' + rec.host + ':' + rec.port + ' as drive ' + l + ':');
-    return { success: true, letter: l };
+    appendAppLog('info', '[Cloud] Mapped ' + (mapped.host || rec.host) + ':' + rec.port + ' as drive ' + l + ':' + (mapped.viaAltHost ? ' (via alternate address ' + mapped.host + ')' : ''));
+    // Seed the credentials now, automatically and without asking:
+    // a mapped drive never prompts (the redirector uses the `net
+    // use` login), and a direct open of the same server afterwards
+    // finds the login already stored. Best-effort — a failure never
+    // blocks the mapping.
+    try { await seedCloudCredentialsForOpen(serverId, rec); } catch (e) {}
+    return { success: true, letter: l, host: mapped.host || rec.host, viaAltHost: !!mapped.viaAltHost };
   } catch (e) {
     return { success: false, error: e && e.message ? e.message : String(e) };
   }
 });
 
 ipcMain.handle('cloud-mapdrive-disconnect', async (event, serverId) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     const state = getMapdriveState();
     const m = state.mappings.find((x) => x.serverId === serverId);
@@ -2849,6 +3450,8 @@ ipcMain.handle('cloud-mapdrive-disconnect', async (event, serverId) => {
 });
 
 ipcMain.handle('cloud-mapdrive-open-explorer', async (event, letter) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     return await cloudMapDrive.openExplorer(letter);
   } catch (e) {
@@ -2860,6 +3463,8 @@ ipcMain.handle('cloud-mapdrive-open-explorer', async (event, letter) => {
 // copy. The path is joined onto the letter in cloud-mapdrive.js and
 // proven to stay under the letter root.
 ipcMain.handle('cloud-mapdrive-open-mapped', async (event, serverId, relPath) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     const state = getMapdriveState();
     const m = state.mappings.find((x) => x.serverId === serverId);
@@ -2868,7 +3473,7 @@ ipcMain.handle('cloud-mapdrive-open-mapped', async (event, serverId, relPath) =>
     if (!joined.success) return { success: false, error: joined.error };
     const st = await cloudMapDrive.getDriveStatus(m.letter);
     if (!st.success || !st.mapped) return { success: false, error: 'not-mapped' };
-    if (st.remote && st.remote !== cloudMapDrive.davUrl(m.host, m.port)) return { success: false, error: 'not-mapped' };
+    if (st.remote && !cloudMapDrive.remoteMatchesDav(st.remote, m.host, m.port)) return { success: false, error: 'not-mapped' };
     let exists = false;
     try { exists = fs.existsSync(joined.path); } catch (e) {}
     if (!exists) return { success: false, error: 'File not found on the mapped drive.' };
@@ -2884,6 +3489,8 @@ ipcMain.handle('cloud-mapdrive-open-mapped', async (event, serverId, relPath) =>
 // 'direct' = mapped drive, then Office direct, then temp + save-back;
 // 'temp' = always temp + save-back. Persisted in cloud.json.
 ipcMain.handle('cloud-set-open-mode', async (event, mode) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     const m = mode === 'temp' ? 'temp' : 'direct';
     const cfg = getCloudConfig();
@@ -2929,19 +3536,126 @@ async function seedCloudCredentialsForOpen(serverId, rec) {
       console.log(`[Cloud] Credential seeding failed for ${rec.host}:${rec.port}: ${r.error}`);
       appendAppLog('warn', `[Cloud] Could not store the login for ${rec.host} in Windows Credential Manager (${r.error || 'unknown error'}) — Office may ask for the Cloud user and password.`);
     }
+    // Local Intranet zone (2026-11-28): a saved login is only used
+    // silently for Intranet-zone sites, and this server's address
+    // (a Tailscale IP, not on the LAN) is an Internet site by
+    // default — register the server's addresses so Office stops
+    // prompting on every open. HKCU, no elevation, idempotent;
+    // a failure never blocks the open.
+    try {
+      const z = await cloudMapDrive.ensureIntranetZone(cloudMapDrive.zoneHostsFor(rec));
+      if (z.success) console.log(`[Cloud] Intranet zone ensured for ${rec.host}.`);
+      else appendAppLog('warn', `[Cloud] Could not register ${rec.host} in the Local Intranet zone — Office may still ask for the Cloud login.`);
+    } catch (e) {}
     return r;
   } catch (e) {
     return { success: false, error: e && e.message ? e.message : String(e) };
   }
 }
 
+// App-owned credential prompt (2026-11-28): check a typed user name +
+// password against the Cloud server WITHOUT creating a session and
+// WITHOUT opening anything. A DAV PROPFIND on /dav/ with HTTP Basic
+// auth exercises the exact credential path the players and Office
+// use, pinned to the record's certificate — or, when the record's
+// trust was cleared by Forget, to the live session's certificate
+// (the session was connected with that pin, so it is the same
+// server). The password travels only in the Authorization header
+// over pinned TLS — never in the URL, never in a log line. 2xx = the
+// credentials are right; 401 = wrong user name or password; 429 =
+// locked out after too many failures.
+function davProbeCredentials(host, port, certPem, user, password) {
+  return new Promise((resolve) => {
+    if (!certPem) return resolve({ error: 'No trusted certificate for this server.' });
+    let req;
+    try {
+      req = https.request({
+        host, port, path: '/dav/', method: 'PROPFIND',
+        ca: [certPem], checkServerIdentity: () => undefined,
+        headers: {
+          Authorization: 'Basic ' + Buffer.from(String(user) + ':' + String(password)).toString('base64'),
+          Depth: '0',
+        },
+        timeout: 15000,
+      }, (res) => {
+        res.resume();
+        resolve({ status: res.statusCode });
+      });
+    } catch (e) { return resolve({ error: e && e.message ? e.message : String(e) }); }
+    req.on('timeout', () => { try { req.destroy(); } catch (e) {} resolve({ error: 'The server did not answer in time.' }); });
+    req.on('error', (e) => {
+      const msg = e && e.message ? e.message : String(e);
+      if (e && e.code === 'ECONNREFUSED') return resolve({ error: 'Cannot reach the server at ' + host + ':' + port + '.' });
+      if (/certificate/i.test(msg)) return resolve({ error: 'The server certificate could not be verified.' });
+      resolve({ error: msg });
+    });
+    req.end();
+  });
+}
+
+ipcMain.handle('cloud-open-verify-password', async (event, serverId, user, password) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+  try {
+    const cfg = getCloudConfig();
+    const rec = (cfg.clients || []).find((c) => c.id === serverId);
+    if (!rec) return { ok: false, code: 'no-server', error: 'Server not found.' };
+    const u = String(user || '').trim();
+    const pw = String(password || '');
+    if (!u || !pw) return { ok: false, code: 'missing', error: 'Enter the user name and password.' };
+    // Pin to the record's certificate; when Forget cleared the
+    // record's trust, fall back to the live session's pin (the
+    // session was connected with it). Without either, the window
+    // could never verify — the probe refuses instead of guessing.
+    const liveConn = cloudSessions.get(serverId);
+    const pinPem = rec.certPem || (liveConn && liveConn.certPem) || null;
+    const probe = await davProbeCredentials(rec.host, rec.port, pinPem, u, pw);
+    if (probe.status === 401) return { ok: false, code: 'wrong-password', error: 'Wrong user name or password. Try again.' };
+    if (probe.status === 429) return { ok: false, code: 'locked', error: 'Too many failed logins. Try again later.' };
+    if (probe.error) return { ok: false, code: 'unreachable', error: probe.error };
+    if (probe.status >= 200 && probe.status < 300) {
+      // Verified: the live session now uses these credentials, the
+      // server stops prompting for this server this session, and
+      // players get the login seeded so they open without asking.
+      const conn = cloudSessions.get(serverId);
+      if (conn) cloudSessions.set(serverId, Object.assign({}, conn, { user: u, password: pw }));
+      openCredResolved.add(serverId);
+      // The credentials were entered and verified: the "prompt on
+      // next open" request from Forget is satisfied — never ask again
+      // for this server (until another Forget).
+      promptOnNextOpen.delete(serverId);
+      try { await cloudMapDrive.seedCredentials(rec.host, rec.port, u, pw); } catch (e) {}
+      // Same seeding moment as a connect: register the server in
+      // the Local Intranet zone so Office stops prompting.
+      try { await cloudMapDrive.ensureIntranetZone(cloudMapDrive.zoneHostsFor(rec)); } catch (e) {}
+      return { ok: true };
+    }
+    return { ok: false, code: 'unreachable', error: 'Server error ' + probe.status + '.' };
+  } catch (e) {
+    return { ok: false, code: 'unreachable', error: e && e.message ? e.message : String(e) };
+  }
+});
+
 ipcMain.handle('cloud-office-open', async (event, serverId, relPath) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     const conn = cloudSessions.get(serverId);
     if (!conn) return { success: false, error: 'Not connected to this server.' };
     const cfg = getCloudConfig();
     const rec = (cfg.clients || []).find((c) => c.id === serverId);
     if (!rec) return { success: false, error: 'Server not found.' };
+    // App-owned credential prompt (2026-11-28): a direct open with
+    // no SAVED password must not reach the browser/Office prompt.
+    // The renderer shows the app's own window instead; this handler
+    // reports the need and opens nothing. Mapped-drive opens never
+    // call this handler, so they never prompt. A "prompt on next
+    // open" flag (set by Forget) asks for the window even when a
+    // password IS saved — the connect-time auto-save must not
+    // silently satisfy the gate.
+    if ((!getClientPassword(rec) || promptOnNextOpen.has(serverId)) && !openCredResolved.has(serverId)) {
+      return { success: false, code: 'password-needed', user: rec.user };
+    }
     const uri = cloudMapDrive.officeUriFor(rec.host, rec.port, relPath);
     if (!uri) return { success: false, error: 'not-office' };
     if (rec.certPem) {
@@ -2973,18 +3687,116 @@ ipcMain.handle('cloud-office-open', async (event, serverId, relPath) => {
 // requests, so a video starts playing without downloading first.
 // Cert trust + credential seeding are identical to Office: the
 // player must trust the server cert, and must not be asked for a
-// login it cannot answer. Returns { success: false } on any failure
-// so the caller falls through to temp silently — only the temp path
-// shows an error. The built URL is returned even on failure (the
-// sandbox has no player, so the Windows-only cert step blocks the
-// open there — the caller/driver can still assert the exact URL).
+// login it cannot answer. A player failure returns code
+// 'player-failed' so the caller shows the real reason in the app
+// instead of falling through to temp or the browser; other failures
+// (not connected, cert declined) still fall through to temp. The
+// built URL is returned even on failure (the sandbox has no player,
+// so the Windows-only cert step blocks the open there — the
+// caller/driver can still assert the exact URL).
+// --- Cloud playlist (.m3u) ---
+// Opening one file from the Cloud page used to hand the player a
+// single proxy URL, so the player showed one file and no playlist —
+// unlike a mapped drive, where the player sees the whole folder.
+// Now the app builds a .m3u for the file + its media siblings in the
+// same folder (the same /api/list the Cloud page itself uses), each
+// entry a proxy URL with its real name, and opens the .m3u instead.
+// A player starts a playlist at its FIRST entry, so the opened file
+// goes first and the remaining siblings follow in listing order —
+// that matches the mapped drive, where double-clicking a file starts
+// that file. Any failure (no siblings, listing failed, a mint
+// failed) falls back to the single URL, exactly as before.
+// The playlist is capped by the proxy's token table (MAX_TOKENS =
+// 256 in cloud-media-proxy.js — this number must stay below it):
+// a playlist mints one token per entry as a single generation, and
+// the proxy revokes the previous generation first, so a new playlist
+// never truncates for lack of room and a later open never evicts a
+// live entry of the loaded playlist (2026-11-28: with the old 64
+// cap, every open after the first evicted the oldest token — a live
+// playlist entry — and PotPlayer reported "file not found" for
+// 002.mp3 after two further opens). 200 covers a 100-file folder
+// twice over and still leaves 56 table slots for direct-mode opens.
+const PLAYLIST_MAX_ENTRIES = 200;
+const PLAYLIST_TMP_PREFIX = 'techvision-playlist-';
+
+function playlistTmpPath() {
+  const rand = require('crypto').randomBytes(6).toString('hex');
+  return path.join(os.tmpdir(), PLAYLIST_TMP_PREFIX + Date.now().toString(36) + '-' + rand + '.m3u');
+}
+
+// Best-effort removal of playlist files from earlier opens (never the
+// one just written). A failure here must never block the open.
+function cleanupStalePlaylists(keepPath) {
+  try {
+    const dir = os.tmpdir();
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.startsWith(PLAYLIST_TMP_PREFIX) || !name.endsWith('.m3u')) continue;
+      const p = path.join(dir, name);
+      if (keepPath && p === keepPath) continue;
+      try { fs.unlinkSync(p); } catch (e) {}
+    }
+  } catch (e) {}
+}
+
+// Build the .m3u for a Cloud media open. Returns the .m3u path, or
+// null when no playlist applies (the caller then opens the single
+// proxy URL). The file carries only proxy URLs — one-time tokens, no
+// passwords — and #EXTINF titles with the real filenames.
+async function buildCloudPlaylist(serverId, conn, rec, relPath) {
+  try {
+    const dir = String(relPath || '').split('/').slice(0, -1).join('/');
+    const r = await cloudClient.list(conn, dir);
+    const entries = (r && r.entries) || [];
+    const rels = [];
+    for (const e of entries) {
+      if (!e || e.isDir || !e.name) continue;
+      const rel = (dir ? dir + '/' : '') + e.name;
+      if (!cloudMapDrive.mediaUrlFor(rec.host, rec.port, rel)) continue;
+      rels.push(rel);
+    }
+    const at = rels.indexOf(relPath);
+    if (rels.length < 2 || at < 0) return null;
+    // Opened file first, then the following siblings in listing
+    // order, wrapping to the top of the folder when the cap is hit.
+    const ordered = [];
+    for (let i = 0; i < rels.length && ordered.length < PLAYLIST_MAX_ENTRIES; i++) ordered.push(rels[(at + i) % rels.length]);
+    if (ordered.length < 2) return null;
+    // Mint the whole playlist as one generation: the proxy revokes
+    // the previous generation first, so the new playlist always fits
+    // and later opens can never evict one of its entries (see
+    // mintBatch). Any failure (no mintBatch, a mint failed) means no
+    // playlist at all — the caller falls back to the single URL.
+    if (!mediaProxy || typeof mediaProxy.mintBatch !== 'function') return null;
+    const urls = await mediaProxy.mintBatch(serverId, ordered);
+    if (!urls || urls.length !== ordered.length) return null;
+    const lines = ['#EXTM3U'];
+    for (let i = 0; i < ordered.length; i++) {
+      lines.push('#EXTINF:-1,' + ordered[i].split('/').pop().replace(/[\r\n]/g, ' '), urls[i]);
+    }
+    const p = playlistTmpPath();
+    // UTF-8 BOM + CRLF: Windows players (PotPlayer) read Arabic
+    // titles correctly only from a BOM-marked .m3u.
+    fs.writeFileSync(p, '\uFEFF' + lines.join('\r\n') + '\r\n', 'utf8');
+    cleanupStalePlaylists(p);
+    return p;
+  } catch (e) { return null; }
+}
+
 ipcMain.handle('cloud-media-open', async (event, serverId, relPath) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     const conn = cloudSessions.get(serverId);
     if (!conn) return { success: false, error: 'Not connected to this server.' };
     const cfg = getCloudConfig();
     const rec = (cfg.clients || []).find((c) => c.id === serverId);
     if (!rec) return { success: false, error: 'Server not found.' };
+    // App-owned credential prompt (2026-11-28): see cloud-office-open.
+    // A "prompt on next open" flag (set by Forget) forces the window
+    // even when a password is saved.
+    if ((!getClientPassword(rec) || promptOnNextOpen.has(serverId)) && !openCredResolved.has(serverId)) {
+      return { success: false, code: 'password-needed', user: rec.user };
+    }
     const url = cloudMapDrive.mediaUrlFor(rec.host, rec.port, relPath);
     if (!url) return { success: false, error: 'not-media' };
     if (rec.certPem) {
@@ -3003,9 +3815,40 @@ ipcMain.handle('cloud-media-open', async (event, serverId, relPath) => {
     // (round 2 #14: same generic URL targets as Office — players
     // fetch over HTTPS the same way; result logged).
     await seedCloudCredentialsForOpen(serverId, rec);
-    const err = await require('electron').shell.openExternal(url);
-    if (err) return { success: false, url, error: String(err) };
-    return { success: true, mode: 'direct', url };
+    // Open in the device's media player, not the browser: handing
+    // an https URL to the shell always opens the default browser.
+    // The player is launched with a LOCAL proxy URL instead of the
+    // DAV URL (2026-11-28): a non-WinINET player (PotPlayer, VLC)
+    // cannot use the seeded Credential Manager login, so DAV
+    // answers 401 and the player exits code 1. The proxy serves the
+    // file over plain HTTP on 127.0.0.1 with a one-time token — no
+    // auth, no credentials in the URL — so ANY registered player
+    // plays it, and Range requests still stream/seek. If the proxy
+    // itself cannot start, fall back to the DAV URL (the old path:
+    // WinINET players still play it) and say so in the log.
+    // Chrome must NEVER open for media (2026-11-28): when the
+    // player cannot open the file, the handler returns the real
+    // reason with code 'player-failed' and the renderer shows it in
+    // the app — no browser, no silent temp fallback. The failure is
+    // logged so the reason is visible in the Full log too.
+    const ext = (relPath.split('.').pop() || '').toLowerCase();
+    const proxyUrl = await mediaProxy.mint(serverId, relPath);
+    const playUrl = proxyUrl || url;
+    if (!proxyUrl) appendAppLog('warn', '[Cloud] Media proxy unavailable — opening the DAV URL directly in the player.');
+    // Playlist: when the proxy is up, open the folder's media as an
+    // .m3u so the player shows the real names AND the playlist (like
+    // a mapped drive does). Any failure here falls back to the single
+    // URL, exactly as before.
+    let playlistPath = null;
+    if (proxyUrl) {
+      try { playlistPath = await buildCloudPlaylist(serverId, conn, rec, relPath); } catch (e) { playlistPath = null; }
+    }
+    const openTarget = playlistPath || playUrl;
+    const played = await cloudMapDrive.openMediaInPlayer(openTarget, ext);
+    if (played.success) return { success: true, mode: playlistPath ? 'playlist' : 'direct', url: openTarget, player: played.player };
+    const playerError = (played && played.error) || 'The media player could not open this file.';
+    appendAppLog('info', '[Cloud] Media player open failed for ' + relPath + ': ' + playerError);
+    return { success: false, code: 'player-failed', playerFailed: true, url: playUrl, error: playerError };
   } catch (e) {
     return { success: false, error: e && e.message ? e.message : String(e) };
   }
@@ -3026,7 +3869,17 @@ async function reconnectMapDrives() {
       const rec = cfg.clients.find((c) => c.id === m.serverId);
       if (!rec || !getClientPassword(rec)) continue;
       const st = await cloudMapDrive.getDriveStatus(m.letter);
-      if (st.success && st.mapped) continue;
+      if (st.success && st.mapped) {
+        // Already mapped — but the mapping may hold an OLD password
+        // (mapped when the password was different): the redirector
+        // re-authenticates from the stored login, so seed the
+        // CURRENT saved password now instead of skipping seeding
+        // entirely (2026-11-28: a stale mapping locks the IP after
+        // 3 player opens while the player reports "file not found").
+        // The re-map itself is still skipped, as before.
+        try { await seedCloudCredentialsForOpen(m.serverId, rec); } catch (e) {}
+        continue;
+      }
       let probeOk = true;
       try { await cloudClient.probeServer(String(rec.host), parseInt(rec.port, 10)); }
       catch (e) { probeOk = false; }
@@ -3035,8 +3888,20 @@ async function reconnectMapDrives() {
         const trusted = await cloudMapDrive.isCertTrusted(rec.certPem);
         if (trusted.success && !trusted.trusted) { appendAppLog('info', '[Cloud] Map drive ' + m.letter + ': certificate is not trusted yet, skipping reconnect.'); continue; }
       }
-      const r = await cloudMapDrive.mapDrive({ letter: m.letter, host: rec.host, port: rec.port, user: rec.user, password: getClientPassword(rec) });
+      // A second user's mapping hits Windows error 1219 when the
+      // first user's login is already held for this server name:
+      // retry under an alternate address (LAN / DDNS) from the
+      // record, skipping any the certificate does not cover.
+      const altHosts = Array.isArray(rec.altHosts) ? rec.altHosts.filter((h) => h && String(h).toLowerCase() !== String(rec.host).toLowerCase()) : [];
+      const r = await cloudMapDrive.mapDrive({ letter: m.letter, host: rec.host, port: rec.port, user: rec.user, password: getClientPassword(rec), altHosts, coversHost: rec.certPem ? (h) => cloudServerMod.certCoversHost(rec.certPem, h) : null });
       appendAppLog(r.success ? 'info' : 'error', '[Cloud] Map drive ' + m.letter + ': reconnect ' + (r.success ? 'ok' : ('failed — ' + (r.error || ''))));
+      if (!r.success && Array.isArray(r.trace)) for (const line of r.trace) appendAppLog('error', '[Cloud] Map trace ' + m.letter + ': ' + line);
+      // A re-mapped drive must be seeded like a hand-made Map
+      // (2026-11-28): without it, the login is never stored in this
+      // session and Office prompts on the first open — and the
+      // Intranet-zone entries (in seedCloudCredentialsForOpen) never
+      // get written either.
+      if (r.success) { try { await seedCloudCredentialsForOpen(m.serverId, rec); } catch (e) {} }
     }
   } catch (e) {}
 }
@@ -3045,10 +3910,14 @@ async function reconnectMapDrives() {
 // The module only shells out to the Tailscale CLI that is already
 // installed on the machine; it implements no VPN of its own.
 ipcMain.handle('vpn-get-status', async () => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { locked: true, installed: false, connected: false };
   try { vpn.setTunnelAddress(getWgConfig().server.address); return await vpn.getStatus(); }
   catch (e) { return { installed: true, connected: false, error: e && e.message ? e.message : 'Could not read Tailscale status.' }; }
 });
 ipcMain.handle('vpn-set-connected', async (event, on) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     // Open the sign-in page at most once per press, as soon as a login
     // URL is known — never after a 60-second wait for `tailscale up`.
@@ -3067,6 +3936,8 @@ ipcMain.handle('vpn-set-connected', async (event, on) => {
   catch (e) { return { success: false, error: e && e.message ? e.message : 'Could not change the VPN connection.' }; }
 });
 ipcMain.handle('vpn-set-routes', async (event, on, auth) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   // Secrets come from the vault here, not the renderer: the renderer
   // only ever sends the OAuth client id.
   try { vpn.setTunnelAddress(getWgConfig().server.address); return await vpn.setSubnetRouter(!!on, resolveVpnAuth(auth)); }
@@ -3077,30 +3948,44 @@ ipcMain.handle('vpn-set-routes', async (event, on, auth) => {
 // `status` is the renderer's already-fetched status, so no second
 // status read is needed; without it the module reads its own.
 ipcMain.handle('vpn-reconcile-subnet', async (event, auth, status) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try { vpn.setTunnelAddress(getWgConfig().server.address); return await vpn.reconcileSubnetRouter(resolveVpnAuth(auth), status || null); }
   catch (e) { return { success: false, reconciled: false, error: e && e.message ? e.message : 'Could not check the subnet router.' }; }
 });
 ipcMain.handle('vpn-get-routes', async (event, auth) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try { return await vpn.getDeviceRoutes(resolveVpnAuth(auth)); }
   catch (e) { return { success: false, error: e && e.message ? e.message : 'Could not read routes.' }; }
 });
 ipcMain.handle('vpn-approve-routes', async (event, auth, routes) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try { return await vpn.approveRoutes(resolveVpnAuth(auth), routes); }
   catch (e) { return { success: false, error: e && e.message ? e.message : 'Could not approve routes.' }; }
 });
 ipcMain.handle('vpn-disable-key-expiry', async (event, auth) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try { return await vpn.disableKeyExpiry(resolveVpnAuth(auth)); }
   catch (e) { return { success: false, error: e && e.message ? e.message : 'Could not disable key expiry.' }; }
 });
 ipcMain.handle('vpn-enable-key-expiry', async (event, auth) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try { return await vpn.enableKeyExpiry(resolveVpnAuth(auth)); }
   catch (e) { return { success: false, error: e && e.message ? e.message : 'Could not enable key expiry.' }; }
 });
 ipcMain.handle('vpn-key-expiry-state', async (event, auth) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try { return await vpn.getKeyExpiryState(resolveVpnAuth(auth)); }
   catch (e) { return { success: false, error: e && e.message ? e.message : 'Could not read key expiry state.' }; }
 });
 ipcMain.handle('vpn-verify-api', async (event, auth) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     // A credential IS saved but the vault is locked: say so plainly
     // instead of "No API credential saved" — the token exists, the
@@ -3116,6 +4001,8 @@ ipcMain.handle('vpn-verify-api', async (event, auth) => {
   } catch (e) { return { valid: false, error: e && e.message ? e.message : 'Could not check the credentials.' }; }
 });
 ipcMain.handle('vpn-install-connect', async (event, adminCreds) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     let openedUrl = null;
     const openOnce = (url) => { if (openedUrl === url) return; openedUrl = url; openLoginUrl(url); };
@@ -3172,6 +4059,8 @@ ipcMain.handle('vpn-open-oauth-page', async () => {
 // stored state (keys, peers, client config, obfuscation set) comes
 // from wireguard.json.
 ipcMain.handle('wg-get-status', async () => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { locked: true, installed: false, serverRunning: false, clientRunning: false, peers: [], server: {}, client: null };
   try {
     const st = await wireguard.getStatus();
     const c = getWgConfig();
@@ -3207,6 +4096,8 @@ ipcMain.handle('wg-get-status', async () => {
   } catch (e) { return { installed: false, serverRunning: false, clientRunning: false, server: null, client: null, peers: [], error: e && e.message ? e.message : 'Could not read WireGuard status.' }; }
 });
 ipcMain.handle('wg-list-peers', async () => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED', peers: [], serverRunning: false };
   try {
     const st = await wireguard.getStatus();
     const liveServerPeers = (st.server && Array.isArray(st.server.peers)) ? st.server.peers : [];
@@ -3214,6 +4105,8 @@ ipcMain.handle('wg-list-peers', async () => {
   } catch (e) { return { success: false, error: e && e.message ? e.message : 'Could not list WireGuard peers.' }; }
 });
 ipcMain.handle('wg-start-server', async () => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     const c = getWgConfig();
     if (!c.server.privateKey || !wireguard.isWgKey(c.server.privateKey)) {
@@ -3238,10 +4131,14 @@ ipcMain.handle('wg-start-server', async () => {
   } catch (e) { return { success: false, error: e && e.message ? e.message : 'Could not start the WireGuard server.' }; }
 });
 ipcMain.handle('wg-stop-server', async () => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try { const r = await wireguard.uninstallTunnelService(wireguard.SERVER_TUNNEL); refreshWgControl(); return r; }
   catch (e) { return { success: false, error: e && e.message ? e.message : 'Could not stop the WireGuard server.' }; }
 });
 ipcMain.handle('wg-set-endpoint', async (event, endpoint) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     const host = String(endpoint || '').trim();
     if (!host) { getWgConfig().server.endpoint = ''; saveWgConfig(); return { success: true, endpoint: '' }; }
@@ -3288,6 +4185,8 @@ async function wgApplyServerSettings(opts) {
   return { success: true, address: v.address, listenPort: v.listenPort, restarted };
 }
 ipcMain.handle('wg-set-server-settings', async (event, opts) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try { return await wgApplyServerSettings(opts); }
   catch (e) { return { success: false, error: e && e.message ? e.message : 'Could not save the server settings.' }; }
 });
@@ -3302,6 +4201,8 @@ ipcMain.handle('wg-set-server-settings', async (event, opts) => {
    full saved NAT config; import validates with validateNatConfig
    plus the peer-exists and tunnel-clash checks a save does. */
 ipcMain.handle('wg-server-export', async () => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     const c = getWgConfig();
     const r = await dialog.showSaveDialog({ title: 'Export WireGuard server', defaultPath: 'techvision-server.json', filters: [{ name: 'JSON files', extensions: ['json'] }] });
@@ -3312,6 +4213,8 @@ ipcMain.handle('wg-server-export', async () => {
   } catch (e) { return { success: false, error: e && e.message ? e.message : 'Could not export the server.' }; }
 });
 ipcMain.handle('wg-server-import', async () => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     const r = await dialog.showOpenDialog({ title: 'Import WireGuard server', filters: [{ name: 'JSON files', extensions: ['json'] }], properties: ['openFile'] });
     if (r.canceled || !r.filePaths || !r.filePaths[0]) return { success: false, canceled: true };
@@ -3327,6 +4230,8 @@ ipcMain.handle('wg-server-import', async () => {
   } catch (e) { return { success: false, error: e && e.message ? e.message : 'Could not import the server.' }; }
 });
 ipcMain.handle('wg-nat-export', async () => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     const c = getWgConfig();
     if (!c.nat) return { success: false, error: 'No site-to-site configuration saved yet — nothing to export.' };
@@ -3337,6 +4242,8 @@ ipcMain.handle('wg-nat-export', async () => {
   } catch (e) { return { success: false, error: e && e.message ? e.message : 'Could not export the configuration.' }; }
 });
 ipcMain.handle('wg-nat-import', async () => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     const r = await dialog.showOpenDialog({ title: 'Import site-to-site configuration', filters: [{ name: 'JSON files', extensions: ['json'] }], properties: ['openFile'] });
     if (r.canceled || !r.filePaths || !r.filePaths[0]) return { success: false, canceled: true };
@@ -3406,6 +4313,8 @@ async function wgAddPeerInternal(name, publicKey, endpoint) {
   return { success: true, peer, liveApplied, liveError };
 }
 ipcMain.handle('wg-add-peer', async (event, opts) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     // The one way to add a peer: exactly three fields — the public
     // key, the real IP or DDNS hostname, and the port. The device
@@ -3424,6 +4333,8 @@ ipcMain.handle('wg-add-peer', async (event, opts) => {
   } catch (e) { return { success: false, error: e && e.message ? e.message : 'Could not add the peer.' }; }
 });
 ipcMain.handle('wg-remove-peer', async (event, opts) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     const publicKey = String((opts && opts.publicKey) || '').trim();
     if (!wireguard.isWgKey(publicKey)) return { success: false, error: 'Not a valid WireGuard public key.' };
@@ -3624,6 +4535,8 @@ function buildNatHooks() {
   };
 }
 ipcMain.handle('wg-nat-start', async (event, opts) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     const c = getWgConfig();
     const saved = c.nat;
@@ -3739,10 +4652,14 @@ ipcMain.handle('wg-nat-start', async (event, opts) => {
   } catch (e) { return { success: false, error: e && e.message ? e.message : 'Could not start the NAT service.' }; }
 });
 ipcMain.handle('wg-nat-stop', async () => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try { return await natGateway.natService.stop(); }
   catch (e) { return { success: false, error: e && e.message ? e.message : 'Could not stop the NAT service.' }; }
 });
 ipcMain.handle('wg-nat-status', async () => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try { return { success: true, nat: natGateway.natService.status() }; }
   catch (e) { return { success: false, error: e && e.message ? e.message : 'Could not read the NAT status.' }; }
 });
@@ -3756,6 +4673,8 @@ ipcMain.handle('wg-nat-status', async () => {
    Different-subnet mode has no form at all, so there is nothing
    to save for it — Start builds that config from scratch. */
 ipcMain.handle('wg-nat-save', async (event, input) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     const mode = (input && input.mode) || 'same-subnet';
     if (mode !== 'same-subnet') return { success: false, error: 'Different-subnet mode needs no configuration — just pick the other gateway and press Start NAT service.' };
@@ -3804,6 +4723,8 @@ ipcMain.handle('wg-nat-save', async (event, input) => {
 // 'wg-install-progress'. On Windows only — anywhere else the wrapper
 // refuses before fetching anything.
 ipcMain.handle('wg-install-amneziawg', async (event) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     return await wireguard.downloadAndInstallAmnezia((p) => {
       try { if (!event.sender.isDestroyed()) event.sender.send('wg-install-progress', p); } catch (e) {}
@@ -3854,6 +4775,8 @@ ipcMain.handle('vault-store-job-zip-password', async (event, jobId, jobPassword)
 
 // Job detail actions
 ipcMain.handle('job-open-edit', async (event, jobId) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   // This will open the job edit modal - for now just return the job
   const job = jobHistory.find(j => j.id === jobId);
   if (job) {
@@ -3864,6 +4787,8 @@ ipcMain.handle('job-open-edit', async (event, jobId) => {
 });
 
 ipcMain.handle('job-run-backup', async (event, jobId) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   const job = jobHistory.find(j => j.id === jobId);
   if (!job) {
     return { success: false, error: 'Job not found' };
@@ -4001,6 +4926,8 @@ ipcMain.handle('job-stop-backup', async (event, jobId) => {
 });
 
 ipcMain.handle('job-restore', async (event, jobId) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   const job = jobHistory.find(j => j.id === jobId);
   if (!job) {
     return { success: false, error: 'Job not found' };
@@ -4040,6 +4967,8 @@ ipcMain.handle('job-restore', async (event, jobId) => {
 });
 
 ipcMain.handle('job-delete', async (event, jobId) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   // Round 2 #13: the template file is NOT always named after the
   // job's id or name. job-save-config names it <fileId>.json where
   // fileId is the id the wizard generated — but a job folded from
@@ -4170,3 +5099,4 @@ function promptRestoreDir() {
   // Return a default restore directory
   return path.join(app.getPath('documents'), 'TechVision Restores');
 }
+

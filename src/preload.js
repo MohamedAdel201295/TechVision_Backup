@@ -16,6 +16,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Restore operations
   restoreAll: (zipPath, restoreDir, password, options) => ipcRenderer.invoke('restore-all', zipPath, restoreDir, password, options),
   restoreSingle: (zipPath, entryName, destPath, password, options) => ipcRenderer.invoke('restore-single', zipPath, entryName, destPath, password, options),
+  // onRestoreProgress returns an unsubscribe function so a run can stop
+  // listening when it finishes (same shape as onBackupProgress).
+  onRestoreProgress: (callback) => { const h = (event, ...args) => callback(...args); ipcRenderer.on('restore-progress', h); return () => ipcRenderer.removeListener('restore-progress', h); },
 
   // File system operations
     readDir: (dirPath) => ipcRenderer.invoke('fs-readdir', dirPath),
@@ -59,6 +62,18 @@ contextBridge.exposeInMainWorld('electronAPI', {
     vaultStoreJobPassword: (jobId, jobPassword) => ipcRenderer.invoke('vault-store-job-password', jobId, jobPassword),
     vaultHasJobZipPassword: (jobId) => ipcRenderer.invoke('vault-has-job-zip-password', jobId),
     vaultStoreJobZipPassword: (jobId, jobPassword) => ipcRenderer.invoke('vault-store-job-zip-password', jobId, jobPassword),
+    // Tray Master Password: main asks the renderer to show the unlock
+    // modal again when the window comes back from the tray.
+    onVaultShowUnlock: (callback) => { const h = (event, ...args) => callback(...args); ipcRenderer.on('vault-show-unlock', h); return () => ipcRenderer.removeListener('vault-show-unlock', h); },
+    // Entry gate (Problem 5): main opens the gate after the master
+    // password verifies (load everything) or closes it on lock
+    // (blank everything). The renderer never loads saved state
+    // except in answer to 'gate-opened'.
+    onGateOpened: (callback) => { const h = (event, ...args) => callback(...args); ipcRenderer.on('gate-opened', h); return () => ipcRenderer.removeListener('gate-opened', h); },
+    onGateLocked: (callback) => { const h = (event, ...args) => callback(...args); ipcRenderer.on('gate-closed', h); return () => ipcRenderer.removeListener('gate-closed', h); },
+    // Fired after a connect's auto-remap finishes, so the Map panel
+    // can re-render (a dropped mapping may have come back).
+    onCloudMapdriveChanged: (callback) => { const h = (event, ...args) => callback(...args); ipcRenderer.on('cloud-mapdrive-changed', h); return () => ipcRenderer.removeListener('cloud-mapdrive-changed', h); },
 
   // Job detail actions
   openEditJob: (jobId) => ipcRenderer.invoke('job-open-edit', jobId),
@@ -94,6 +109,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   cloudUserAdd: (u) => ipcRenderer.invoke('cloud-user-add', u),
   cloudUserRemove: (name) => ipcRenderer.invoke('cloud-user-remove', name),
   cloudUserSetPassword: (name, password) => ipcRenderer.invoke('cloud-user-set-password', name, password),
+  cloudUserEdit: (name, updates) => ipcRenderer.invoke('cloud-user-edit', name, updates),
   // TechVision Cloud — client (passwords are never stored)
   cloudClientSave: (s) => ipcRenderer.invoke('cloud-client-save', s),
   cloudClientRemove: (id) => ipcRenderer.invoke('cloud-client-remove', id),
@@ -110,6 +126,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   cloudSetOpenMode: (mode) => ipcRenderer.invoke('cloud-set-open-mode', mode),
   cloudOfficeOpen: (serverId, relPath) => ipcRenderer.invoke('cloud-office-open', serverId, relPath),
   cloudMediaOpen: (serverId, relPath) => ipcRenderer.invoke('cloud-media-open', serverId, relPath),
+  cloudOpenVerifyPassword: (serverId, user, password) => ipcRenderer.invoke('cloud-open-verify-password', serverId, user, password),
   cloudClipboardFiles: () => ipcRenderer.invoke('cloud-clipboard-files'),
   cloudClientMkdir: (serverId, relPath) => ipcRenderer.invoke('cloud-client-mkdir', serverId, relPath),
   cloudClientDelete: (serverId, relPath) => ipcRenderer.invoke('cloud-client-delete', serverId, relPath),

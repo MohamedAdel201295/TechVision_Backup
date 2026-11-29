@@ -389,6 +389,64 @@ function changeMasterPassword(userDataDir, oldPassword, newPassword) {
   }
 }
 
+// ---------- entry-gate backup + wipe (Problem 5, 2026-11-28) ----------
+// The Master Password is the ENTRY GATE: without it the program shows
+// nothing. Creating a NEW master password (old one lost) therefore
+// wipes the saved state too — jobs, history, settings, Cloud,
+// WireGuard, Map — not just the vault secrets. That wipe must NEVER
+// silently destroy data: backupAppData() copies the whole
+// `.techvision` dir to a sibling `.techvision-backup-<timestamp>`
+// BEFORE anything is wiped, so the old state is restorable by hand
+// (quit the app, rename the backup dir back to `.techvision`,
+// relaunch with the OLD master password). The backup is a plain
+// directory copy — no encryption, no deletion of the source — and a
+// failed copy throws instead of letting the wipe proceed.
+function copyDirRecursive(src, dest) {
+  if (!fs.existsSync(dest)) fs.mkdirSync(dest, { recursive: true });
+  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    const s = path.join(src, entry.name);
+    const d = path.join(dest, entry.name);
+    if (entry.isDirectory()) copyDirRecursive(s, d);
+    else if (entry.isFile()) {
+      // Skip half-written temp files: a *.tmp-<pid> is never good state.
+      if (/\.tmp-\d+$/.test(entry.name)) continue;
+      fs.copyFileSync(s, d);
+    }
+  }
+}
+
+function backupAppData(userDataDir) {
+  const dir = path.join(userDataDir, '.techvision');
+  if (!fs.existsSync(dir)) return { success: true, path: null };
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const dest = path.join(userDataDir, '.techvision-backup-' + stamp);
+  copyDirRecursive(dir, dest);
+  return { success: true, path: dest };
+}
+
+// Delete the saved state a create-new must wipe. The NEW vault.json
+// is NEVER touched (resetVault just wrote it). vault.json.bak IS
+// deleted: it is a copy of the OLD vault, and leaving it would leave
+// the old secrets recoverable from the live dir. Returns the list of
+// removed paths (best-effort: a file that cannot be removed is
+// reported, not hidden — the caller logs it).
+function wipeAppDataForReset(userDataDir) {
+  const dir = path.join(userDataDir, '.techvision');
+  const removed = [];
+  const failed = [];
+  const rmFile = (p) => {
+    try { if (fs.existsSync(p)) { fs.unlinkSync(p); removed.push(p); } } catch (e) { failed.push(p + ': ' + (e && e.message ? e.message : e)); }
+  };
+  for (const name of ['settings.json', 'cloud.json', 'wireguard.json', 'mapdrive.json', 'app.log', 'vault.json.bak', 'vault-unlock.json']) {
+    rmFile(path.join(dir, name));
+  }
+  try {
+    const jobsDir = path.join(dir, 'jobs');
+    if (fs.existsSync(jobsDir)) { fs.rmSync(jobsDir, { recursive: true, force: true }); removed.push(jobsDir); }
+  } catch (e) { failed.push(path.join(dir, 'jobs') + ': ' + (e && e.message ? e.message : e)); }
+  return { removed: removed, failed: failed };
+}
+
 module.exports = {
   getVaultPath, vaultExists, setupVault, resetVault, unlockVault, lockVault,
   validateStrongPassword,
@@ -396,5 +454,6 @@ module.exports = {
   removeJobPassword, changeMasterPassword,
   storeSecret, getSecret, hasSecret, removeSecret,
   migrateLegacySecrets,
-  getUnlockBlobPath, saveUnlockBlob, tryAutoUnlock, clearUnlockBlob
+  getUnlockBlobPath, saveUnlockBlob, tryAutoUnlock, clearUnlockBlob,
+  backupAppData, wipeAppDataForReset
 };

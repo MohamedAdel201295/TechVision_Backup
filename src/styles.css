@@ -300,6 +300,20 @@ select.filter {
   animation: spin .8s linear infinite; vertical-align: -3px;
 }
 
+/* ---------- Master-password entry gate (Problem 5) ----------
+   Covers the main area while the gate is closed. z-index 30: above
+   the page content, below the drawer backdrop (40) and every modal
+   (60+), so the unlock modal always sits on top of it. */
+#gateOverlay {
+  display: none; position: fixed; inset: 0; z-index: 30;
+  background: var(--bg); align-items: center; justify-content: center;
+  text-align: center; padding: 20px;
+}
+#gateOverlay .gate-card { max-width: 420px; }
+#gateOverlay .gate-lock { font-size: 40px; margin-bottom: 12px; }
+#gateOverlay h2 { margin: 0 0 8px; font-size: 20px; }
+#gateOverlay p { color: var(--muted); margin: 0 0 16px; font-size: 14px; }
+
 /* ---------- Drawer (job details) ---------- */
 .backdrop {
   position: fixed; inset: 0; background: rgba(0, 0, 0, .5); z-index: 40;
@@ -527,6 +541,7 @@ body[data-theme="light"] .log-box { background: #0f1e2e; }
 .jobs-table-wrap { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 6px 14px; overflow-x: auto; }
 .jobs-table th, .jobs-table td { padding: 6px 8px; }
 .jobs-table tbody tr.selected { background: var(--accent-bg); }
+.job-card.selected { background: var(--accent-bg); }
 .jobs-src-cell { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12.5px; }
 .jobs-details { position: sticky; top: 16px; padding: 12px 14px; }
 .jobs-detail-list { margin: 8px 0; font-size: 12px; }
@@ -825,12 +840,6 @@ body[data-theme="light"] .log-box { background: #0f1e2e; }
 .restore-step-head h3 { margin: 0; font-size: 14px; }
 .restore-valid { font-size: 13px; font-weight: 600; color: var(--success); margin-top: 3px; }
 .restore-valid.bad { color: var(--danger); }
-.restore-mode-card {
-  border: 1px solid var(--accent); background: var(--accent-bg);
-  border-radius: var(--radius-lg); padding: 6px 14px;
-}
-.restore-mode-title { font-weight: 700; }
-.restore-mode-sub { font-size: 12.5px; color: var(--muted); margin-top: 2px; }
 .restore-side { display: flex; flex-direction: column; gap: 8px; position: sticky; top: 0; }
 .restore-side .card { margin-bottom: 0; }
 .restore-side h3 { margin: 0 0 10px; font-size: 14px; }
