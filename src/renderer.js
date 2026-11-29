@@ -467,6 +467,7 @@
     return p;
   }
   async function renderStorageFor(dest, req) {
+    syncOpenLocationBtn();
     var pctEl = $('dashStoragePct'); if (!pctEl) return;
     var arc = $('dashDonutArc');
     var set = function (id, v) {
@@ -612,6 +613,19 @@
      card: the card goes to all dashes with a "no destination" note
      on the drive line. Resolvable rows stay sticky exactly as
      before (review 1 #2). */
+  /* Review 1c: the "Open Location" button must never open the wrong
+     folder. While a no-destination row is selected it is disabled
+     (greyed out); the click handler guards the same state, so even a
+     programmatic click cannot open the latest backup's folder. The
+     state is synced at the top of renderStorageFor, which runs on
+     every selection change and background refresh. */
+  function syncOpenLocationBtn() {
+    var dopen = $('dashOpenLocation');
+    if (!dopen) return;
+    var noDest = !!(storageSelected && storageNoDest);
+    dopen.disabled = noDest;
+    dopen.title = noDest ? 'No destination — this backup has no destination folder.' : '';
+  }
   function selectStorageJob(job) {
     if (!job) return;
     var dest = storageDestForJob(job);
@@ -4695,6 +4709,7 @@
       });
     }
     var dopen = $('dashOpenLocation'); if (dopen) dopen.addEventListener('click', function () {
+      if (storageSelected && storageNoDest) return; // review 1c: never open the wrong folder
       var dest = (storageSelected && storageSelected.dest) || storageDest;
       if (dest && api && typeof api.openPath === 'function') api.openPath(dest).catch(function () {});
     });

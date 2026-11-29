@@ -756,6 +756,8 @@ body[data-theme="light"] .log-box { background: #0f1e2e; }
 .dash-card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 6px; }
 .link-btn { background: none; border: none; color: var(--accent); font-weight: 600; font-size: 13px; cursor: pointer; padding: 4px 6px; border-radius: 6px; font-family: inherit; }
 .link-btn:hover { background: var(--accent-bg); }
+.link-btn:disabled { opacity: .45; cursor: not-allowed; }
+.link-btn:disabled:hover { background: none; }
 .dash-banner { display: flex; gap: 12px; align-items: center; padding: 10px 14px; border-radius: 12px; background: var(--success-bg); border: 1px solid rgba(34, 197, 94, .35); }
 .dash-banner.warn { background: var(--warning-bg); border-color: rgba(245, 158, 11, .4); }
 .dash-banner.idle { background: var(--surface-2); border-color: var(--border); }
