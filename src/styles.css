@@ -300,6 +300,20 @@ select.filter {
   animation: spin .8s linear infinite; vertical-align: -3px;
 }
 
+/* ---------- Master-password entry gate (Problem 5) ----------
+   Covers the main area while the gate is closed. z-index 30: above
+   the page content, below the drawer backdrop (40) and every modal
+   (60+), so the unlock modal always sits on top of it. */
+#gateOverlay {
+  display: none; position: fixed; inset: 0; z-index: 30;
+  background: var(--bg); align-items: center; justify-content: center;
+  text-align: center; padding: 20px;
+}
+#gateOverlay .gate-card { max-width: 420px; }
+#gateOverlay .gate-lock { font-size: 40px; margin-bottom: 12px; }
+#gateOverlay h2 { margin: 0 0 8px; font-size: 20px; }
+#gateOverlay p { color: var(--muted); margin: 0 0 16px; font-size: 14px; }
+
 /* ---------- Drawer (job details) ---------- */
 .backdrop {
   position: fixed; inset: 0; background: rgba(0, 0, 0, .5); z-index: 40;

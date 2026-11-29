@@ -784,18 +784,39 @@ async function mapDrive(opts) {
 
   const first = await attempt(host);
   if (first.success) return first;
-  if (first.code !== '1219' || !altHosts.length) return first;
+  if (first.code !== '1219') return first;
+  if (!altHosts.length) {
+    // Diagnosability (2026-11-28): a 1219 with no alternate address
+    // used to look in the Full log exactly like a 1219 whose retry
+    // was tried and failed. Say which one it is — and why there is
+    // nothing to try (old server that reports no addresses, or no
+    // Tailscale name could be derived on this machine).
+    first.trace.push('1219 with no alternate addresses to retry under — the server reported no usable alternate address (an older server version sends none) and no Tailscale MagicDNS name could be derived on this machine. Update the Cloud server on the server machine and restart it, then connect again.');
+    return first;
+  }
+  const skippedUncovered = [];
   for (const alt of altHosts) {
     if (!alt || alt.toLowerCase() === host.toLowerCase()) continue;
     if (coversHost) {
       let ok = null;
       try { ok = await coversHost(alt); } catch (e) { ok = false; }
-      if (ok === false) continue;
+      if (ok === false) {
+        // Same diagnosability: a skipped alternate must be visible
+        // in the trace, or the log shows a 1219 that "could not be
+        // retried" with no hint that the certificate is the reason
+        // (the server cert predates this address — restart the
+        // server so it issues one covering it, then Trust & connect
+        // again).
+        skippedUncovered.push(alt);
+        first.trace.push('1219 retry skipped alternate address ' + alt + ' — the server certificate does not cover it');
+        continue;
+      }
     }
     const r = await attempt(alt);
     if (r.success) { r.viaAltHost = true; return r; }
     if (r.code !== '1219') return r; // a different failure: report it, don't keep guessing
   }
+  if (skippedUncovered.length) first.trace.push('1219 retry exhausted: every alternate address was skipped because the server certificate does not cover it (' + skippedUncovered.join(', ') + ') — restart the Cloud server on the server machine so it issues a certificate covering the new address, then connect again (Trust & connect).');
   return { success: false, code: '1219', error: 'Windows already has a connection to this server with different credentials (System error 1219) — the other mapping to ' + host + ' must be disconnected first, or the second user must reach the server under a different address (its LAN address or hostname). The automatic retry under another address could not be used (no alternate address, or the server certificate does not cover it).', trace };
 }
 
@@ -909,6 +930,66 @@ function saveState(filePath, state) {
   }
 }
 
+// Alternate addresses for one server, for the Windows error 1219
+// retry (see mapDrive below). Pure — no I/O — so the harness can
+// test the ordering without a CLI or a server.
+//
+// Inputs: the address the client connected by (`host`), the
+// addresses the server reported in /api/info (`addrs`: LAN IPs +
+// DDNS + MagicDNS name on a new server, missing entirely on an old
+// one), and the server's Tailscale MagicDNS name as derived locally
+// from this machine's own `tailscale status` (`magicDnsName`, null
+// when Tailscale is absent or the host is not a Tailscale address).
+//
+// The ORDER is load-bearing. The MagicDNS name goes FIRST: it
+// resolves to the same reachable Tailscale IP the client already
+// uses, only under a different Windows server name — so it is the
+// one alternate that can actually succeed for a remote client. The
+// LAN IPs come after: from another network they are unreachable,
+// and mapDrive stops the retry at the first alternate that fails
+// with anything other than 1219 (a dead LAN address would end the
+// retry before the working name is ever tried, after a long `net
+// use` timeout). The connected-by host itself is dropped, and
+// duplicates (case-insensitive, trailing dot ignored) are dropped.
+//
+// Returns { altHosts, derivedMagicDns, serverAddrs, emptyReason }:
+// `emptyReason` is null when there is at least one alternate, else
+// 'no-addresses' — the caller logs it, because a 1219 with no
+// alternate is otherwise indistinguishable in the log from a 1219
+// whose retry was tried and failed.
+function buildAltHosts(host, addrs, magicDnsName) {
+  const norm = (v) => String(v || '').trim().toLowerCase().replace(/\.$/, '');
+  const hostNorm = norm(host);
+  const out = [];
+  const seen = new Set();
+  if (hostNorm) seen.add(hostNorm);
+  const add = (v) => {
+    const s = String(v || '').trim();
+    if (!s) return false;
+    const k = norm(s);
+    if (!k || seen.has(k)) return false;
+    seen.add(k);
+    out.push(s);
+    return true;
+  };
+  const magic = String(magicDnsName || '').trim();
+  const derivedMagicDns = (magic && norm(magic) !== hostNorm) ? magic : null;
+  if (derivedMagicDns) add(derivedMagicDns);
+  const serverAddrs = [];
+  for (const a of Array.isArray(addrs) ? addrs : []) {
+    const s = String(a || '').trim();
+    if (!s || norm(s) === hostNorm) continue;
+    serverAddrs.push(s);
+    add(s);
+  }
+  return {
+    altHosts: out,
+    derivedMagicDns,
+    serverAddrs,
+    emptyReason: out.length ? null : 'no-addresses',
+  };
+}
+
 module.exports = {
   isWindows,
   isElevated,
@@ -917,6 +998,7 @@ module.exports = {
   installCert,
   ensureWebClient,
   mapDrive,
+  buildAltHosts,
   mapErrorText,
   remoteMatchesDav,
   normalizeDavRemote,

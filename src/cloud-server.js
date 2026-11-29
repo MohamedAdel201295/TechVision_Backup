@@ -78,7 +78,7 @@ function fingerprintOfCertPem(certPem) {
 }
 
 function defaultServerConfig() {
-  return { enabled: false, port: 8443, cert: null, users: [], accessMode: 'normal', ddnsHostname: '' };
+  return { enabled: false, port: 8443, cert: null, users: [], accessMode: 'normal', ddnsHostname: '', tailscaleHostname: '' };
 }
 
 function certSans(certPem) {
@@ -119,6 +119,20 @@ function certNeedsRegen(cfg) {
     const dns = sans.dns.map(function (n) { return String(n).toLowerCase(); });
     if (dns.indexOf(ddns) < 0) return true;
   }
+  // The Tailscale MagicDNS hostname, same rule as DDNS (2026-11-28,
+  // 1219 fix): the name is learned at server start from `tailscale
+  // status`, and a cert issued before it was known does not cover
+  // it — so a client mapping a second user under that name would
+  // fail with System error 1244 instead of succeeding. A name that
+  // changed (machine renamed in the tailnet) regenerates once, the
+  // same way a DDNS change does. A missing name (Tailscale down at
+  // start) never forces a regen on its own.
+  const tsName = String((cfg.tailscaleHostname) || '').trim().toLowerCase();
+  if (typeof cfg.cert.tailscaleHostname === 'string' && cfg.cert.tailscaleHostname !== tsName) return true;
+  if (tsName) {
+    const dns = sans.dns.map(function (n) { return String(n).toLowerCase(); });
+    if (dns.indexOf(tsName) < 0) return true;
+  }
   return false;
 }
 
@@ -151,6 +165,13 @@ function certExtensions(cfg, publicIp) {
   addDns(os.hostname() || 'TechVision-Cloud');
   for (const ip of lanIPs()) addIp(ip);
   addDns(String((cfg && cfg.ddnsHostname) || '').trim());
+  // The server's Tailscale MagicDNS name ("machine.tailnet.ts.net"):
+  // a remote Tailscale client reaches the server by its Tailscale
+  // IP, and this name is the same server under a different Windows
+  // server name — the only alternate address that client can use
+  // when a second user hits error 1219. Without the DNS SAN here,
+  // `net use` under this name fails with System error 1244.
+  addDns(String((cfg && cfg.tailscaleHostname) || '').trim());
   if (publicIp) addIp(publicIp);
   // Same basicConstraints/keyUsage as the old default extensions —
   // only the subjectAltName list is new, so pinning behaviour does
@@ -179,6 +200,7 @@ async function ensureCert(cfg) {
     key: pems.private,
     fingerprint: fingerprintOfCertPem(pems.cert),
     ddnsHostname: String(cfg.ddnsHostname || '').trim().toLowerCase(),
+    tailscaleHostname: String(cfg.tailscaleHostname || '').trim().toLowerCase(),
   };
   return cfg.cert;
 }
@@ -649,13 +671,23 @@ class CloudServer {
     if (!session) { this._sendJson(res, 401, { error: 'Not signed in.' }); return; }
 
     if (req.method === 'GET' && pathname === '/api/info') {
-      // addrs: the server's other addresses (LAN IPs + DDNS). A
-      // client that maps the same server as a second user hits
-      // Windows error 1219 on the first address; the Map tab retries
-      // under one of these — same physical server, different name.
+      // addrs: the server's other addresses (LAN IPs + DDNS +
+      // Tailscale MagicDNS name). A client that maps the same server
+      // as a second user hits Windows error 1219 on the first
+      // address; the Map tab retries under one of these — same
+      // physical server, different name. The MagicDNS name matters
+      // most to a remote Tailscale client: the LAN IPs are
+      // unreachable from its network, and the Tailscale IP itself
+      // is the address it already connected by (filtered out by
+      // the client), so without this name it has no usable retry
+      // at all. (The client re-orders with this name first and
+      // also derives it locally when talking to an older server
+      // that does not send it — see buildAltHosts.)
       const addrs = lanIPs();
       const ddns = this._serverCfg().ddnsHostname;
       if (ddns) addrs.push(ddns);
+      const tsName = String(this._serverCfg().tailscaleHostname || '').trim();
+      if (tsName) addrs.push(tsName);
       this._sendJson(res, 200, { name: 'TechVision Cloud', version: 1, user: session.user, root: session.root, roots: session.roots || [session.root], canWrite: session.canWrite, addrs });
       return;
     }

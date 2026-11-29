@@ -1135,6 +1135,12 @@
     if (!api || typeof api.cloudGetConfig !== 'function') return;
     try {
       cloudCfg = await api.cloudGetConfig();
+      // Entry gate: while locked the config comes back empty — the
+      // panels render with no servers and no clients, never the
+      // saved ones.
+      if (cloudCfg && cloudCfg.locked) {
+        cloudCfg = { openMode: 'direct', server: { enabled: false, port: 8443, running: false, users: [], fingerprint: null, accessMode: 'normal', ddnsHostname: '' }, clients: [] };
+      }
       renderCloudOpenMode();
       renderCloudHome();
       if (cloudPanel === 'server') renderCloudServer();
@@ -1757,7 +1763,12 @@
     // The Map button stays disabled until this server is connected:
     // pressing it while not connected used to flash a small toast
     // and yank the user to the Client tab. The hint above says why.
-    if (mapBtn) mapBtn.disabled = !connectedHere;
+    // It also follows the MAIN process's session state for a mapped
+    // drive: after a Client disconnect the renderer may still hold
+    // a stale connection entry (a session dropped in main), but the
+    // status payload says connected:false — the button must not
+    // stay enabled on that stale entry.
+    if (mapBtn) mapBtn.disabled = !connectedHere || (mapping && mapping.connected === false);
     // The not-connected error lives INLINE in the status line (under
     // the button) and stays there across re-renders — it is the same
     // message the refused Map press shows, not a toast that vanishes.
@@ -3378,6 +3389,10 @@
     try {
       var st = await api.vaultStatus();
       if (st.exists && st.locked) {
+        // Entry gate: the hide already blanked the UI (gate-closed);
+        // make sure it is blank behind the modal even if that event
+        // was missed, then ask for the key.
+        gateClosed = true; blankUI(); showGateOverlay();
         var _t = $('vaultModalText'); if (_t && vaultUnlockDefaultText) _t.textContent = vaultUnlockDefaultText;
         showVaultUnlockModal(null, null);
       }
@@ -3386,6 +3401,79 @@
   if (api && typeof api.onVaultShowUnlock === 'function') {
     api.onVaultShowUnlock(function () { showVaultModalOnTrayRestore(); });
   }
+  /* ---------- Master Password as the ENTRY GATE (Problem 5) ----------
+     Without the correct master password the program is BLANK: the
+     gate overlay covers the main area, no jobs / history / settings /
+     Cloud / WireGuard / VPN state is loaded, and Skip leaves it that
+     way (nothing is deleted — a later correct password brings back
+     exactly what was there). The overlay sits BELOW the modals, so
+     the unlock modal always appears on top of it. */
+  var gateClosed = true; // true until main says the gate opened
+  function showGateOverlay() {
+    var o = $('gateOverlay'); if (!o) return;
+    o.style.display = 'flex';
+    var b = $('gateUnlockBtn'); if (b) b.textContent = 'Enter master password';
+  }
+  function hideGateOverlay() {
+    var o = $('gateOverlay'); if (o) o.style.display = 'none';
+  }
+  function blankUI() {
+    // Drop everything the UI shows from saved state, then re-render
+    // the visible views from the (gated, empty) main responses.
+    jobs = [];
+    settings = {};
+    cloudCfg = null;
+    vpnStatusCache = null;
+    wgStatusCache = null;
+    try { renderStats(); } catch (e) {}
+    try { refreshStorageCard(); } catch (e) {}
+    try { renderJobsView(); } catch (e) {}
+    try { loadSettings(); } catch (e) {} // gated: defaults only while locked
+    if (currentView === 'cloud') { try { loadCloud(); } catch (e) {} }
+    if (currentView === 'vpn') { try { loadVpn(); } catch (e) {} }
+    if (currentView === 'wireguard') { try { loadWireGuard(); } catch (e) {} }
+    if (currentView === 'logs') { try { renderLogs(currentLogTab); } catch (e) {} }
+  }
+  function onGateOpened() {
+    gateClosed = false;
+    hideGateOverlay();
+    loadSettings();
+    loadJobs();
+    refreshVaultStatus();
+    if (currentView === 'cloud') loadCloud();
+    if (currentView === 'vpn') loadVpn();
+    if (currentView === 'wireguard') loadWireGuard();
+  }
+  async function checkGateOnStartup() {
+    // Startup loads NOTHING until the gate opens (main loads nothing
+    // either). Vault exists + locked -> unlock modal over a blank UI.
+    // No vault yet -> create prompt over a blank UI ("Not now" leaves
+    // it blank — the old "usable with no key" hole is closed).
+    gateClosed = true;
+    showGateOverlay();
+    try {
+      var st = await api.vaultStatus();
+      if (st && st.exists && st.locked) { checkVaultOnStartup(); refreshVaultStatus(); return; }
+      if (st && !st.exists) { checkVaultOnStartup(); refreshVaultStatus(); return; }
+      if (st && !st.locked) { onGateOpened(); return; }
+    } catch (e) { /* stay blank behind the prompt */ }
+    checkVaultOnStartup();
+    refreshVaultStatus();
+  }
+  if (api && typeof api.onGateOpened === 'function') {
+    api.onGateOpened(function () { onGateOpened(); });
+  }
+  if (api && typeof api.onGateLocked === 'function') {
+    api.onGateLocked(function () { gateClosed = true; blankUI(); showGateOverlay(); });
+  }
+  // The overlay's own button: locked with a vault -> unlock modal;
+  // no vault yet -> the create-key prompt (same as startup). The
+  // once-per-launch flag is reset: a manual click is a new intent,
+  // not the automatic prompt repeating.
+  document.addEventListener('click', function (ev) {
+    if (!ev.target || ev.target.id !== 'gateUnlockBtn') return;
+    if (gateClosed) { startupKeyPromptShown = false; checkVaultOnStartup(); }
+  });
   // After a connect's auto-remap finishes, a dropped mapping may
   // have come back: re-render the Map panel if it is open.
   if (api && typeof api.onCloudMapdriveChanged === 'function') {
@@ -3404,7 +3492,7 @@
   // hidden — the reset happens in Settings, the one place a master
   // password is created.
   function startVaultReset() {
-    askConfirm('Creating a new master password REPLACES the vault. Every password saved with the old master password — encrypted backups, Cloud servers, email and Tailscale — will stop working and cannot be recovered. Are you sure you want to create a new one?', function () {
+    askConfirm('Creating a new master password REPLACES the vault. Every password saved with the old master password — encrypted backups, Cloud servers, email and Tailscale — will stop working and cannot be recovered. The saved jobs, history, settings, Cloud servers, WireGuard and VPN setup are wiped too, so the program starts blank. A backup copy of everything is kept on disk first, so nothing is silently destroyed. Are you sure you want to create a new one?', function () {
       hideVaultModal();
       openSettings();
       showSettingsView('security');
@@ -3536,6 +3624,17 @@
     if (!api || typeof api.vpnGetStatus !== 'function') return vpnMissing();
     var st;
     try { st = await api.vpnGetStatus(); } catch (e) { st = { installed: true, connected: false, error: e && e.message ? e.message : 'Could not read Tailscale status.' }; }
+    // Entry gate: while locked there is no status to show.
+    if (st && st.locked) {
+      vpnStatusCache = { locked: true };
+      var heroL = $('vpnHero'); if (heroL) heroL.className = 'card vpn-hero vpn-hero-idle';
+      var dotL = $('vpnStatusDot'); if (dotL) dotL.className = 'vpn-dot';
+      var txtL = $('vpnStatusText'); if (txtL) txtL.textContent = 'Locked';
+      var subL = $('vpnStatusSub'); if (subL) subL.textContent = 'Enter your master password to see the VPN.';
+      var btnL = $('vpnConnectBtn'); if (btnL) btnL.disabled = true;
+      renderVpnPeers([]);
+      return;
+    }
     vpnStatusCache = st || {};
     /* The hero tints with the state (06 look): green while connected,
        red on error, neutral otherwise — the dot and text say the same. */
@@ -3997,6 +4096,14 @@
     if (!api || typeof api.wgGetStatus !== 'function') return wgMissing();
     var st;
     try { st = await api.wgGetStatus(); } catch (e) { st = { installed: false, serverRunning: false, clientRunning: false, error: e && e.message ? e.message : 'Could not read WireGuard status.' }; }
+    // Entry gate: while locked there is no status to show.
+    if (st && st.locked) {
+      wgStatusCache = { locked: true };
+      var txtW = $('wgStatusText'); if (txtW) txtW.textContent = 'Locked';
+      var subW = $('wgStatusSub'); if (subW) subW.textContent = 'Enter your master password to see WireGuard.';
+      renderWgPeers([]);
+      return;
+    }
     wgStatusCache = st || {};
     /* Same state tint as the Tailscale hero (06 look). */
     var wh = $('wgHero');
@@ -4446,16 +4553,21 @@
           $('vaultNewPass').value = ''; $('vaultNewPassConfirm').value = '';
           if (vaultResetArmed) {
             vaultResetArmed = false;
-            toast('New master password set', 'The old vault was replaced. Saved passwords from the old master password are gone — save them again where needed.', 'success');
+            // Entry gate: the reset wiped the saved jobs, history,
+            // settings, Cloud, WireGuard and VPN setup — the program
+            // is blank now. The old state was copied to disk first;
+            // the toast names the backup so it can be found again.
+            toast('New master password set', 'The old vault was replaced and the saved jobs, history and settings were wiped — the program starts blank. A backup copy was kept' + (r.backupPath ? ' at ' + r.backupPath : '') + '. Saved passwords from the old master password are gone — save them again where needed.', 'success');
             // The reset cleared the "saved in the vault" flags on
             // disk: reload so the UI stops claiming passwords are
             // saved (SMTP placeholder, Tailscale credentials line,
             // Cloud client records).
-            try { await loadSettings(); } catch (e) {}
-            try { await loadCloud(); } catch (e) {}
+            onGateOpened();
             masterKeyPending = null;
           } else {
             toast('Vault set up', 'Master password saved. The vault is unlocked for this session.', 'success');
+            // Entry gate: first-time setup opens the gate.
+            onGateOpened();
             // A "Create a master key" prompt was waiting on this: run
             // the original action again now that the vault exists.
             if (masterKeyPending && masterKeyPending.retry) { var retry = masterKeyPending.retry; masterKeyPending = null; try { retry(); } catch (e) {} }
@@ -4493,13 +4605,19 @@
           $('vaultUnlockPass').value = '';
           var pend = vaultUnlockPending; vaultUnlockPending = null;
           hideVaultModal(); toast('Vault unlocked', 'Scheduled encrypted backups can run again.', 'success');
+          // Entry gate: the correct key opens the gate — everything
+          // saved loads and shows now.
+          onGateOpened();
           if (pend) { try { pend(); } catch (e) {} }
         }
         else { $('vaultUnlockError').classList.add('show'); }
       } catch (e) { $('vaultUnlockError').classList.add('show'); }
     });
     var vus = $('vaultUnlockSkip');
-    if (vus) vus.addEventListener('click', function () { vaultUnlockPending = null; hideVaultModal(); });
+    // Entry gate: Skip leaves the program BLANK (nothing loaded,
+    // nothing deleted) — the overlay stays until the correct master
+    // password is entered. A later unlock brings everything back.
+    if (vus) vus.addEventListener('click', function () { vaultUnlockPending = null; hideVaultModal(); gateClosed = true; blankUI(); showGateOverlay(); });
     var vrb = $('vaultResetBtn');
     if (vrb) vrb.addEventListener('click', function () { startVaultReset(); });
     var mkg = $('masterKeyGoBtn');
@@ -4515,6 +4633,9 @@
       hideMasterKeyModal();
       if (masterKeyPending && masterKeyPending.skip) { var skip = masterKeyPending.skip; masterKeyPending = null; try { skip(); } catch (e) {} }
       else masterKeyPending = null;
+      // Entry gate: skipping the first-run create prompt leaves the
+      // program blank (nothing is usable without a master password).
+      if (gateClosed) { blankUI(); showGateOverlay(); }
     });
     var vup = $('vaultUnlockPass');
     if (vup) vup.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') { ev.preventDefault(); $('vaultUnlockBtn').click(); } });
@@ -5380,7 +5501,10 @@
     var rbb = $('restoreBackBtn');
     if (rbb) rbb.addEventListener('click', goBack);
 
-    loadSettings().then(function () { loadJobs(); checkVaultOnStartup(); refreshVaultStatus(); });
+    // Entry gate (Problem 5): startup loads NOTHING until the master
+    // password verifies. checkGateOnStartup shows the unlock / create
+    // prompt over a blank UI and loads only after the gate opens.
+    checkGateOnStartup();
     showView('dashboard');
   });
 })();

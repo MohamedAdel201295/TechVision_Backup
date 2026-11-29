@@ -329,7 +329,7 @@
           <label for="vaultNewPassConfirm">Confirm master password</label>
           <input type="password" id="vaultNewPassConfirm" placeholder="Repeat the master password" autocomplete="new-password">
         </div>
-        <p id="vaultResetWarning" style="display:none; color:#e07b7b; margin:0 0 8px; font-size:12px;">You are creating a NEW master password because the old one is lost. Every password saved with the old one — encrypted backups, Cloud servers, email and Tailscale — will stop working and cannot be recovered. Only do this if you are sure.</p>
+        <p id="vaultResetWarning" style="display:none; color:#e07b7b; margin:0 0 8px; font-size:12px;">You are creating a NEW master password because the old one is lost. Every password saved with the old one — encrypted backups, Cloud servers, email and Tailscale — will stop working and cannot be recovered. The saved jobs, history, settings, Cloud servers, WireGuard and VPN setup are wiped too, so the program starts blank. A backup copy of everything is kept on disk first, so nothing is silently destroyed. Only do this if you are sure.</p>
         <button class="btn" type="button" id="vaultSetupBtn" style="margin-top:4px;">Set master password</button>
       </div>
       <div id="vaultChangeBox" style="display:none;">
@@ -1284,7 +1284,7 @@
     <button class="btn btn-ghost" type="button" id="vaultUnlockSkip">Skip for now</button>
   </div>
   <button class="btn btn-ghost" type="button" id="vaultResetBtn" style="display:none; margin-top:10px;">I forgot it — create a new master password instead</button>
-  <p style="font-size:12px; color:var(--muted); margin:10px 0 0;">Skipping leaves the vault locked: scheduled encrypted backups will not run, and manual runs will ask for the job password instead.</p>
+  <p style="font-size:12px; color:var(--muted); margin:10px 0 0;">Skipping leaves the program blank: no jobs, history or settings are shown until the correct master password is entered. Scheduled backups will not run while it is locked, and manual runs will ask for the job password instead.</p>
 </div>
 <div class="backdrop" id="masterKeyBackdrop"></div>
 <div class="confirm-modal" id="masterKeyModal" role="alertdialog" aria-labelledby="masterKeyTitle" style="display:none;">
@@ -1307,6 +1307,14 @@
   <div class="confirm-actions">
     <button class="btn btn-primary" type="button" id="jobPwRun">Run backup</button>
     <button class="btn btn-ghost" type="button" id="jobPwCancel">Cancel</button>
+  </div>
+</div>
+<div id="gateOverlay">
+  <div class="gate-card">
+    <div class="gate-lock">🔒</div>
+    <h2>TechVision is locked</h2>
+    <p>Enter your master password to see your jobs, history, settings, Cloud servers and VPN setup. Without it, the program stays blank.</p>
+    <button class="btn btn-primary" type="button" id="gateUnlockBtn">Enter master password</button>
   </div>
 </div>
 <div class="toasts" id="toasts" aria-live="polite"></div>
