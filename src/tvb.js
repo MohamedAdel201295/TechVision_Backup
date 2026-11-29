@@ -44,8 +44,12 @@
  * way. Restore: the encryption password decrypts the .tvb, the
  * inner ZIP is then restored with the ZIP password (see restore.js).
  *
- * The key is scrypt(password, salt, N=16384, r=8, p=1, 32 bytes) —
- * the same parameters as the vault. Every entry gets its own random
+ * The key is scrypt(password, salt, N=32768, r=8, p=1, 32 bytes) —
+ * the same parameters as the vault. Backups made before the N upgrade
+ * used N=16384; they still restore — inspectTvb tries the current N
+ * first and the legacy N second (see deriveTvbKeyForIndex), and the
+ * verified key is returned so restore never re-derives with the wrong
+ * N. Every entry gets its own random
  * 12-byte IV and its own AES-256-GCM tag, so a wrong password fails
  * on the first entry and a flipped byte anywhere fails that entry
  * (the GCM tag), never silently. The per-entry SHA-256 of the
@@ -83,10 +87,31 @@ const TVB_TAG_LEN = 16;
 const TVB_IV_LEN = 12;
 const TVB_SALT_LEN = 16;
 const TVB_SHA_LEN = 32;
-const TVB_SCRYPT_OPTS = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+const TVB_SCRYPT_OPTS = { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+// Backups made before the N upgrade used N=16384. Restore and
+// inspect still accept them: the key is tried at the new N first and
+// the legacy N second (see deriveTvbKeyForIndex). New backups always
+// use the new N.
+const TVB_SCRYPT_OPTS_LEGACY = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
 
-function deriveTvbKey(password, salt) {
-  return crypto.scryptSync(password, salt, 32, TVB_SCRYPT_OPTS);
+function deriveTvbKey(password, salt, opts) {
+  return crypto.scryptSync(password, salt, 32, opts || TVB_SCRYPT_OPTS);
+}
+
+// Derive the key that verifies this file's index tag. New files use
+// N=32768; files made before the upgrade used N=16384 and are still
+// accepted. Returns { key, legacy } or null when neither N verifies
+// (wrong password or a tampered index — indistinguishable by design).
+function deriveTvbKeyForIndex(password, salt, indexOffset, indexLen, indexBuf, storedTag) {
+  const key = deriveTvbKey(password, salt);
+  if (crypto.timingSafeEqual(indexTag(key, indexOffset, indexLen, indexBuf), storedTag)) {
+    return { key: key, legacy: false };
+  }
+  const legacyKey = deriveTvbKey(password, salt, TVB_SCRYPT_OPTS_LEGACY);
+  if (crypto.timingSafeEqual(indexTag(legacyKey, indexOffset, indexLen, indexBuf), storedTag)) {
+    return { key: legacyKey, legacy: true };
+  }
+  return null;
 }
 
 // Read exactly `length` bytes from `fd` at `position` (loops over
@@ -462,7 +487,10 @@ function buildIndexBuffer(entries) {
  * neither reveals which it was.
  * Returns { encrypted: true, version, salt, entries, indexVerified }
  * where each entry is { name, size, storedSize, dataOffset, mtimeMs,
- * method, iv (Buffer), sha256 (hex) }.
+ * method, iv (Buffer), sha256 (hex) }. When a password is given the
+ * verified derived key is returned as `key` (new N=32768, or the
+ * legacy N=16384 for files made before the upgrade) so callers never
+ * re-derive with the wrong N.
  */
 function inspectTvb(filePath, password) {
   const fd = fs.openSync(filePath, 'r');
@@ -497,18 +525,20 @@ function inspectTvb(filePath, password) {
     }
     const indexBuf = Buffer.alloc(indexLen);
     readFully(fd, indexBuf, indexLen, indexOffset);
+    let verifiedKey = null;
     if (password) {
       // The tag covers the complete index (and its position/length):
       // any rename, removal, reorder or altered field fails here.
       // Without a password the index is display-only — the restore
       // paths always pass one, so unverified entries are never used
-      // to write files.
-      const key = deriveTvbKey(password, salt);
-      const expected = indexTag(key, indexOffset, indexLen, indexBuf);
+      // to write files. New files verify at N=32768; files made
+      // before the upgrade verify at the legacy N=16384.
       const stored = Buffer.from(trailer.subarray(12, 12 + TVB_INDEX_TAG_LEN));
-      if (!crypto.timingSafeEqual(expected, stored)) {
+      const found = deriveTvbKeyForIndex(password, salt, indexOffset, indexLen, indexBuf, stored);
+      if (!found) {
         throw authError('Wrong password or the backup file is damaged.');
       }
+      verifiedKey = found.key;
     }
     let off = 0;
     const count = indexBuf.readUInt32LE(off); off += 4;
@@ -543,7 +573,7 @@ function inspectTvb(filePath, password) {
     // archive.zip, still decryptable with the same password), and
     // with the flag set on a per-file .tvb the restore fails
     // cleanly because the entry is not a ZIP.
-    return { encrypted: true, version: version, salt: salt, entries: entries, indexVerified: !!password, layered: (flags & TVB_FLAG_LAYERED) !== 0 };
+    return { encrypted: true, version: version, salt: salt, entries: entries, indexVerified: !!password, key: verifiedKey, layered: (flags & TVB_FLAG_LAYERED) !== 0 };
   } finally {
     fs.closeSync(fd);
   }
@@ -630,10 +660,12 @@ async function decryptEntryStream(fd, entry, key, ws) {
  */
 async function decryptEntryToFile(tvbPath, entry, password, tmpPath) {
   // The password is passed so the index tag is verified BEFORE the
-  // entry is trusted for a restore.
+  // entry is trusted for a restore. The verified key comes back with
+  // the info — it is the key that verified (new or legacy N), so the
+  // entry is never decrypted with a re-derived wrong-N key.
   const info = inspectTvb(tvbPath, password);
   if (!password) throw new Error('This backup is encrypted — a password is required to restore it.');
-  const key = deriveTvbKey(password, info.salt);
+  const key = info.key;
   const fd = fs.openSync(tvbPath, 'r');
   const ws = fs.createWriteStream(tmpPath);
   try {
@@ -663,10 +695,11 @@ async function extractTvb(tvbPath, restoreDir, password, callbacks) {
   const commit = (callbacks && callbacks.commit) || null;
   const errors = [];
   // The password is passed so the index tag is verified BEFORE any
-  // entry is trusted for a restore.
+  // entry is trusted for a restore. The verified key comes back with
+  // the info — it is the key that verified (new or legacy N).
   const info = inspectTvb(tvbPath, password);
   if (!password) throw new Error('This backup is encrypted — a password is required to restore it.');
-  const key = deriveTvbKey(password, info.salt);
+  const key = info.key;
   const fd = fs.openSync(tvbPath, 'r');
   const restoreBase = path.resolve(restoreDir);
   try {
