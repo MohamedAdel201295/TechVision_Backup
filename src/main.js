@@ -899,6 +899,11 @@ function normalizeJobObject(job, defaultType = 'full') {
     // dropping them here would lose them on every restart.
     startedAt: job.startedAt || null,
     origin: job.origin || null,
+    // Review 1b #2: same whitelist drop as startedAt/origin above
+    // — a reloaded run record lost `success` and `error` here, so
+    // the Logs view could only fall back to `status`. Keep them.
+    success: job.success,
+    error: job.error || null,
     runCount: job.runCount ?? (Array.isArray(job.runs) ? job.runs.length : 0),
     loaded: job.loaded || false,
     // Name of the template file this job was loaded from, when it
@@ -936,6 +941,13 @@ function mergeJobEntries(entries) {
       timestamp: rec.timestamp || new Date().toISOString(),
       startedAt: rec.startedAt || null,
       origin: rec.origin || null,
+      // Review 1b #4: a run's OWN source/destination — the storage
+      // fallback must show where THIS run actually wrote, not the
+      // job template's current destination (which may have been
+      // edited since the run). Empty for pre-fix records; the
+      // consumer falls back to the job's destination then.
+      source: jobPathValue(rec.source),
+      destination: jobPathValue(rec.destination),
       files: rec.files ?? 0,
       size: rec.size ?? 0,
       duration: rec.duration ?? 0,
@@ -986,12 +998,18 @@ function mergeJobEntries(entries) {
       job.runs.push(run);
       job.runCount = job.runs.length;
       job.status = run.status;
+      job.success = run.success;
+      job.error = run.error;
       job.files = run.files;
       job.size = run.size;
       job.duration = run.duration;
       job.timestamp = run.timestamp;
       job.result = run.result;
       job.type = run.type === 'incremental' ? 'incremental' : 'full';
+      // Review 1b #1: the record carries the job's lastScheduledRun
+      // as saved by saveJobHistory — keep the NEWEST value across
+      // records, so a restart never rewinds it to an older run.
+      if (entry.lastScheduledRun && (!job.lastScheduledRun || entry.lastScheduledRun > job.lastScheduledRun)) job.lastScheduledRun = entry.lastScheduledRun;
     } else {
       // Template: keep the job's identity/paths, preserve any runs
       // already merged from history records.
@@ -1015,7 +1033,10 @@ function mergeJobEntries(entries) {
       if (entry.destinationVolumeLabel) job.destinationVolumeLabel = entry.destinationVolumeLabel;
       if (entry.encryptionEnabled !== undefined) job.encryptionEnabled = entry.encryptionEnabled === true;
       if (entry.options) job.options = entry.options;
-      if (entry.lastScheduledRun) job.lastScheduledRun = entry.lastScheduledRun;
+      // Review 1b #1: keep the NEWEST lastScheduledRun — a template
+      // file whose value is older than the history records (e.g. its
+      // persist write failed once) must never rewind the job.
+      if (entry.lastScheduledRun && (!job.lastScheduledRun || entry.lastScheduledRun > job.lastScheduledRun)) job.lastScheduledRun = entry.lastScheduledRun;
       if (entry.templateFile) job.templateFile = entry.templateFile;
       if (!job.runs.length) {
         job.status = entry.status || 'pending';
@@ -1160,6 +1181,12 @@ function recordRun(jobName, jobRecord) {
     // startedAt null — it never had an engine run.
     startedAt: jobRecord.startedAt !== undefined ? jobRecord.startedAt : null,
     origin: jobRecord.origin || 'manual',
+    // Review 1b #4: the run's ACTUAL source/destination (resolved
+    // paths for scheduled runs, the config paths for manual runs) —
+    // every recordRun caller passes them. Fall back to the job's
+    // current paths only if a caller ever omits them.
+    source: jobRecord.source ? jobPathValue(jobRecord.source) : jobPathValue(job.source),
+    destination: jobRecord.destination ? jobPathValue(jobRecord.destination) : jobPathValue(job.destination),
     files: jobRecord.files,
     size: jobRecord.size,
     duration: jobRecord.duration,
@@ -1264,8 +1291,16 @@ function saveJobHistory() {
       for (const r of (j.runs || [])) {
         recordsToSave.push({
           id: r.id, jobId: j.id || r.jobId || null, name: j.name, type: r.type, status: r.status,
-          success: r.success, source: j.source, destination: j.destination,
+          success: r.success,
+          // Review 1b #4: the RUN's own paths, not the job template's
+          // current ones — the destination may have been edited since.
+          source: r.source || j.source, destination: r.destination || j.destination,
           timestamp: r.timestamp, startedAt: r.startedAt || null, origin: r.origin || null,
+          // Review 1b #1: the job's lastScheduledRun rides on its run
+          // records too, so a job whose template file is ever missing
+          // still does not refire after a restart. Merge keeps the
+          // newest value across records (see mergeJobEntries).
+          lastScheduledRun: j.lastScheduledRun || null,
           files: r.files, size: r.size,
           duration: r.duration, error: r.error || null, result: r.result || null
         });
@@ -1329,6 +1364,42 @@ function loadWaitingState() {
     }
   } catch (e) {
     console.error('[Main] Failed to load drive-wait state:', e.message);
+  }
+}
+
+// Review 1b #1: lastScheduledRun must survive a restart. Its natural
+// home is the job's template file (<fileId>.json — the schedule lives
+// there, and loadStoredJobs + mergeJobEntries already restore it from
+// the template). This is a read-modify-write of that one field only:
+// every other field in the file is left exactly as it was, the write
+// is atomic (tmp + rename, like saveJobHistory), and a job with no
+// template file on disk is a silent no-op — its value still rides on
+// its history.json run records (see saveJobHistory), so nothing is
+// lost. Called at every site that sets job.lastScheduledRun.
+function persistLastScheduledRun(job) {
+  try {
+    if (!job || !job.lastScheduledRun) return;
+    const jobsDir = path.join(app.getPath('userData'), '.techvision', 'jobs');
+    const candidates = [];
+    if (job.templateFile) candidates.push(job.templateFile);
+    if (job.id) candidates.push(`${job.id}.json`);
+    if (job.name) candidates.push(`${job.name}.json`);
+    for (const file of candidates) {
+      const p = path.join(jobsDir, file);
+      if (!fs.existsSync(p)) continue;
+      let raw;
+      try { raw = JSON.parse(fs.readFileSync(p, 'utf-8')); } catch (e) { continue; }
+      if (!raw || typeof raw !== 'object') continue;
+      if (raw.lastScheduledRun === job.lastScheduledRun) return;
+      raw.lastScheduledRun = job.lastScheduledRun;
+      const tmpPath = p + '.tmp-' + process.pid;
+      fs.writeFileSync(tmpPath, JSON.stringify(raw, null, 2));
+      fs.renameSync(tmpPath, p);
+      console.log(`[Main] Persisted lastScheduledRun for job "${job.name}" to ${file}`);
+      return;
+    }
+  } catch (e) {
+    console.error('[Main] Failed to persist lastScheduledRun:', e.message);
   }
 }
 
@@ -1646,6 +1717,7 @@ async function executeScheduledBackup(job, resolved) {
       });
       job.lastScheduledRun = new Date().toISOString();
       saveJobHistory();
+      persistLastScheduledRun(job); // Review 1b #1: survive a restart
       notifyJobsUpdated();
       return;
     }
@@ -1670,6 +1742,7 @@ async function executeScheduledBackup(job, resolved) {
       });
       job.lastScheduledRun = new Date().toISOString();
       saveJobHistory();
+      persistLastScheduledRun(job); // Review 1b #1: survive a restart
       notifyJobsUpdated();
       return;
     }
@@ -1702,6 +1775,7 @@ async function executeScheduledBackup(job, resolved) {
     recordRun(job.name, jobRecord);
     job.lastScheduledRun = new Date().toISOString();
     saveJobHistory();
+    persistLastScheduledRun(job); // Review 1b #1: survive a restart
     // A stopped run sends no finished/failed email — the user asked
     // for the stop, it is not a failure.
     if (!result.cancelled) notifyEmail(jobRecord.success ? 'finished' : 'failed', jobRecord);
@@ -1720,6 +1794,7 @@ async function executeScheduledBackup(job, resolved) {
     });
     job.lastScheduledRun = new Date().toISOString();
     saveJobHistory();
+    persistLastScheduledRun(job); // Review 1b #1: survive a restart
     appendAppLog('error', `Job "${job.name}" FAILED (scheduled): ${errText}`);
     notifyEmail('failed', { name: job.name, type: useIncremental ? 'incremental' : 'full', files: 0, size: 0, duration: 0, error: errText });
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('jobs-updated');
@@ -1800,6 +1875,7 @@ async function checkSchedules() {
       };
       recordRun(job.name, jobRecord);
       job.lastScheduledRun = now.toISOString();
+      persistLastScheduledRun(job); // Review 1b #1: survive a restart
       delete job.waitingForDrive;
       saveWaitingState();
       saveJobHistory();
@@ -2405,6 +2481,14 @@ ipcMain.handle('job-save-config', async (event, jobConfig) => {
   const fileId = jobConfig.id || ('job-' + jobConfig.name);
   jobConfig.id = fileId;
   const jobPath = path.join(jobsDir, `${fileId}.json`);
+  // Review 1b #1: a re-save (edit) must not wipe lastScheduledRun —
+  // the wizard config does not carry it, so without this an edit
+  // would reset the template and the job would refire after a
+  // restart. Carry over the in-memory value when the config has none.
+  if (!jobConfig.lastScheduledRun) {
+    const prev = jobHistory.find(j => j.id === fileId);
+    if (prev && prev.lastScheduledRun) jobConfig.lastScheduledRun = prev.lastScheduledRun;
+  }
   try {
     // Atomic write: a torn job file used to load as a corrupt template
     // (or fail to load at all) after a crash mid-save.

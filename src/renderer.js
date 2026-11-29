@@ -353,12 +353,19 @@
         });
         tds[2].appendChild(stopBtn);
       }
-      tr.dataset.dest = job.destination || '';
+      // Review 1b #4 (renderer completion): the row carries the
+      // destination of the RUN it represents — the latest run's OWN
+      // destination (see storageDestForJob) — not the merged job's
+      // top-level destination, which is the template's and may have
+      // been edited since the run wrote. A pre-fix run with no own
+      // destination falls back to the job destination, as before.
+      tr.dataset.dest = storageDestForJob(job) || '';
       // Review 1 #2: the row carries its JOB IDENTITY, not just its
       // destination string — the storage lookup resolves the job by
-      // id (never by name: two jobs may share a name) and falls back
-      // to the latest run's own destination when the merged job has
-      // none (see storageDestForJob).
+      // id (never by name: two jobs may share a name) and the
+      // destination is the latest run's OWN destination, falling
+      // back to the merged job's destination for pre-fix runs with
+      // none (see storageDestForJob, review 1b #4).
       tr.dataset.jobId = job.id || '';
       tr.addEventListener('click', function () { selectStorageJob(job); openDrawer(job); });
       body.appendChild(tr);
@@ -385,11 +392,13 @@
      '' and the card showed all dashes, as if the row did not exist
      at all. The lookup is now by JOB IDENTITY: the row carries its
      job id, the job is found by id (never by name — two jobs may
-     share a name), and the destination resolves from the job, falling
-     back to the latest run's OWN destination when the merged job has
-     none (run records carry their destination; see
-     storageDestForJob). A row whose destination cannot be resolved
-     at all leaves the card exactly as it is — it never blanks it.
+     share a name), and the destination resolves from the latest
+     run's OWN destination first, falling back to the job's
+     destination for pre-fix runs with none (run records carry
+     their destination; see storageDestForJob, review 1b #4). A row whose destination cannot be resolved
+     at all shows all dashes with a "No destination" note on the
+     drive line (review 1b #3) — it never keeps showing the previous
+     job's storage.
      The latest backup's destination is still tracked in storageDest
      for "Open Location" (it opens the latest backup's folder when
      nothing is selected). A failed drive read shows "—", never a
@@ -401,8 +410,12 @@
   // Sticky selection: { jobId, dest } of the last row hovered or
   // clicked. Set on hover/click, never cleared on mouse-leave or by
   // a background refresh — the card keeps showing this job's storage
-  // until another row with a resolvable destination is selected.
+  // until another row is selected. A row with NO resolvable
+  // destination is also sticky (review 1b #3): it replaces the card
+  // with all dashes + a "no destination" note instead of keeping
+  // the previous job's storage; storageNoDest marks that state.
   var storageSelected = null;
+  var storageNoDest = false;
   var storageHoverTimer = null;
   /* Drive-usage reads, guarded (round 3): a dead share / sleeping
      drive answers slowly or never, so reads are cached per destination
@@ -466,14 +479,22 @@
     };
     if (!dest) {
       // Empty by default — but ONLY when nothing is selected. A
-      // sticky selection is never cleared by an empty render (that
-      // was the old "revert on leave": a background refresh landing
-      // mid-hover discarded the hover read and left dashes).
-      if (storageSelected) return;
+      // sticky RESOLVABLE selection is never cleared by an empty
+      // render (that was the old "revert on leave": a background
+      // refresh landing mid-hover discarded the hover read and left
+      // dashes). A sticky NO-DESTINATION selection (review 1b #3)
+      // renders as all dashes with a "no destination" note instead
+      // of keeping the previous job's storage.
+      if (storageSelected && !storageNoDest) return;
       if (req !== storageReq) return;
       storageShownDest = '';
       set('dashStoragePct', '—');
       set('dashUsed', '—'); set('dashFree', '—'); set('dashTotal', '—');
+      if (storageNoDest) {
+        set('dashStorageDrive', 'No destination — this backup has no destination folder.');
+        if (arc) arc.setAttribute('stroke-dasharray', '0 339.292');
+        return;
+      }
       // The card shows a job's storage only once a Recent row is
       // hovered/selected. When jobs exist the hint says so; with no
       // jobs at all it says there are none.
@@ -546,32 +567,63 @@
      STICKY: leaving the list never clears it, and neither does a
      background refresh. The selection never touches storageDest (the
      "Open Location" cache). */
-  /* Resolve a job's destination for the card, by identity: the job's
-     own destination first, then the latest run's OWN destination.
-     The run fallback matters for jobs whose merged destination is
-     empty (a legacy run record with no template): their runs still
-     carry the destination they actually wrote to. A job with no
-     destination anywhere resolves to '' — and the card is left
-     exactly as it is (see selectStorageJob). */
+  /* Resolve a job's destination for the card, by identity: the
+     LATEST run's OWN destination first — that is where the run the
+     Recent row represents actually wrote (review 1b #4: the merged
+     job's top-level destination is the template's, which may have
+     been edited since the run). A pre-fix run record carries no own
+     destination (''), so it falls back to the job's destination,
+     exactly as main.js runFromRecord documents; and a job whose
+     merged destination is empty too falls back to any run's OWN
+     destination (the review-1 legacy case). A job with no
+     destination anywhere resolves to '' — and selectStorageJob
+     renders the card as all dashes with a "no destination" note
+     (review 1b #3). */
+  /* The run a Recent row represents: the latest run by timestamp
+     (ties: the last one in the list, matching merge order). */
+  function latestRunForJob(job) {
+    var runs = (job && (job.runs || (job.raw && job.raw.runs))) || [];
+    var best = null, bestT = -1;
+    runs.forEach(function (r) {
+      if (!r) return;
+      var t = r.timestamp ? new Date(r.timestamp).getTime() : 0;
+      if (isNaN(t)) t = 0;
+      if (!best || t >= bestT) { best = r; bestT = t; }
+    });
+    return best;
+  }
   function storageDestForJob(job) {
     if (!job) return '';
+    var latest = latestRunForJob(job);
+    if (latest && latest.destination) return latest.destination;
     if (job.destination) return job.destination;
     var runs = job.runs || (job.raw && job.raw.runs) || [];
     var best = null, bestT = -1;
     runs.forEach(function (r) {
       if (!r || !r.destination) return;
       var t = r.timestamp ? new Date(r.timestamp).getTime() : 0;
+      if (isNaN(t)) t = 0;
       if (!best || t >= bestT) { best = r; bestT = t; }
     });
     return best ? best.destination : '';
   }
-  /* The selection itself: a row with no resolvable destination never
-     blanks the card — the last shown storage stays until a row WITH
-     a destination is selected. */
+  /* The selection itself: review 1b #3 — a row with no resolvable
+     destination does NOT keep the previous job's storage on the
+     card: the card goes to all dashes with a "no destination" note
+     on the drive line. Resolvable rows stay sticky exactly as
+     before (review 1 #2). */
   function selectStorageJob(job) {
     if (!job) return;
     var dest = storageDestForJob(job);
-    if (!dest) return;
+    if (!dest) {
+      if (storageSelected && storageNoDest && storageSelected.jobId === (job.id || '')) return;
+      storageSelected = { jobId: job.id || '', dest: '' };
+      storageNoDest = true;
+      var req0 = ++storageReq;
+      renderStorageFor('', req0);
+      return;
+    }
+    storageNoDest = false;
     if (storageSelected && storageSelected.jobId === job.id && storageSelected.dest === dest) return;
     storageSelected = { jobId: job.id || '', dest: dest };
     var req = ++storageReq;
@@ -597,6 +649,7 @@
         // fall back to the row's own destination rather than nothing.
         if (!storageSelected || storageSelected.dest !== dest) {
           storageSelected = { jobId: jobId || '', dest: dest };
+          storageNoDest = false;
           var req = ++storageReq;
           renderStorageFor(dest, req);
         }
