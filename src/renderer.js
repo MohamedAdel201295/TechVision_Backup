@@ -166,6 +166,15 @@
     });
     try {
       var res = await api.saveSettings(next);
+      // A refused save (the gate is locked, or any other error) must
+      // not look like a success: nothing was written, so keep the
+      // typed password in the field, keep smtpPassInVault false, and
+      // say so instead of toasting "Settings saved".
+      if (!res || res.success === false) {
+        if (res && res.error === 'GATE_LOCKED') toast('Settings not saved', 'The settings were not saved because the app is locked. Unlock the app first.', 'error');
+        else toast('Settings not saved', (res && res.error) || 'Could not save settings.', 'error');
+        return;
+      }
       settings = next;
       // A password just stored in the vault must not sit in the field
       // or in the in-memory settings: the next save reads the fields,
@@ -2294,6 +2303,25 @@
   var cloudLinkDown = false;
   var cloudReloginTried = false;
   var cloudLastSig = '';
+  // The "● Connected" badge on a server card is drawn from cloudConns,
+  // and the poller is the only thing that learns a session died on its
+  // own (server stopped, network cut): the banner already says
+  // "Disconnected", so the badge must say so too. Dropping the entry
+  // flips the badge; cloudConn (the viewed connection) stays, so the
+  // poller keeps retrying — and the first successful list afterwards
+  // puts the entry back. The mapping itself is never touched here.
+  function cloudMarkLinkDown(serverId) {
+    if (serverId && cloudConns[serverId]) {
+      delete cloudConns[serverId];
+      renderCloudClientList();
+    }
+  }
+  function cloudMarkLinkUp(serverId) {
+    if (serverId && cloudConn && cloudConn.serverId === serverId && !cloudConns[serverId]) {
+      cloudConns[serverId] = cloudConn;
+      renderCloudClientList();
+    }
+  }
   function cloudStartPoller() {
     cloudStopPoller();
     cloudPollTimer = setInterval(cloudPollTick, 10000);
@@ -2318,19 +2346,20 @@
     try {
       var r = await api.cloudClientList(cloudConn.serverId, cloudPath);
       if (r && r.success) {
+        cloudMarkLinkUp(cloudConn.serverId);
         if (cloudLinkDown) { cloudLinkDown = false; cloudSetConnBanner(false); cloudReloginTried = false; toast('Reconnected', 'The server is reachable again.', 'success'); renderCloudHome(); }
         if ((r.path || '') === cloudPath && cloudEntriesSig(r.entries || []) !== cloudLastSig) renderCloudBrowser(r.entries || []);
         return;
       }
       if (r && r.code === 'auth') { await cloudPollRelogin(); return; }
       if (r && r.code === 'unreachable') {
-        if (!cloudLinkDown) { cloudLinkDown = true; cloudSetConnBanner(true, 'Disconnected — the server is not reachable. Retrying automatically…'); cloudUpdateToolbar(); }
+        if (!cloudLinkDown) { cloudLinkDown = true; cloudSetConnBanner(true, 'Disconnected — the server is not reachable. Retrying automatically…'); cloudUpdateToolbar(); cloudMarkLinkDown(cloudConn.serverId); }
         return;
       }
       // Any other error (e.g. the folder was deleted on the server):
       // leave the view alone — a manual browse will surface it.
     } catch (e) {
-      if (!cloudLinkDown) { cloudLinkDown = true; cloudSetConnBanner(true, 'Disconnected — the server is not reachable. Retrying automatically…'); cloudUpdateToolbar(); }
+      if (!cloudLinkDown) { cloudLinkDown = true; cloudSetConnBanner(true, 'Disconnected — the server is not reachable. Retrying automatically…'); cloudUpdateToolbar(); cloudMarkLinkDown(cloudConn.serverId); }
     } finally { cloudPollBusy = false; }
   }
   async function cloudPollRelogin() {
@@ -2352,7 +2381,7 @@
         var p = await api.cloudClientProbe(srv.host, srv.port);
         if (!p || !p.success) {
           cloudReloginTried = false;
-          if (!cloudLinkDown) { cloudLinkDown = true; cloudSetConnBanner(true, 'Disconnected — the server is not reachable. Retrying automatically…'); cloudUpdateToolbar(); }
+          if (!cloudLinkDown) { cloudLinkDown = true; cloudSetConnBanner(true, 'Disconnected — the server is not reachable. Retrying automatically…'); cloudUpdateToolbar(); cloudMarkLinkDown(srv.id); }
           return;
         }
         if (p.fingerprint !== srv.fingerprint) {
@@ -2376,6 +2405,7 @@
         cloudReloginTried = false;
         toast('Reconnected', 'Signed in again automatically.', 'success');
         renderCloudHome();
+        renderCloudClientList();
         await cloudBrowse(cloudPath);
         return;
       }
@@ -2383,13 +2413,13 @@
         // The server is down, not the password: keep retrying the list,
         // and allow one fresh login attempt once it answers again.
         cloudReloginTried = false;
-        if (!cloudLinkDown) { cloudLinkDown = true; cloudSetConnBanner(true, 'Disconnected — the server is not reachable. Retrying automatically…'); cloudUpdateToolbar(); }
+        if (!cloudLinkDown) { cloudLinkDown = true; cloudSetConnBanner(true, 'Disconnected — the server is not reachable. Retrying automatically…'); cloudUpdateToolbar(); cloudMarkLinkDown(srv.id); }
         return;
       }
       toast('Session expired', 'Could not sign in again automatically: ' + ((r && r.error) || 'unknown error') + ' — press Connect on the server to sign in again.', 'error');
       await cloudDisconnect();
     } catch (e) {
-      if (!cloudLinkDown) { cloudLinkDown = true; cloudSetConnBanner(true, 'Disconnected — the server is not reachable. Retrying automatically…'); cloudUpdateToolbar(); }
+      if (!cloudLinkDown) { cloudLinkDown = true; cloudSetConnBanner(true, 'Disconnected — the server is not reachable. Retrying automatically…'); cloudUpdateToolbar(); cloudMarkLinkDown(srv.id); }
     }
   }
 
