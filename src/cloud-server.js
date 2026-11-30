@@ -13,6 +13,7 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const net = require('net');
 const crypto = require('crypto');
 const https = require('https');
 const stream = require('stream');
@@ -22,8 +23,13 @@ const stream = require('stream');
 let selfsigned = null;
 try { selfsigned = require('selfsigned'); } catch (e) { selfsigned = null; }
 
-// Same scrypt parameters as the vault (vault.js).
-const SCRYPT_OPTS = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+// Same scrypt parameters as the vault (vault.js). Cloud user
+// passwords created before this upgrade used N=16384; they still
+// verify (see verifyPassword) and are re-hashed at the new N on
+// first successful login (see _migrateUserHash). New users and
+// password changes always hash at the new N.
+const SCRYPT_OPTS = { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+const SCRYPT_OPTS_LEGACY = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
 const TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
 const MAX_LOGIN_FAILS = 5;
 const LOCKOUT_MS = 10 * 60 * 1000;
@@ -53,18 +59,36 @@ function hashPassword(password, saltB64) {
 
 // Async on purpose: scrypt blocks the event loop for ~50-100 ms, and
 // login is the one endpoint anyone on the network can hit repeatedly.
-function verifyPassword(password, saltB64, hashB64) {
+// Tries the current N first, then the legacy N=16384 (users created
+// before the N upgrade). A wrong password fails BOTH, so it still
+// fails exactly as before — the two Ns are never told apart.
+function _scryptCheck(password, salt, expected, opts) {
   return new Promise((resolve) => {
-    let salt, expected;
-    try {
-      salt = Buffer.from(saltB64, 'base64');
-      expected = Buffer.from(hashB64, 'base64');
-    } catch (e) { return resolve(false); }
-    crypto.scrypt(password, salt, 32, SCRYPT_OPTS, (err, actual) => {
+    crypto.scrypt(password, salt, 32, opts, (err, actual) => {
       if (err) return resolve(false);
       resolve(actual.length === expected.length && crypto.timingSafeEqual(actual, expected));
     });
   });
+}
+
+function verifyPassword(password, saltB64, hashB64) {
+  return verifyPasswordDetailed(password, saltB64, hashB64).then((r) => r.ok);
+}
+
+// Same as verifyPassword, but also reports whether the stored hash
+// verified at the legacy N — the caller re-hashes it at the current
+// N then (login-time migration; see _migrateUserHash). `legacy` is
+// only ever true together with `ok: true`: a wrong password never
+// triggers a migration.
+async function verifyPasswordDetailed(password, saltB64, hashB64) {
+  let salt, expected;
+  try {
+    salt = Buffer.from(saltB64, 'base64');
+    expected = Buffer.from(hashB64, 'base64');
+  } catch (e) { return { ok: false, legacy: false }; }
+  if (await _scryptCheck(password, salt, expected, SCRYPT_OPTS)) return { ok: true, legacy: false };
+  if (await _scryptCheck(password, salt, expected, SCRYPT_OPTS_LEGACY)) return { ok: true, legacy: true };
+  return { ok: false, legacy: false };
 }
 
 // Fixed dummy credentials, computed once at load: a login for a user
@@ -241,15 +265,21 @@ function detectPublicIP() {
 }
 
 class CloudServer {
-  // opts: { config, onConfigChange, log }
+  // opts: { config, onConfigChange, log, tunnelAddress }
   //   config: the cloud.json object (server + clients); the server reads
   //   cfg.server at start and re-reads it on every request, so user
   //   edits apply without a restart (except port / cert changes).
   //   log(level, message): audit log, e.g. main.js appendAppLog.
+  //   tunnelAddress: the WireGuard server tunnel address (a bare IPv4
+  //   string, or a () => string getter evaluated at start time — main
+  //   passes one reading wireguard.json, the single source of truth).
+  //   Used ONLY when accessMode is 'wireguard'; see listenAddress().
   constructor(opts) {
     this.cfg = opts.config;
     this.onConfigChange = opts.onConfigChange || (() => {});
     this.log = opts.log || (() => {});
+    this.tunnelAddress = (opts && opts.tunnelAddress) || null;
+    this.bindAddress = null; // the address start() actually bound on
     this.httpsServer = null;
     this.port = 0;
     this.sessions = new Map(); // token -> { user, root, canWrite, expiresAt }
@@ -268,6 +298,7 @@ class CloudServer {
     return {
       running: this.isRunning(),
       port: this.port,
+      listenAddress: this.bindAddress,
       users: (this.cfg.server.users || []).length,
       fingerprint: this.cfg.server.cert ? this.cfg.server.cert.fingerprint : null,
       lanIPs: lanIPs(),
@@ -458,6 +489,22 @@ class CloudServer {
     this.onConfigChange();
   }
 
+  // Login-time scrypt migration: a user whose stored hash still
+  // verifies at the legacy N=16384 is re-hashed at the current
+  // N=32768 (fresh salt, same password — it just verified) and the
+  // new hash is persisted at once via onConfigChange. Only ever
+  // called with a password that just verified at the legacy N, so
+  // a wrong password can never trigger it, and no user is ever
+  // locked out or needs a password reset. New users and password
+  // changes already hash at the new N (hashPassword), so they
+  // never need this.
+  _migrateUserHash(user, password) {
+    const { salt, hash } = hashPassword(password);
+    user.salt = salt;
+    user.passHash = hash;
+    this.onConfigChange();
+  }
+
   // A removed user (or a rotated password) must lose access at once —
   // their token must not keep working for the rest of its 12 hours.
   _revokeSessionsFor(name) {
@@ -475,10 +522,50 @@ class CloudServer {
     }
   }
 
+  // The WireGuard server tunnel address this machine holds, bare IPv4
+  // (no /24): the configured wireguard.json server.address when one
+  // was supplied (main passes a getter for it), else the WireGuard
+  // module's own default server address — one source of truth, not
+  // a second hardcoded copy. Null when no usable address exists.
+  _tunnelAddress() {
+    let addr = null;
+    try { addr = typeof this.tunnelAddress === 'function' ? this.tunnelAddress() : this.tunnelAddress; } catch (e) { addr = null; }
+    addr = String(addr || '').trim().split('/')[0];
+    if (net.isIP(addr) === 4) return addr;
+    try {
+      const wg = require('./wireguard.js');
+      const d = String((wg && wg.SERVER_ADDRESS) || '').split('/')[0];
+      if (net.isIP(d) === 4) return d;
+    } catch (e) {}
+    return null;
+  }
+
+  // Which local address the server listens on, by access mode.
+  // Normal / Tailscale mode: 0.0.0.0 (unchanged — LAN, DDNS and
+  // Tailscale clients all reach it the way they always did).
+  // WireGuard mode: the tunnel address ONLY, so the server is
+  // reachable through the tunnel and not from the LAN. This touches
+  // only this HTTPS server's listen socket (port 8443): the tunnel
+  // itself, the NAT rules and the routes are untouched, and LAN-to-
+  // LAN traffic never goes through this server. A WireGuard-mode
+  // client always connects by the tunnel address — the WG peer
+  // picker only offers tunnel IPs, and both pre-connect gates
+  // (renderer wgTunnelUpFor, main wgTunnelToPeerCheck) refuse any
+  // other host — so binding here cannot break Cloud access.
+  // Fail-closed: with no usable tunnel address the server refuses
+  // to start rather than silently falling back to 0.0.0.0.
+  listenAddress() {
+    if (String((this._serverCfg().accessMode) || 'normal') !== 'wireguard') return '0.0.0.0';
+    const addr = this._tunnelAddress();
+    if (!addr) throw new Error('WireGuard mode needs a tunnel address to listen on — set the WireGuard server address first.');
+    return addr;
+  }
+
   // --- lifecycle ---
   async start() {
     if (this.httpsServer) return this.status();
     const scfg = this._serverCfg();
+    const host = this.listenAddress();
     await ensureCert(scfg);
     this.onConfigChange();
     const port = scfg.port || 8443;
@@ -487,13 +574,21 @@ class CloudServer {
         try { this._sendJson(res, 500, { error: 'Server error.' }); } catch (_) {}
       });
     });
-    await new Promise((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(port, '0.0.0.0', () => { server.removeListener('error', reject); resolve(); });
-    });
+    try {
+      await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(port, host, () => { server.removeListener('error', reject); resolve(); });
+      });
+    } catch (e) {
+      if (host !== '0.0.0.0') {
+        throw new Error('Could not listen on ' + host + ':' + port + ' (' + (e && e.message ? e.message : String(e)) + '). In WireGuard mode the Cloud server only listens on the tunnel address — start the WireGuard tunnel first.');
+      }
+      throw e;
+    }
     this.httpsServer = server;
     this.port = port;
-    this.log('info', `[Cloud] Server started on port ${port} (fingerprint ${scfg.cert.fingerprint.slice(0, 16)}…)`);
+    this.bindAddress = host;
+    this.log('info', `[Cloud] Server started on ${host}:${port} (fingerprint ${scfg.cert.fingerprint.slice(0, 16)}…)`);
     return this.status();
   }
 
@@ -502,6 +597,7 @@ class CloudServer {
     const s = this.httpsServer;
     this.httpsServer = null;
     this.port = 0;
+    this.bindAddress = null;
     this.sessions.clear();
     this._davAuthCache.clear();
     this._davLocks.clear();
@@ -632,8 +728,11 @@ class CloudServer {
       const users = this._serverCfg().users || [];
       const user = users.find((x) => x.name === String(body.user || ''));
       let ok = false;
+      let legacy = false;
       if (user) {
-        ok = await verifyPassword(String(body.password || ''), user.salt, user.passHash);
+        const r = await verifyPasswordDetailed(String(body.password || ''), user.salt, user.passHash);
+        ok = r.ok;
+        legacy = r.legacy;
       } else {
         // Same scrypt cost as a real check, so the timing does not
         // reveal whether the user name exists.
@@ -645,6 +744,9 @@ class CloudServer {
         this._sendJson(res, 401, { error: 'Wrong user name or password.' });
         return;
       }
+      // Legacy-N hash verified: re-hash at the current N and persist
+      // before issuing the token, so the next login uses the new N.
+      if (legacy) this._migrateUserHash(user, String(body.password || ''));
       this.loginFails.delete(ip);
       const token = crypto.randomBytes(32).toString('hex');
       const roots = this._userRoots(user);
@@ -994,8 +1096,11 @@ class CloudServer {
       if (hit) this._davAuthCache.delete(key);
     }
     let ok = false;
+    let legacy = false;
     if (user && name) {
-      ok = await verifyPassword(password, user.salt, user.passHash);
+      const r = await verifyPasswordDetailed(password, user.salt, user.passHash);
+      ok = r.ok;
+      legacy = r.legacy;
     } else {
       // Same scrypt cost as a real check, so the timing does not
       // reveal whether the user name exists.
@@ -1018,6 +1123,9 @@ class CloudServer {
       res.end(JSON.stringify({ error: 'Wrong user name or password.' }));
       return null;
     }
+    // Legacy-N hash verified: re-hash at the current N and persist
+    // before caching, so the cached entry carries the new passHash.
+    if (legacy) this._migrateUserHash(user, password);
     // Remember this verified credential so repeat requests skip
     // scrypt. The key is a hash of the presented token, never the
     // password; the live passHash is re-checked on every hit.
@@ -1475,4 +1583,4 @@ class CloudServer {
   }
 }
 
-module.exports = { CloudServer, defaultServerConfig, ensureCert, certSans, certCoversHost, certNeedsRegen, fingerprintOfCertPem, hashPassword, verifyPassword, lanIPs, detectPublicIP, MAX_UPLOAD_BYTES };
+module.exports = { CloudServer, defaultServerConfig, ensureCert, certSans, certCoversHost, certNeedsRegen, fingerprintOfCertPem, hashPassword, verifyPassword, verifyPasswordDetailed, lanIPs, detectPublicIP, MAX_UPLOAD_BYTES };

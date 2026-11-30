@@ -361,21 +361,62 @@ async function openMediaInPlayer(url, ext) {
 // seed both kinds, under every target form WinINET and the WebClient
 // redirector may look up: the URL, the DAV root URL, and the bare
 // host forms, as generic and as domain credentials.
-function credentialTargetsFor(host, port) {
+//
+// Six-decisions #1 (per-user WinINET credentials): Credential
+// Manager holds ONE credential per target name — a second Cloud user
+// connecting to the same server used to overwrite the first user's
+// entry under every shared target above, so the first user's saved
+// login silently became the second user's. The targets are therefore
+// per-(host, username) whenever the user is known: the user is
+// embedded in each target name (userinfo position for the URL forms,
+// `user@host` for the bare-host / domain forms, `user@host@SSL@port`
+// for the UNC form), so each user's entries live under distinct
+// target names and no seed ever touches another user's entry. With
+// no user (the old 2-argument call) the legacy shared targets are
+// returned unchanged, so existing callers and tests that never knew
+// a user keep the old shape.
+function encodeCredentialUser(user) {
+  const u = String(user || '').trim();
+  if (!u) return '';
+  // Cloud user names are free-form (no charset rule on the server),
+  // so percent-encode anything that would blur the boundary between
+  // the user part and the host part of a target (`@`, `:`, `/`, `\`,
+  // spaces). Plain names pass through untouched: 'mohamed' stays
+  // 'mohamed', so the stored targets stay readable in Credential
+  // Manager. The `/user:` argument still carries the exact name.
+  return encodeURIComponent(u);
+}
+
+function credentialTargetsFor(host, port, user) {
   const h = String(host);
   const p = String(port);
   const base = 'https://' + h + ':' + p;
+  const eu = encodeCredentialUser(user);
+  if (!eu) {
+    return [
+      { kind: 'generic', name: base },
+      { kind: 'generic', name: base + '/dav' },
+      // The UNC form the redirector reports (\\host@SSL@port\DavWWWRoot\dav):
+      // Office/a redirector re-auth can look the login up under this
+      // target instead of the URL one, so seed it too (2026-11-28).
+      { kind: 'generic', name: '\\\\' + h + '@SSL@' + p + '\\DavWWWRoot\\dav' },
+      { kind: 'generic', name: h },
+      { kind: 'generic', name: h + ':' + p },
+      { kind: 'add', name: h },
+      { kind: 'add', name: h + ':' + p },
+    ];
+  }
+  const userBase = 'https://' + eu + '@' + h + ':' + p;
   return [
-    { kind: 'generic', name: base },
-    { kind: 'generic', name: base + '/dav' },
-    // The UNC form the redirector reports (\\host@SSL@port\DavWWWRoot\dav):
-    // Office/a redirector re-auth can look the login up under this
-    // target instead of the URL one, so seed it too (2026-11-28).
-    { kind: 'generic', name: '\\\\' + h + '@SSL@' + p + '\\DavWWWRoot\\dav' },
-    { kind: 'generic', name: h },
-    { kind: 'generic', name: h + ':' + p },
-    { kind: 'add', name: h },
-    { kind: 'add', name: h + ':' + p },
+    { kind: 'generic', name: userBase },
+    { kind: 'generic', name: userBase + '/dav' },
+    // Same UNC form, with the user in front of the host so a second
+    // user mapping the same server gets a distinct entry.
+    { kind: 'generic', name: '\\\\' + eu + '@' + h + '@SSL@' + p + '\\DavWWWRoot\\dav' },
+    { kind: 'generic', name: eu + '@' + h },
+    { kind: 'generic', name: eu + '@' + h + ':' + p },
+    { kind: 'add', name: eu + '@' + h },
+    { kind: 'add', name: eu + '@' + h + ':' + p },
   ];
 }
 
@@ -384,10 +425,17 @@ function credentialTargetsFor(host, port) {
 // open the WebDAV URL. Best-effort per target (a failure on one must
 // not block the rest); the caller logs the summary. Passwords are
 // passed as argv elements (never through a shell) and never logged.
+// Per-user targets (six-decisions #1): the targets are keyed by
+// (host, user), so seeding one user never overwrites another user's
+// entry for the same server. This is the ONLY writer of these
+// credentials — every seeding path in main.js (connect-time seed,
+// Map seed, reconnect seed, Office open, media open, and the
+// verify-password seed) funnels through here, so all of them are
+// per-user with no further change.
 async function seedCredentials(host, port, user, password) {
   if (!isWindows()) return { success: false, error: 'Windows only.' };
   if (!host || !port || !user || !password) return { success: false, error: 'Missing credentials.' };
-  const targets = credentialTargetsFor(host, port);
+  const targets = credentialTargetsFor(host, port, user);
   const failed = [];
   let ok = 0;
   for (const t of targets) {

@@ -888,6 +888,11 @@ function createNatService(deps) {
       running: state.running,
       mode: state.mode,
       mappings: state.config ? state.config.mappings.length : 0,
+      /* The other gateway's tunnel address while running — main.js
+         needs it at stop time to tell that gateway to stop too
+         (different-subnet configs are ephemeral and never saved,
+         so the saved config cannot supply it). */
+      remoteTunnelIp: state.config ? state.config.remoteTunnelIp : null,
       interfaceName: state.interfaceName,
       helperPid: state.helperPid,
       startedAt: state.startedAt,

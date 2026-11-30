@@ -303,6 +303,11 @@ function getCloudServer() {
       config: getCloudConfig(),
       onConfigChange: () => saveCloudConfig(),
       log: (level, message) => appendAppLog(level, message),
+      // The WireGuard server tunnel address (wireguard.json
+      // server.address, default 10.0.0.1): the Cloud server binds to
+      // it — and only it — in WireGuard mode. Read live at start
+      // time so a WireGuard address change is picked up on restart.
+      tunnelAddress: () => { try { return getWgConfig().server.address; } catch (e) { return null; } },
     });
   }
   return cloudServer;
@@ -2955,8 +2960,10 @@ ipcMain.handle('cloud-server-save', async (event, opts) => {
   const wasRunning = getCloudServer().isRunning();
   const portChanged = cfg.server.port !== port;
   const accessMode = cloudAccessMode(opts && opts.accessMode);
+  const modeChanged = cloudAccessMode(cfg.server.accessMode) !== accessMode;
   // DDNS hostname (round 2 #9): recorded for clients — the server
-  // itself listens on 0.0.0.0 and never consumes it. Also feeds the
+  // itself listens on 0.0.0.0 in normal mode (the tunnel address in
+  // WireGuard mode) and never consumes it. Also feeds the
   // certificate SANs (round 2 #12).
   const ddnsHostname = String((opts && opts.ddnsHostname) || '').trim().slice(0, 253);
   // A DDNS change feeds the cert SANs, so a running server must
@@ -2973,7 +2980,7 @@ ipcMain.handle('cloud-server-save', async (event, opts) => {
   // certificate covers it — same as a DDNS change.
   const tsChanged = await refreshServerTailscaleHostname();
   try {
-    if (wasRunning && (portChanged || ddnsChanged || tsChanged)) {
+    if (wasRunning && (portChanged || ddnsChanged || tsChanged || modeChanged)) {
       await getCloudServer().stop();
       if (cfg.server.enabled) await getCloudServer().start();
     } else if (cfg.server.enabled && !wasRunning) {
@@ -3852,6 +3859,19 @@ ipcMain.handle('cloud-mapdrive-open-mapped', async (event, serverId, relPath) =>
     if (!m) return { success: false, error: 'not-mapped' };
     const joined = cloudMapDrive.mappedPathFor(m.letter, relPath);
     if (!joined.success) return { success: false, error: joined.error };
+    // Six-decisions #2: a mapped-drive open skipped the open-time
+    // credential seed the direct (Office/media) opens do, so a stale
+    // stored login made the redirector answer 401/429 and the exists
+    // check below reported "File not found". Seed first, best-effort,
+    // before anything touches the drive — the same call as
+    // cloud-media-open / cloud-office-open, so a fresh password from
+    // the live session replaces the stale stored one and the open
+    // proceeds. A failure never blocks the open.
+    try {
+      const cfg = getCloudConfig();
+      const rec = (cfg.clients || []).find((c) => c.id === serverId);
+      if (rec) await seedCloudCredentialsForOpen(serverId, rec);
+    } catch (e) {}
     const st = await cloudMapDrive.getDriveStatus(m.letter);
     if (!st.success || !st.mapped) return { success: false, error: 'not-mapped' };
     if (st.remote && !cloudMapDrive.remoteMatchesDav(st.remote, m.host, m.port)) return { success: false, error: 'not-mapped' };
@@ -4751,12 +4771,14 @@ ipcMain.handle('wg-open-download', async () => {
 // validated and saved; with no config, the stored one is used.
 // On non-Windows the service validates the config and then fails
 // cleanly with "Windows only" — it never pretends to run.
-/* ---------- WireGuard control channel (remote NAT start) ----------
+/* ---------- WireGuard control channel (remote NAT start/stop) ----------
    The two gateways talk over the tunnel (wg-control.js): when the
    user presses Start NAT on one gateway, the other gateway's NAT
-   service starts by itself. The listener binds to the local tunnel
-   address only and starts when the tunnel comes up, stops when it
-   goes down. Best-effort: a bind failure never breaks the tunnel. */
+   service starts by itself, and when the user presses Stop NAT,
+   the other gateway's NAT service stops too. The listener binds to
+   the local tunnel address only and starts when the tunnel comes
+   up, stops when it goes down. Best-effort: a bind failure never
+   breaks the tunnel. */
 const wgControlServer = wgControl.createControlServer({ logger: (m) => console.error('[Main] ' + m) });
 async function wgOwnTunnelIp() {
   try {
@@ -4786,6 +4808,7 @@ async function refreshWgControl() {
       tunnelSubnet: wireguard.tunnelSubnetFor(tunnelIp),
       peerTunnelIps: (c.server.peers || []).map((p) => p.tunnelIp).filter(Boolean),
       handleNatStart: handleRemoteNatStart,
+      handleNatStop: handleRemoteNatStop,
     });
     if (r && !r.success && !r.alreadyRunning) console.error('[Main] WireGuard control channel: ' + r.error);
   } catch (e) { /* best-effort: the tunnel still works without it */ }
@@ -4861,6 +4884,22 @@ async function handleRemoteNatStart(command) {
     saveWgConfig();
     return { ok: true, farVirtIp, remoteLanSubnet: own.subnet, remoteLanIp: own.address, mode };
   } catch (e) { return { ok: false, error: e && e.message ? e.message : 'Remote NAT start failed.' }; }
+}
+/* The other gateway asked this machine to stop its NAT service
+   (the mirror of handleRemoteNatStart, over the same control
+   channel). Idempotent: an already-stopped service answers
+   "already stopped" instead of failing. No Windows gate here —
+   a service that is not running stops trivially on any platform,
+   and a running service only exists after a Windows start. */
+async function handleRemoteNatStop(command) {
+  try {
+    if (!command || command.type !== 'nat-stop') return { ok: false, error: 'Unknown command.' };
+    const running = natGateway.natService.status();
+    if (!running.running) return { ok: true, alreadyStopped: true };
+    const r = await natGateway.natService.stop();
+    if (!r.success) return { ok: false, error: r.error || 'Could not stop the NAT service.' };
+    return { ok: true };
+  } catch (e) { return { ok: false, error: e && e.message ? e.message : 'Remote NAT stop failed.' }; }
 }
 /* The peer-route wiring for the NAT service (AllowedIPs): the remote
    gateway peer's routes are extended while the service runs and put
@@ -5035,7 +5074,37 @@ ipcMain.handle('wg-nat-start', async (event, opts) => {
 ipcMain.handle('wg-nat-stop', async () => {
   // Entry gate (Problem 5): no saved state before the master password.
   if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
-  try { return await natGateway.natService.stop(); }
+  try {
+    /* Stop the other gateway too — the mirror of wg-nat-start,
+       which starts it. The peer address comes from the running
+       service first (different-subnet configs are ephemeral and
+       never saved) and falls back to the saved config, so a
+       remote side left running by an earlier stop still gets
+       told even when this side is already stopped. Remote first,
+       like the start: if the other gateway cannot be reached the
+       failure is logged and the local stop still goes ahead —
+       a remote error must never fail, or delay past its
+       timeouts, the local stop. */
+    const c = getWgConfig();
+    const st = natGateway.natService.status();
+    const peerTunnelIp = (st && st.remoteTunnelIp) || (c.nat && c.nat.remoteTunnelIp) || null;
+    let remoteStopped = false;
+    let remoteNote = '';
+    let remoteError = '';
+    if (peerTunnelIp) {
+      let ack = null;
+      try { ack = await wgControl.sendRemoteNatStop(peerTunnelIp); } catch (e) { ack = { ok: false, error: e && e.message ? e.message : 'Could not reach the other gateway.' }; }
+      if (ack && ack.ok) {
+        remoteStopped = true;
+        remoteNote = ack.alreadyStopped ? 'The other gateway was already stopped.' : 'The other gateway stopped its NAT service too.';
+      } else {
+        remoteError = (ack && ack.error) || 'no answer';
+        console.error('[Main] WireGuard control channel: could not stop the NAT service on the other gateway at ' + peerTunnelIp + ' (' + remoteError + ') — stopping the local NAT service anyway.');
+      }
+    }
+    const r = await natGateway.natService.stop();
+    return Object.assign({}, r, { remoteStopped, remoteNote, remoteError });
+  }
   catch (e) { return { success: false, error: e && e.message ? e.message : 'Could not stop the NAT service.' }; }
 });
 ipcMain.handle('wg-nat-status', async () => {
