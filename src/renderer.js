@@ -4819,8 +4819,8 @@
           onGateOpened();
           if (pend) { try { pend(); } catch (e) {} }
         }
-        else { $('vaultUnlockError').classList.add('show'); }
-      } catch (e) { $('vaultUnlockError').classList.add('show'); }
+        else { var ue = $('vaultUnlockError'); if (ue) { ue.textContent = (r && r.error) || 'Wrong master password.'; ue.classList.add('show'); } }
+      } catch (e) { var ue2 = $('vaultUnlockError'); if (ue2) { ue2.textContent = 'Wrong master password.'; ue2.classList.add('show'); } }
     });
     var vus = $('vaultUnlockSkip');
     // Entry gate: Skip leaves the program BLANK (nothing loaded,

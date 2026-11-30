@@ -70,7 +70,8 @@
  * PowerShell helper script to %TEMP% and starts it (directly when
  * elevated, via a RunAs launcher when not). The helper creates the
  * shadow copy, writes an info JSON file { ok, shadowId,
- * deviceObject }, then WAITS — polling for a "done" file or for the
+ * deviceObject, tag } — tag is the run's 128-bit token, echoed so
+ * the Node side accepts only its own helper's file — then WAITS —
  * parent process to disappear — and deletes the shadow copy before
  * it exits. The Node side polls for the info file (up to 120 s, so
  * the user has time to answer the UAC prompt), maps live paths to
@@ -131,10 +132,12 @@ function qPs(s) {
 // The helper script: create the shadow copy, publish the info file,
 // wait for the done file (or the parent process to die, or the cap),
 // delete the shadow copy, publish the deleted marker. Written to
-// %TEMP% fresh for every snapshot attempt (unique names).
+// %TEMP% fresh for every snapshot attempt (unique names). The info
+// JSON echoes the run's $Tag back so the Node side can tell its own
+// helper's file apart from a pre-placed forgery (see _waitForInfo).
 function helperScriptText() {
   return [
-    'param([string]$Volume, [string]$InfoPath, [string]$DonePath, [string]$DeletedPath, [int]$ParentPid, [int]$MaxWaitSeconds)',
+    'param([string]$Volume, [string]$InfoPath, [string]$DonePath, [string]$DeletedPath, [int]$ParentPid, [int]$MaxWaitSeconds, [string]$Tag)',
     '$ErrorActionPreference = "Stop"',
     'function Write-JsonFile($p, $o) { ($o | ConvertTo-Json -Compress) | Out-File -FilePath $p -Encoding utf8 }',
     'try {',
@@ -143,19 +146,19 @@ function helperScriptText() {
     '  if ($r.ReturnValue -ne 0) {',
     '    $msg = "Shadow copy creation failed (WMI return value " + $r.ReturnValue + ")."',
     '    if ($r.ReturnValue -eq 1) { $msg = "Access denied creating the shadow copy — administrator rights are required." }',
-    '    Write-JsonFile $InfoPath @{ ok = $false; returnValue = $r.ReturnValue; error = $msg }',
+    '    Write-JsonFile $InfoPath @{ ok = $false; returnValue = $r.ReturnValue; error = $msg; tag = $Tag }',
     '    exit 1',
     '  }',
     '  $id = [string]$r.ShadowID',
     '  $dev = (Get-WmiObject -Query "SELECT DeviceObject FROM Win32_ShadowCopy WHERE ID=\'$id\'").DeviceObject',
     '  if (-not $dev) {',
     '    try { $sc = Get-WmiObject -Query "SELECT * FROM Win32_ShadowCopy WHERE ID=\'$id\'"; if ($sc) { $null = $sc.Delete() } } catch {}',
-    '    Write-JsonFile $InfoPath @{ ok = $false; error = "Shadow copy created but its device path could not be read." }',
+    '    Write-JsonFile $InfoPath @{ ok = $false; error = "Shadow copy created but its device path could not be read."; tag = $Tag }',
     '    exit 1',
     '  }',
-    '  Write-JsonFile $InfoPath @{ ok = $true; shadowId = $id; deviceObject = [string]$dev; volume = $Volume }',
+    '  Write-JsonFile $InfoPath @{ ok = $true; shadowId = $id; deviceObject = [string]$dev; volume = $Volume; tag = $Tag }',
     '} catch {',
-    '  Write-JsonFile $InfoPath @{ ok = $false; error = $_.Exception.Message }',
+    '  Write-JsonFile $InfoPath @{ ok = $false; error = $_.Exception.Message; tag = $Tag }',
     '  exit 1',
     '}',
     '$deadline = (Get-Date).AddSeconds($MaxWaitSeconds)',
@@ -322,10 +325,15 @@ function createVssProvider(options) {
 
     _startHelper: async function (volume, direct) {
       const self = this;
-      const tag = 'techvision-vss-' + crypto.randomBytes(6).toString('hex');
+      // F7: 128-bit tag (32 hex chars). The tag names the temp files
+      // AND is echoed by the helper into the info JSON, where
+      // _waitForInfo verifies it — guessing it is 2^128, not 2^48.
+      const tagHex = crypto.randomBytes(16).toString('hex');
+      const tag = 'techvision-vss-' + tagHex;
       const dir = os.tmpdir();
       const entry = {
         volume: volume,
+        tag: tagHex,
         helperPath: path.join(dir, tag + '-helper.ps1'),
         launcherPath: null,
         infoPath: path.join(dir, tag + '-info.json'),
@@ -334,11 +342,12 @@ function createVssProvider(options) {
         child: null,
         shadowId: null,
       };
-      const helperArgs = [volume, entry.infoPath, entry.donePath, entry.deletedPath, String(process.pid), String(HELPER_MAX_WAIT_S)];
+      const helperArgs = [volume, entry.infoPath, entry.donePath, entry.deletedPath, String(process.pid), String(HELPER_MAX_WAIT_S), tagHex];
       try {
         fs.writeFileSync(entry.helperPath, helperScriptText(), 'utf8');
       } catch (e) {
         self.lastError = 'VSS could not write its helper script: ' + e.message;
+        self._cleanupStartFiles(entry);
         return null;
       }
       if (direct) {
@@ -350,6 +359,7 @@ function createVssProvider(options) {
           entry.child.on('error', function () {});
         } catch (e) {
           self.lastError = 'VSS could not start its helper: ' + e.message;
+          self._cleanupStartFiles(entry);
           return null;
         }
         return entry;
@@ -360,6 +370,7 @@ function createVssProvider(options) {
         fs.writeFileSync(entry.launcherPath, launcherScriptText(entry.helperPath, helperArgs), 'utf8');
       } catch (e) {
         self.lastError = 'VSS could not write its elevation script: ' + e.message;
+        self._cleanupStartFiles(entry);
         return null;
       }
       const code = await new Promise((resolve) => {
@@ -373,13 +384,28 @@ function createVssProvider(options) {
       if (code === 2) {
         self._declined = true;
         self.lastError = 'Administrator permission was not granted — locked files will be skipped.';
+        self._cleanupStartFiles(entry);
         return null;
       }
       if (code !== 0) {
         self.lastError = 'VSS could not start its elevated helper (launcher failed).';
+        self._cleanupStartFiles(entry);
         return null;
       }
       return entry;
+    },
+
+    // F6: best-effort removal of the helper/launcher scripts written
+    // by a _startHelper attempt that failed. The success path is
+    // untouched (releaseAll cleans files for live/pending entries).
+    // Never throws: cleanup must not mask the original failure.
+    // Covers the partial-write case too — a file may exist even
+    // though its writeFileSync threw.
+    _cleanupStartFiles: function (entry) {
+      if (!entry) return;
+      for (const f of [entry.helperPath, entry.launcherPath]) {
+        try { if (f && fs.existsSync(f)) fs.unlinkSync(f); } catch (e) {}
+      }
     },
 
     _waitForInfo: async function (entry) {
@@ -388,7 +414,17 @@ function createVssProvider(options) {
         try {
           if (fs.existsSync(entry.infoPath)) {
             const info = JSON.parse(fs.readFileSync(entry.infoPath, 'utf8'));
-            return info;
+            // F7: accept the info file ONLY when it echoes back this
+            // run's 128-bit tag. A pre-placed forgery (no tag, or a
+            // guessed/wrong tag) is ignored and polling continues —
+            // the real helper overwrites the file when it reports,
+            // so a forgery can only delay, never poison, the read.
+            // An entry without a tag accepts nothing (safe default).
+            if (info && entry.tag && info.tag === entry.tag) return info;
+            if (!entry._tagMismatchLogged) {
+              entry._tagMismatchLogged = true;
+              log('warn', 'VSS: ignoring an info file whose tag does not match this run — waiting for the helper to report.');
+            }
           }
         } catch (e) { /* half-written file: keep polling */ }
         // If our own direct child already exited without writing an

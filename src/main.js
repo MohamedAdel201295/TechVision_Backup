@@ -2234,6 +2234,8 @@ function dialogParentWindow(event) {
 }
 
 ipcMain.handle('dialog-showOpenDialog', async (event, options) => {
+  // Entry gate (Problem 5): no file picking before the master password.
+  if (!isGateOpen()) return { canceled: true, filePaths: [], error: 'GATE_LOCKED' };
   try {
     const result = await dialog.showOpenDialog(dialogParentWindow(event), options);
     return result;
@@ -2244,6 +2246,8 @@ ipcMain.handle('dialog-showOpenDialog', async (event, options) => {
 });
 
 ipcMain.handle('dialog-showSaveDialog', async (event, options) => {
+  // Entry gate (Problem 5): no file picking before the master password.
+  if (!isGateOpen()) return { canceled: true, filePath: '', error: 'GATE_LOCKED' };
   try {
     const result = await dialog.showSaveDialog(dialogParentWindow(event), options);
     return result;
@@ -2254,6 +2258,8 @@ ipcMain.handle('dialog-showSaveDialog', async (event, options) => {
 });
 
 ipcMain.handle('fs-readdir', async (event, dirPath) => {
+  // Entry gate (Problem 5): list handlers return blank [] while locked.
+  if (!isGateOpen()) return [];
   try {
     const items = fs.readdirSync(dirPath, { withFileTypes: true });
     return items.map(item => ({
@@ -2267,6 +2273,8 @@ ipcMain.handle('fs-readdir', async (event, dirPath) => {
 });
 
 ipcMain.handle('fs-stat', async (event, filePath) => {
+  // Entry gate (Problem 5): matches this handler's { error } failure shape.
+  if (!isGateOpen()) return { error: 'GATE_LOCKED' };
   try {
     const stats = fs.statSync(filePath);
     return {
@@ -2281,6 +2289,8 @@ ipcMain.handle('fs-stat', async (event, filePath) => {
 });
 
 ipcMain.handle('fs-mkdir', async (event, dirPath, recursive = true) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     fs.mkdirSync(dirPath, { recursive });
     return { success: true };
@@ -2290,6 +2300,8 @@ ipcMain.handle('fs-mkdir', async (event, dirPath, recursive = true) => {
 });
 
 ipcMain.handle('fs-read-file', async (event, filePath) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     const content = fs.readFileSync(filePath, 'utf-8');
     return { success: true, content };
@@ -2299,6 +2311,8 @@ ipcMain.handle('fs-read-file', async (event, filePath) => {
 });
 
 ipcMain.handle('fs-write-file', async (event, filePath, content) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     const dir = path.dirname(filePath);
     if (!fs.existsSync(dir)) {
@@ -2312,6 +2326,8 @@ ipcMain.handle('fs-write-file', async (event, filePath, content) => {
 });
 
 ipcMain.handle('fs-delete', async (event, filePath) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     if (fs.existsSync(filePath)) {
       fs.unlinkSync(filePath);
@@ -2324,11 +2340,16 @@ ipcMain.handle('fs-delete', async (event, filePath) => {
 });
 
 ipcMain.handle('fs-exists', async (event, filePath) => {
+  // Entry gate (Problem 5): fail closed — a locked vault reports
+  // "does not exist" rather than leaking whether a path is real.
+  if (!isGateOpen()) return { exists: false };
   return { exists: fs.existsSync(filePath) };
 });
 
 // Drive usage + open a path in Explorer (Dashboard storage card)
 ipcMain.handle('fs-drive-usage', async (event, targetPath) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     if (typeof targetPath !== 'string' || !targetPath) return { success: false, error: 'No path' };
     // Async on purpose (round 3): the sync statfs ran on the main
@@ -2348,6 +2369,8 @@ ipcMain.handle('fs-drive-usage', async (event, targetPath) => {
 });
 
 ipcMain.handle('fs-open-path', async (event, targetPath) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     if (typeof targetPath !== 'string' || !targetPath) return { success: false, error: 'No path' };
     var err = await require('electron').shell.openPath(targetPath);
@@ -2358,6 +2381,8 @@ ipcMain.handle('fs-open-path', async (event, targetPath) => {
 
 // ZIP operations
 ipcMain.handle('zip-get-info', async (event, zipPath) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   // This is handled by the restore engine's getZipInfo method
   const { RestoreEngine } = require('./restore.js');
   const engine = new RestoreEngine();
@@ -2729,6 +2754,7 @@ ipcMain.handle('vault-status', async () => {
 ipcMain.handle('vault-setup', async (event, masterPassword) => {
   try {
     vaultKey = vault.setupVault(app.getPath('userData'), masterPassword);
+    resetVaultUnlockFails(); // new vault: no stale lockout from the old one
     afterVaultUnlocked();
     await openGate(); // first run: the gate opens on empty state
     return { success: true };
@@ -2765,6 +2791,7 @@ ipcMain.handle('vault-reset', async (event, masterPassword) => {
     // its config file is wiped, or it keeps serving the old users.
     try { if (cloudServer) await getCloudServer().stop(); } catch (e) {}
     vaultKey = vault.resetVault(app.getPath('userData'), masterPassword);
+    resetVaultUnlockFails(); // new vault: no stale lockout from the old one
     // Wipe the saved state (never the new vault.json). Best-effort
     // per file; failures are logged, never hidden.
     try {
@@ -2793,13 +2820,53 @@ ipcMain.handle('vault-reset', async (event, masterPassword) => {
   } catch (e) { return { success: false, error: e.message }; }
 });
 
+/* Vault-unlock lockout (F4, 2026-11-30): the master password used to
+   be guessable without limit from the unlock prompt. Mirrors the
+   Cloud login lockout (cloud-server.js: MAX_LOGIN_FAILS = 5,
+   LOCKOUT_MS = 10 min): 5 consecutive wrong unlocks lock the prompt
+   for 10 minutes, and while locked even the CORRECT password is
+   refused. In-memory only, like the Cloud _lockInfo map — a restart
+   resets it. A successful unlock (or a vault setup / reset / password
+   change, which all replace the key) clears the counter, so a stale
+   lockout can never block a new vault's first unlock.
+   TEST ONLY: TV_VAULT_UNLOCK_LOCKOUT_MS overrides the window (ms,
+   >= 1000) so the expiry path can be exercised without waiting
+   10 real minutes. Production never sets it: the window is 10 min. */
+const VAULT_UNLOCK_MAX_FAILS = 5;
+const VAULT_UNLOCK_LOCKOUT_MS = (() => {
+  const v = parseInt(process.env.TV_VAULT_UNLOCK_LOCKOUT_MS || '', 10);
+  return Number.isFinite(v) && v >= 1000 ? v : 10 * 60 * 1000;
+})();
+let vaultUnlockFails = 0;
+let vaultUnlockLockedUntil = 0;
+function vaultUnlockLockoutMessage() {
+  return 'Too many wrong attempts \u2014 try again in 10 minutes.';
+}
+function resetVaultUnlockFails() { vaultUnlockFails = 0; vaultUnlockLockedUntil = 0; }
+
 ipcMain.handle('vault-unlock', async (event, masterPassword) => {
+  // Vault-unlock lockout (F4): 5 wrong guesses lock the prompt for
+  // 10 minutes — even the correct password is refused while locked.
+  if (Date.now() < vaultUnlockLockedUntil) return { success: false, error: vaultUnlockLockoutMessage() };
   try {
     vaultKey = vault.unlockVault(app.getPath('userData'), masterPassword);
+    resetVaultUnlockFails();
     afterVaultUnlocked();
     await openGate(); // correct key: everything saved loads and shows
     return { success: true };
-  } catch (e) { return { success: false, error: e.message }; }
+  } catch (e) {
+    // Only a wrong password counts toward the lockout — a missing or
+    // unreadable vault is not a guess, and the setup/reset/change
+    // paths clear the counter when the vault is replaced.
+    if (e && e.message === 'Wrong master password.') {
+      vaultUnlockFails += 1;
+      if (vaultUnlockFails >= VAULT_UNLOCK_MAX_FAILS) {
+        vaultUnlockLockedUntil = Date.now() + VAULT_UNLOCK_LOCKOUT_MS;
+        vaultUnlockFails = 0;
+      }
+    }
+    return { success: false, error: e.message };
+  }
 });
 /* Lock the vault and drop everything derived from the key. Shared by
    the vault-lock IPC (tests / Settings) and the tray-hide lock below:
@@ -5002,6 +5069,7 @@ ipcMain.handle('wg-install-amneziawg', async (event) => {
 ipcMain.handle('vault-change-password', async (event, oldPassword, newPassword) => {
   try {
     vaultKey = vault.changeMasterPassword(app.getPath('userData'), oldPassword, newPassword);
+    resetVaultUnlockFails(); // new key: failures against the old one no longer count
     // Change re-encrypts the vault with the new key: saved passwords
     // are KEPT (unlike the startup reset, which replaces the vault).
     // afterVaultUnlocked only migrates leftover plaintext now — there
