@@ -2380,15 +2380,19 @@ ipcMain.handle('fs-open-path', async (event, targetPath) => {
 });
 
 // ZIP operations
-ipcMain.handle('zip-get-info', async (event, zipPath) => {
+ipcMain.handle('zip-get-info', async (event, zipPath, password) => {
   // Entry gate (Problem 5): no saved state before the master password.
   if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
-  // This is handled by the restore engine's getZipInfo method
+  // This is handled by the restore engine's getZipInfo method.
+  // `password` is optional: the Restore view passes it after the
+  // user types the backup password, so a v3 .tvb (encrypted index)
+  // can reveal its entry names. Without it a v3 file reports no
+  // names (indexEncrypted: true) — never the names themselves.
   const { RestoreEngine } = require('./restore.js');
   const engine = new RestoreEngine();
   try {
-    const entries = await engine.getZipInfo(zipPath);
-    return { success: true, entries, layered: !!(entries && entries.layered) };
+    const entries = await engine.getZipInfo(zipPath, password);
+    return { success: true, entries, layered: !!(entries && entries.layered), indexEncrypted: !!(entries && entries.indexEncrypted) };
   } catch (e) {
     return { success: false, error: e.message };
   }

@@ -833,7 +833,7 @@ class RestoreEngine {
   /**
    * Get ZIP file info (streaming)
    */
-  async getZipInfo(zipPath) {
+  async getZipInfo(zipPath, password) {
     // Plain-copy backup folder: list its files instead of opening a ZIP.
     if (zipPath && fs.existsSync(zipPath) && fs.statSync(zipPath).isDirectory()) {
       const entries = [];
@@ -852,16 +852,29 @@ class RestoreEngine {
     // so the restore wizard knows when to ask for a password. A
     // corrupt/truncated .tvb throws here — a clear error, never a
     // silent fallback to yauzl (which cannot read a .tvb at all).
+    // Since v3 the index is encrypted: WITHOUT a password the
+    // inspector returns no entry names at all (entries: []) and
+    // indexEncrypted: true — the wizard then shows the password
+    // field and reveals the names only after the password verifies
+    // (it re-calls getZipInfo WITH the password). The layered flag
+    // lives in the header, so it is known even without a password
+    // and both password fields still appear up front for a layered
+    // backup. A WRONG password throws here (TVB_AUTH_FAILED) — the
+    // wizard treats that as "wrong password, no names", never as a
+    // readable backup.
     if (zipPath && /\.tvb$/i.test(zipPath) && fs.existsSync(zipPath) && !fs.statSync(zipPath).isDirectory()) {
-      const info = tvb.inspectTvb(zipPath);
+      const info = tvb.inspectTvb(zipPath, password);
       const entries = info.entries.map(function (e) {
         return { path: e.name.replace(/\//g, path.sep), size: e.size, isDir: false, encrypted: true };
       });
       // A layered .tvb's single entry is a whole ZIP, not a file —
       // the info card must not report "1 file" and the ZIP's size.
-      // Carried as a property on the array so the return shape (an
-      // array of entries) does not change for other callers.
+      // Carried as properties on the array so the return shape (an
+      // array of entries) does not change for other callers; the
+      // IPC handler forwards them as top-level fields (array
+      // properties do not survive structured clone).
       entries.layered = !!info.layered;
+      entries.indexEncrypted = !!info.indexEncrypted;
       return entries;
     }
     // Plain ZIP: yauzl lists the entries (no `encrypted` flag on

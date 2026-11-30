@@ -7,30 +7,53 @@
  *
  * Format (all integers little-endian, all offsets absolute):
  *   Header (28 bytes):
- *     magic 'TVB1' (4), version u16 = 2, flags u16 (bit 0 = encrypted,
+ *     magic 'TVB1' (4), version u16 = 3, flags u16 (bit 0 = encrypted,
  *     bit 1 = layered: the single entry is a whole ZIP — see below)
  *     salt (16 bytes, scrypt salt), reserved u32 = 0.
  *   Entries (data only, in the order they were written):
  *     ciphertext || GCM tag (16 bytes). Plaintext = the file's bytes,
  *     deflated first when the job compresses, stored raw otherwise.
- *   Index (after the last entry):
- *     entryCount u32, then one record per entry:
+ *   Index (after the last entry) — ENCRYPTED since version 3:
+ *     the plaintext index is entryCount u32, then one record per
+ *     entry:
  *       nameLen u16, name (UTF-8, '/' separators),
  *       originalSize u64, storedSize u64 (ciphertext + tag),
  *       dataOffset u64, mtimeMs u64, method u8 (0 = stored, 1 = deflate),
  *       iv (12 bytes), sha256 (32 bytes, of the ORIGINAL content).
- *   Trailer (48 bytes):
+ *     What is stored on disk is the ENCRYPTED index blob:
+ *       iv (12 bytes) || AES-256-GCM ciphertext || GCM tag (16 bytes).
+ *     The blob is encrypted under an index key derived from the
+ *     backup key with domain separation (see indexEncKey) — the
+ *     index key is NOT the content key, so entry ciphertext can
+ *     never be confused with index ciphertext. The blob is
+ *     HMAC-authenticated exactly like the v2 plaintext index (see
+ *     below), and the HMAC is verified BEFORE any decryption is
+ *     attempted, so a tampered blob is rejected without decrypting.
+ *   Trailer (48 bytes, unchanged from v2):
  *     indexOffset u64, indexLen u32, indexTag (32 bytes), magic 'TVBX' (4).
+ *     indexLen is the length of the stored index bytes — the
+ *     encrypted blob for v3, the plaintext index for v2.
+ *
+ * Version 3 encrypts the index: entry names are hidden without the
+ * password (a v2 file's names were readable, like a ZIP central
+ * directory). Version 2 files (plaintext index, both scrypt Ns)
+ * still restore — the reader tries the v3 encrypted-index format
+ * first when the header says 3, and falls back to the legacy
+ * plaintext index when it says 2. Version 1 files
+ * (unauthenticated index, 16-byte trailer) are rejected as
+ * unsupported — no old .tvb is silently trusted.
  *
  * Version 2 authenticates the index: indexTag is HMAC-SHA256 over
  * (indexOffset || indexLen || index bytes) under a domain-separated
  * key derived from the backup key, so renaming, removing, reordering
  * or altering any index entry is detected before any restore uses
- * it. Names stay readable without a password (like a ZIP central
- * directory); inspectTvb verifies the tag whenever a password is
- * given, and the restore paths always give it. Version 1 files
- * (unauthenticated index, 16-byte trailer) are rejected as
- * unsupported — no old .tvb is silently trusted.
+ * it. Version 3 keeps the same HMAC, computed over the ENCRYPTED
+ * blob instead of the plaintext index; the GCM tag inside the blob
+ * is a second authentication after decryption. inspectTvb verifies
+ * the tag whenever a password is given, and the restore paths
+ * always give it. Without a password a v3 file yields NO entry
+ * names at all (entries: []) — the Restore view shows them only
+ * after the password verifies (see restore-wizard.js).
  *
  * Layered backups (both passwords): when a job ALSO has a ZIP
  * password, the backup is a password-protected ZIP (WinZip AES)
@@ -76,7 +99,11 @@ const { Transform } = require('stream');
 
 const TVB_MAGIC = Buffer.from('TVB1', 'ascii');
 const TVB_TRAILER_MAGIC = Buffer.from('TVBX', 'ascii');
-const TVB_VERSION = 2;
+// Version 3 (current writer): the index is encrypted (see the doc
+// comment). Version 2 files have a plaintext index and still
+// restore; version 1 is rejected as unsupported.
+const TVB_VERSION = 3;
+const TVB_VERSION_PLAINTEXT_INDEX = 2;
 const TVB_FLAG_ENCRYPTED = 0x0001;
 const TVB_FLAG_LAYERED = 0x0002; // single entry is a whole ZIP (see the doc comment)
 const TVB_LAYERED_ENTRY = 'archive.zip'; // the inner ZIP's name inside a layered .tvb
@@ -102,13 +129,16 @@ function deriveTvbKey(password, salt, opts) {
 // N=32768; files made before the upgrade used N=16384 and are still
 // accepted. Returns { key, legacy } or null when neither N verifies
 // (wrong password or a tampered index — indistinguishable by design).
-function deriveTvbKeyForIndex(password, salt, indexOffset, indexLen, indexBuf, storedTag) {
+// `version` selects the MAC domain label: v3 authenticates the
+// encrypted blob, v2 the plaintext index — the two labels differ so
+// a tag for one format can never verify the other.
+function deriveTvbKeyForIndex(password, salt, indexOffset, indexLen, indexBuf, storedTag, version) {
   const key = deriveTvbKey(password, salt);
-  if (crypto.timingSafeEqual(indexTag(key, indexOffset, indexLen, indexBuf), storedTag)) {
+  if (crypto.timingSafeEqual(indexTag(key, indexOffset, indexLen, indexBuf, version), storedTag)) {
     return { key: key, legacy: false };
   }
   const legacyKey = deriveTvbKey(password, salt, TVB_SCRYPT_OPTS_LEGACY);
-  if (crypto.timingSafeEqual(indexTag(legacyKey, indexOffset, indexLen, indexBuf), storedTag)) {
+  if (crypto.timingSafeEqual(indexTag(legacyKey, indexOffset, indexLen, indexBuf, version), storedTag)) {
     return { key: legacyKey, legacy: true };
   }
   return null;
@@ -146,20 +176,57 @@ function cancelledError() {
   return e;
 }
 
-// Index authentication (v2): HMAC-SHA256 over (indexOffset ||
+// Index authentication (v2/v3): HMAC-SHA256 over (indexOffset ||
 // indexLen || index bytes) under a domain-separated key — the entry
-// cipher key must never double as the MAC key.
-function indexMacKey(key) {
-  return crypto.createHmac('sha256', key).update('tvb-index-auth-v2').digest();
+// cipher key must never double as the MAC key. The label is
+// versioned: v3 authenticates the encrypted blob, v2 the plaintext
+// index, and a tag minted for one can never verify the other.
+function indexMacKey(key, version) {
+  return crypto.createHmac('sha256', key).update(version === TVB_VERSION ? 'tvb-index-auth-v3' : 'tvb-index-auth-v2').digest();
 }
-function indexTag(key, indexOffset, indexLen, indexBuf) {
-  const h = crypto.createHmac('sha256', indexMacKey(key));
+function indexTag(key, indexOffset, indexLen, indexBuf, version) {
+  const h = crypto.createHmac('sha256', indexMacKey(key, version));
   const head = Buffer.alloc(12);
   head.writeBigUInt64LE(BigInt(indexOffset), 0);
   head.writeUInt32LE(indexLen, 8);
   h.update(head);
   h.update(indexBuf);
   return h.digest();
+}
+
+// Index encryption (v3 only): the index key is domain-separated
+// from the content key — HMAC-SHA256 over the backup key with a
+// label that is used nowhere else — so the index key differs from
+// every file-content key even though both come from the same
+// password and salt. The blob layout is iv (12) || ciphertext ||
+// GCM tag (16); the IV rides inside the blob, so the trailer layout
+// (indexOffset/indexLen/tag/magic) does not change.
+function indexEncKey(key) {
+  return crypto.createHmac('sha256', key).update('tvb-index-enc-v3').digest();
+}
+function encryptIndexBlob(key, plainIndex) {
+  const iv = crypto.randomBytes(TVB_IV_LEN);
+  const cipher = crypto.createCipheriv('aes-256-gcm', indexEncKey(key), iv);
+  const ciphertext = Buffer.concat([cipher.update(plainIndex), cipher.final()]);
+  return Buffer.concat([iv, ciphertext, cipher.getAuthTag()]);
+}
+function decryptIndexBlob(key, blob) {
+  if (!Buffer.isBuffer(blob) || blob.length < TVB_IV_LEN + TVB_TAG_LEN + 4) {
+    throw authError('Wrong password or the backup file is damaged.');
+  }
+  const iv = blob.subarray(0, TVB_IV_LEN);
+  const tag = blob.subarray(blob.length - TVB_TAG_LEN);
+  const ciphertext = blob.subarray(TVB_IV_LEN, blob.length - TVB_TAG_LEN);
+  try {
+    const decipher = crypto.createDecipheriv('aes-256-gcm', indexEncKey(key), iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  } catch (e) {
+    // GCM tag failure: the blob was tampered with after the HMAC
+    // was computed, or the key is wrong. Same message as a wrong
+    // password — the two cannot be told apart by design.
+    throw authError('Wrong password or the backup file is damaged.');
+  }
 }
 
 /**
@@ -396,10 +463,15 @@ class TvbWriter {
     if (this._outputError) throw outputFailed(this._outputError);
     await this._writeHeader();
     const indexOffset = this.position;
-    const index = buildIndexBuffer(this.entries);
-    // Authenticate the whole index before it is written: a later
-    // rename/remove/reorder of any entry must fail verification.
-    const tag = indexTag(this.key, indexOffset, index.length, index);
+    const plainIndex = buildIndexBuffer(this.entries);
+    // v3: encrypt the index so entry names are hidden without the
+    // password, then authenticate the ENCRYPTED blob before it is
+    // written: a later rename/remove/reorder of any entry — or any
+    // flipped blob byte — must fail verification before the index
+    // is decrypted or trusted. The trailer still carries
+    // indexLen = the stored (encrypted) blob length.
+    const index = encryptIndexBlob(this.key, plainIndex);
+    const tag = indexTag(this.key, indexOffset, index.length, index, TVB_VERSION);
     await this._write(index);
     const trailer = Buffer.alloc(TVB_TRAILER_SIZE);
     trailer.writeBigUInt64LE(BigInt(indexOffset), 0);
@@ -474,23 +546,67 @@ function buildIndexBuffer(entries) {
 }
 
 /**
- * Read a .tvb file's header + index. No password needed (names and
- * sizes are metadata, like a ZIP central directory); the CONTENT is
- * what is encrypted. Throws on a file that is not a .tvb, an
+ * Parse a PLAINTEXT index buffer into entries. Shared by the v2
+ * (plaintext index on disk) and v3 (index decrypted from the blob)
+ * paths — both validate ranges the same way, so a parsed index can
+ * never point an entry outside the data area.
+ */
+function parseIndexBuffer(indexBuf, indexOffset) {
+  let off = 0;
+  const count = indexBuf.readUInt32LE(off); off += 4;
+  const entries = [];
+  for (let i = 0; i < count; i++) {
+    if (off + 2 > indexBuf.length) throw new Error('Backup file is corrupt or truncated (bad index).');
+    const nameLen = indexBuf.readUInt16LE(off); off += 2;
+    if (off + nameLen + 8 + 8 + 8 + 8 + 1 + TVB_IV_LEN + TVB_SHA_LEN > indexBuf.length) {
+      throw new Error('Backup file is corrupt or truncated (bad index).');
+    }
+    const name = indexBuf.subarray(off, off + nameLen).toString('utf8'); off += nameLen;
+    const originalSize = Number(indexBuf.readBigUInt64LE(off)); off += 8;
+    const storedSize = Number(indexBuf.readBigUInt64LE(off)); off += 8;
+    const dataOffset = Number(indexBuf.readBigUInt64LE(off)); off += 8;
+    const mtimeMs = Number(indexBuf.readBigUInt64LE(off)); off += 8;
+    const method = indexBuf[off]; off += 1;
+    const iv = Buffer.from(indexBuf.subarray(off, off + TVB_IV_LEN)); off += TVB_IV_LEN;
+    const sha256 = Buffer.from(indexBuf.subarray(off, off + TVB_SHA_LEN)).toString('hex'); off += TVB_SHA_LEN;
+    if (method !== 0 && method !== 1) throw new Error('Backup file is corrupt or truncated (bad entry).');
+    if (storedSize < TVB_TAG_LEN || dataOffset < TVB_HEADER_SIZE || dataOffset + storedSize > indexOffset) {
+      throw new Error('Backup file is corrupt or truncated (entry out of range).');
+    }
+    entries.push({ name: name, size: originalSize, storedSize: storedSize, dataOffset: dataOffset, mtimeMs: mtimeMs, method: method, iv: iv, sha256: sha256 });
+  }
+  if (off !== indexBuf.length) throw new Error('Backup file is corrupt or truncated (bad index).');
+  return entries;
+}
+
+/**
+ * Read a .tvb file's header + index.
+ *
+ * Version 3 (current): the index is ENCRYPTED, so without a
+ * password NO entry names are returned at all (entries: [],
+ * indexEncrypted: true) — names appear only after the password
+ * verifies and the index decrypts. With a password, the index tag
+ * is verified FIRST (over the encrypted blob), and only then is
+ * the blob decrypted: a renamed, removed, reordered or otherwise
+ * altered index entry is rejected here, before any restore trusts
+ * it. A wrong password and a tampered index fail the same way
+ * ("Wrong password or the backup file is damaged") — the two
+ * cannot be told apart by design, and neither reveals which it was.
+ *
+ * Version 2 (legacy): the index is plaintext, so names are listed
+ * without a password exactly as before (display-only — the restore
+ * paths always pass a password, so unverified entries are never
+ * used to write files). With a password the v2 tag is verified the
+ * same way as before. Throws on a file that is not a .tvb, an
  * unsupported version, or a corrupt/truncated index — never with
  * "wrong password".
- * With a password, the index tag is verified FIRST: a renamed,
- * removed, reordered or otherwise altered index entry is rejected
- * here, before any restore trusts it. A wrong password and a
- * tampered index fail the same way ("Wrong password or the backup
- * file is damaged") — the two cannot be told apart by design, and
- * neither reveals which it was.
- * Returns { encrypted: true, version, salt, entries, indexVerified }
- * where each entry is { name, size, storedSize, dataOffset, mtimeMs,
- * method, iv (Buffer), sha256 (hex) }. When a password is given the
- * verified derived key is returned as `key` (new N=32768, or the
- * legacy N=16384 for files made before the upgrade) so callers never
- * re-derive with the wrong N.
+ * Returns { encrypted: true, version, salt, entries, indexVerified,
+ * indexEncrypted, key, layered } where each entry is { name, size,
+ * storedSize, dataOffset, mtimeMs, method, iv (Buffer), sha256
+ * (hex) }. When a password is given the verified derived key is
+ * returned as `key` (new N=32768, or the legacy N=16384 for files
+ * made before the upgrade) so callers never re-derive with the
+ * wrong N.
  */
 function inspectTvb(filePath, password) {
   const fd = fs.openSync(filePath, 'r');
@@ -505,7 +621,7 @@ function inspectTvb(filePath, password) {
       throw new Error('Not a TechVision backup file (bad header).');
     }
     const version = header.readUInt16LE(4);
-    if (version !== TVB_VERSION) {
+    if (version !== TVB_VERSION && version !== TVB_VERSION_PLAINTEXT_INDEX) {
       throw new Error('Unsupported TechVision backup version: ' + version + '.');
     }
     const flags = header.readUInt16LE(6);
@@ -525,45 +641,40 @@ function inspectTvb(filePath, password) {
     }
     const indexBuf = Buffer.alloc(indexLen);
     readFully(fd, indexBuf, indexLen, indexOffset);
+    const indexEncrypted = version === TVB_VERSION;
+    const layered = (flags & TVB_FLAG_LAYERED) !== 0;
+    // v3 without a password: the index cannot be read at all, so
+    // there is nothing to list — no names, no sizes, no entry
+    // count. The layered flag lives in the header (not the index),
+    // so it is still reported: the Restore view needs it to show
+    // both password fields up front.
+    if (indexEncrypted && !password) {
+      return { encrypted: true, version: version, salt: salt, entries: [], indexVerified: false, indexEncrypted: true, key: null, layered: layered };
+    }
     let verifiedKey = null;
+    let plainIndex = indexBuf;
     if (password) {
-      // The tag covers the complete index (and its position/length):
-      // any rename, removal, reorder or altered field fails here.
-      // Without a password the index is display-only — the restore
-      // paths always pass one, so unverified entries are never used
-      // to write files. New files verify at N=32768; files made
-      // before the upgrade verify at the legacy N=16384.
+      // The tag covers the complete stored index bytes (and their
+      // position/length): any rename, removal, reorder or altered
+      // field fails here. For v3 the stored bytes are the encrypted
+      // blob — the tag is verified BEFORE any decryption is
+      // attempted, and the GCM tag inside the blob is a second
+      // check after decryption. Without a password a v2 index is
+      // display-only — the restore paths always pass one, so
+      // unverified entries are never used to write files. New
+      // files verify at N=32768; files made before the upgrade
+      // verify at the legacy N=16384.
       const stored = Buffer.from(trailer.subarray(12, 12 + TVB_INDEX_TAG_LEN));
-      const found = deriveTvbKeyForIndex(password, salt, indexOffset, indexLen, indexBuf, stored);
+      const found = deriveTvbKeyForIndex(password, salt, indexOffset, indexLen, indexBuf, stored, version);
       if (!found) {
         throw authError('Wrong password or the backup file is damaged.');
       }
       verifiedKey = found.key;
-    }
-    let off = 0;
-    const count = indexBuf.readUInt32LE(off); off += 4;
-    const entries = [];
-    for (let i = 0; i < count; i++) {
-      if (off + 2 > indexBuf.length) throw new Error('Backup file is corrupt or truncated (bad index).');
-      const nameLen = indexBuf.readUInt16LE(off); off += 2;
-      if (off + nameLen + 8 + 8 + 8 + 8 + 1 + TVB_IV_LEN + TVB_SHA_LEN > indexBuf.length) {
-        throw new Error('Backup file is corrupt or truncated (bad index).');
+      if (indexEncrypted) {
+        plainIndex = decryptIndexBlob(verifiedKey, indexBuf);
       }
-      const name = indexBuf.subarray(off, off + nameLen).toString('utf8'); off += nameLen;
-      const originalSize = Number(indexBuf.readBigUInt64LE(off)); off += 8;
-      const storedSize = Number(indexBuf.readBigUInt64LE(off)); off += 8;
-      const dataOffset = Number(indexBuf.readBigUInt64LE(off)); off += 8;
-      const mtimeMs = Number(indexBuf.readBigUInt64LE(off)); off += 8;
-      const method = indexBuf[off]; off += 1;
-      const iv = Buffer.from(indexBuf.subarray(off, off + TVB_IV_LEN)); off += TVB_IV_LEN;
-      const sha256 = Buffer.from(indexBuf.subarray(off, off + TVB_SHA_LEN)).toString('hex'); off += TVB_SHA_LEN;
-      if (method !== 0 && method !== 1) throw new Error('Backup file is corrupt or truncated (bad entry).');
-      if (storedSize < TVB_TAG_LEN || dataOffset < TVB_HEADER_SIZE || dataOffset + storedSize > indexOffset) {
-        throw new Error('Backup file is corrupt or truncated (entry out of range).');
-      }
-      entries.push({ name: name, size: originalSize, storedSize: storedSize, dataOffset: dataOffset, mtimeMs: mtimeMs, method: method, iv: iv, sha256: sha256 });
     }
-    if (off !== indexBuf.length) throw new Error('Backup file is corrupt or truncated (bad index).');
+    const entries = parseIndexBuffer(plainIndex, indexOffset);
     // A layered .tvb's single entry is a whole ZIP, not a file —
     // the restore needs to know before it treats archive.zip as a
     // file to extract. The flag is part of the header (not the
@@ -573,7 +684,7 @@ function inspectTvb(filePath, password) {
     // archive.zip, still decryptable with the same password), and
     // with the flag set on a per-file .tvb the restore fails
     // cleanly because the entry is not a ZIP.
-    return { encrypted: true, version: version, salt: salt, entries: entries, indexVerified: !!password, key: verifiedKey, layered: (flags & TVB_FLAG_LAYERED) !== 0 };
+    return { encrypted: true, version: version, salt: salt, entries: entries, indexVerified: !!password, indexEncrypted: indexEncrypted, key: verifiedKey, layered: layered };
   } finally {
     fs.closeSync(fd);
   }

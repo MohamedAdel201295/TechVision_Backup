@@ -28,7 +28,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     writeFile: (filePath, content) => ipcRenderer.invoke('fs-write-file', filePath, content),
     deleteFile: (filePath) => ipcRenderer.invoke('fs-delete', filePath),
     fileExists: (filePath) => ipcRenderer.invoke('fs-exists', filePath),
-    getZipInfo: (zipPath) => ipcRenderer.invoke('zip-get-info', zipPath),
+    getZipInfo: (zipPath, password) => ipcRenderer.invoke('zip-get-info', zipPath, password),
     getDriveUsage: (targetPath) => ipcRenderer.invoke('fs-drive-usage', targetPath),
     openPath: (targetPath) => ipcRenderer.invoke('fs-open-path', targetPath),
     getAppLog: () => ipcRenderer.invoke('logs-get'),

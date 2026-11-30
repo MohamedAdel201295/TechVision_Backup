@@ -1110,13 +1110,50 @@ class CloudServer {
     return lines.join('\n');
   }
 
+  // Parse a Range header into satisfiable byte ranges for a file of
+  // `size` bytes. Returns null when there is no usable Range header
+  // (absent, not a `bytes=` range, or a syntactically bad part) — the
+  // caller then serves the whole file, exactly as before. Returns
+  // { unsatisfiable: true } when the header parses but NO range is
+  // satisfiable — the caller answers 416, exactly as a single bad
+  // range did before. Otherwise returns { ranges: [{start,end}] }
+  // with unsatisfiable parts dropped and the rest clamped to the
+  // file, per RFC 7233 (overlapping ranges are allowed and returned
+  // as separate parts).
+  _parseByteRanges(header, size) {
+    if (!header) return null;
+    const m = /^bytes=(.+)$/.exec(String(header).trim());
+    if (!m) return null;
+    const ranges = [];
+    for (const rawPart of m[1].split(',')) {
+      const part = rawPart.trim();
+      const rm = /^(\d*)-(\d*)$/.exec(part);
+      if (!rm) return null;
+      let start, end;
+      if (rm[1] === '' && rm[2] !== '') {
+        const suffix = parseInt(rm[2], 10);
+        if (isNaN(suffix)) return null;
+        start = Math.max(0, size - suffix);
+        end = size - 1;
+      } else {
+        start = parseInt(rm[1] || '0', 10);
+        end = rm[2] !== '' ? Math.min(parseInt(rm[2], 10), size - 1) : size - 1;
+      }
+      if (isNaN(start) || isNaN(end)) return null;
+      if (start >= size || end < start) continue; // unsatisfiable part: drop it
+      ranges.push({ start, end });
+    }
+    if (!ranges.length) return { unsatisfiable: true };
+    return { ranges };
+  }
+
   async _handleDav(req, res, ip, pathname) {
     // OPTIONS needs no auth: the redirector sends it first, without
     // credentials, to discover the server.
     if (req.method === 'OPTIONS') {
       res.writeHead(200, {
         DAV: '1, 2',
-        Allow: 'OPTIONS, PROPFIND, GET, PUT, MKCOL, DELETE, MOVE, COPY, LOCK, UNLOCK',
+        Allow: 'OPTIONS, PROPFIND, GET, HEAD, PUT, MKCOL, DELETE, MOVE, COPY, LOCK, UNLOCK',
         'MS-Author-Via': 'DAV',
         'Content-Length': '0',
       });
@@ -1184,37 +1221,85 @@ class CloudServer {
     // to create, delete or move.
     if (resolved.isVirtualRoot) { this._sendJson(res, 404, { error: 'Not found.' }); return; }
 
-    if (req.method === 'GET') {
+    // GET and HEAD share the headers and the range logic; HEAD just
+    // never sends a body.
+    if (req.method === 'GET' || req.method === 'HEAD') {
       if (!fs.existsSync(target) || !fs.statSync(target).isFile()) { this._sendJson(res, 404, { error: 'File not found.' }); return; }
       const stat = fs.statSync(target);
       const size = stat.size;
-      const range = String(req.headers.range || '');
-      const rm = /^bytes=(\d*)-(\d*)$/.exec(range);
-      let start = 0, end = size - 1, partial = false;
-      if (rm) {
-        if (rm[1] === '' && rm[2] !== '') { start = Math.max(0, size - parseInt(rm[2], 10)); }
-        else {
-          start = parseInt(rm[1] || '0', 10);
-          if (rm[2] !== '') end = Math.min(parseInt(rm[2], 10), size - 1);
-        }
-        if (isNaN(start) || isNaN(end) || start < 0 || end < start || start >= size) {
-          res.writeHead(416, { 'Content-Range': 'bytes */' + size });
-          res.end();
-          return;
-        }
-        partial = true;
+      const mime = this._davMime(path.basename(target));
+      const lastMod = new Date(stat.mtimeMs).toUTCString();
+      const isHead = req.method === 'HEAD';
+      const parsed = this._parseByteRanges(req.headers.range || '', size);
+      if (parsed && parsed.unsatisfiable) {
+        res.writeHead(416, { 'Content-Range': 'bytes */' + size });
+        res.end();
+        return;
       }
-      res.writeHead(partial ? 206 : 200, {
-        'Content-Type': this._davMime(path.basename(target)),
-        'Content-Length': end - start + 1,
+      if (!parsed) {
+        // No usable Range header: whole file, exactly as before.
+        res.writeHead(200, {
+          'Content-Type': mime,
+          'Content-Length': size,
+          'Accept-Ranges': 'bytes',
+          'Last-Modified': lastMod,
+        });
+        if (isHead || !size) { res.end(); return; }
+        const rs = fs.createReadStream(target);
+        rs.on('error', () => { try { if (!res.headersSent) res.writeHead(410, { 'Content-Type': 'application/json' }); res.end(); } catch (_) {} });
+        rs.pipe(res);
+        return;
+      }
+      const ranges = parsed.ranges;
+      if (ranges.length === 1) {
+        // Single range: 206 with Content-Range, exactly as before.
+        const { start, end } = ranges[0];
+        res.writeHead(206, {
+          'Content-Type': mime,
+          'Content-Length': end - start + 1,
+          'Accept-Ranges': 'bytes',
+          'Last-Modified': lastMod,
+          'Content-Range': 'bytes ' + start + '-' + end + '/' + size,
+        });
+        if (isHead || !size) { res.end(); return; }
+        const rs = fs.createReadStream(target, { start, end });
+        rs.on('error', () => { try { if (!res.headersSent) res.writeHead(410, { 'Content-Type': 'application/json' }); res.end(); } catch (_) {} });
+        rs.pipe(res);
+        return;
+      }
+      // Multiple ranges: 206 multipart/byteranges. Each part carries
+      // its own Content-Type and Content-Range; the body is streamed
+      // part by part so a big file is never buffered whole.
+      const boundary = 'TechVision-' + crypto.randomBytes(16).toString('hex');
+      const partHeaders = ranges.map(({ start, end }) =>
+        Buffer.from('--' + boundary + '\r\nContent-Type: ' + mime + '\r\nContent-Range: bytes ' + start + '-' + end + '/' + size + '\r\n\r\n', 'utf8'));
+      const closing = Buffer.from('--' + boundary + '--\r\n', 'utf8');
+      let total = closing.length;
+      for (let i = 0; i < ranges.length; i++) total += partHeaders[i].length + (ranges[i].end - ranges[i].start + 1) + 2; // +2: CRLF after each part
+      res.writeHead(206, {
+        'Content-Type': 'multipart/byteranges; boundary=' + boundary,
+        'Content-Length': total,
         'Accept-Ranges': 'bytes',
-        'Last-Modified': new Date(stat.mtimeMs).toUTCString(),
-        ...(partial ? { 'Content-Range': 'bytes ' + start + '-' + end + '/' + size } : {}),
+        'Last-Modified': lastMod,
       });
-      if (!size) { res.end(); return; }
-      const rs = fs.createReadStream(target, { start, end });
-      rs.on('error', () => { try { if (!res.headersSent) res.writeHead(410, { 'Content-Type': 'application/json' }); res.end(); } catch (_) {} });
-      rs.pipe(res);
+      if (isHead) { res.end(); return; }
+      try {
+        for (let i = 0; i < ranges.length; i++) {
+          res.write(partHeaders[i]);
+          await new Promise((resolve, reject) => {
+            const rs = fs.createReadStream(target, { start: ranges[i].start, end: ranges[i].end });
+            rs.on('error', reject);
+            res.on('error', reject);
+            rs.on('end', resolve);
+            rs.pipe(res, { end: false });
+          });
+          res.write('\r\n');
+        }
+        res.write(closing);
+        res.end();
+      } catch (e) {
+        try { res.end(); } catch (_) {}
+      }
       return;
     }
 

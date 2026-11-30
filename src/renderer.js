@@ -3979,7 +3979,8 @@
   // and the toast carries the real outcome.
   async function confirmVpnCredentialSaved(kind) {
     var vr = await refreshVpnApiCredsStatus(true);
-    if (vr && vr.valid) toast('VPN', kind + ' saved and verified — it works with the Tailscale API.', 'success');
+    if (vr && vr.valid && vr.missingScopes && vr.missingScopes.length) toast('VPN', kind + ' saved and verified, but it is missing the ' + vr.missingScopes.join(', ') + ' scope — route approval will fail until the scope is added.', 'warning');
+    else if (vr && vr.valid) toast('VPN', kind + ' saved and verified — it works with the Tailscale API.', 'success');
     else if (vr) toast('VPN', kind + ' saved, but it does not work: ' + (vr.error || 'could not verify it.'), 'error');
     else toast('VPN', kind + ' saved.', 'success');
   }
@@ -4054,8 +4055,14 @@
         el.textContent = r.disabled
           ? 'Key expiry: OFF — this device stays connected, no more sign-ins.'
           : 'Key expiry: ON — the device will ask to sign in again when the key expires' + (r.expires ? ' (' + r.expires + ')' : '') + '.';
-        if (r.disabled) await saveVpnSettings({ keyExpiryDisabled: true, autoDisableKeyExpiry: true });
-        else await saveVpnSettings({ keyExpiryDisabled: false });
+        // Save the state only when it actually changed: this runs on
+        // every 15-second poll, and the old unconditional save rewrote
+        // settings.json four times a minute forever, even when the
+        // state had not moved at all.
+        var wantKeyExpiry = r.disabled ? { keyExpiryDisabled: true, autoDisableKeyExpiry: true } : { keyExpiryDisabled: false };
+        var curVpn = (settings.vpn && typeof settings.vpn === 'object') ? settings.vpn : {};
+        var keyExpiryChanged = Object.keys(wantKeyExpiry).some(function (k) { return curVpn[k] !== wantKeyExpiry[k]; });
+        if (keyExpiryChanged) await saveVpnSettings(wantKeyExpiry);
       } else {
         el.textContent = 'Key expiry state: unknown — ' + ((r && r.error) || 'could not read it.');
       }
@@ -4104,6 +4111,18 @@
       vpnApiCredsLastVerify = Date.now();
       if (r && r.valid) {
         var via = r.via === 'oauth' ? 'OAuth client' : (r.via === 'token' ? 'API token' : 'credentials');
+        // "Connected" proves the credential authenticates, not that it
+        // can do everything: a valid credential can still be missing
+        // the devices:routes scope, and that must be said explicitly
+        // instead of a plain "Connected". missingScopes null means the
+        // probe could not tell (e.g. the routes read 404'd) — then the
+        // plain word stands, with no scope claim either way.
+        if (r.missingScopes && r.missingScopes.length) {
+          var missing = r.missingScopes.join(', ');
+          setWord('· Connected — missing scopes: ' + missing, 'vpn-creds-bad');
+          setLine('Connected — the ' + via + ' works with the Tailscale API, but it is missing the ' + missing + ' scope, so route approval will fail. ' + (r.via === 'oauth' ? 'Add the scope to the OAuth client in the Tailscale admin console (Settings → Trust credentials), then save it again.' : 'The user who created this token cannot read routes — use a token from a user who can, or an OAuth client with the scope.'));
+          return { valid: true, via: r.via, missingScopes: r.missingScopes };
+        }
         setWord('· Connected', 'vpn-creds-ok');
         setLine('Connected — the ' + via + ' works with the Tailscale API.');
         return { valid: true, via: r.via };
@@ -4153,13 +4172,19 @@
   var vpnRoutesApprovedHint = null; // {subnet, at} — a successful approve
   // call is trusted for a minute, so the note says "approved" at once
   // instead of waiting for the control plane to show it on a re-read.
+  // The last route read/approve failure, kept across polls: the
+  // approve attempt is throttled to once a minute, and the polls in
+  // between used to overwrite the note with a bare "waiting for
+  // approval…", hiding the real reason (e.g. a missing scope) until
+  // the next attempt. The note keeps the reason until it is fixed.
+  var vpnRoutesLastFailure = null;
   async function refreshVpnRoutesState() {
     var rn = $('vpnRoutesNote');
     var ab = $('vpnApproveBtn');
     if (!rn && !ab) return;
     var st = vpnStatusCache || {};
     var advertising = (st.advertiseRoutes || []).indexOf(st.lanSubnet) >= 0;
-    if (!advertising || !st.connected) { if (rn) rn.style.display = 'none'; if (ab) ab.style.display = 'none'; return; }
+    if (!advertising || !st.connected) { vpnRoutesLastFailure = null; if (rn) rn.style.display = 'none'; if (ab) ab.style.display = 'none'; return; }
     var waiting = 'Advertising ' + st.lanSubnet + ' — approve this route once in the Tailscale admin console.';
     var approvedNote = 'Advertising ' + st.lanSubnet + ' — approved.';
     var showWaiting = function (text) {
@@ -4167,6 +4192,7 @@
       if (ab) ab.style.display = '';
     };
     var showApproved = function () {
+      vpnRoutesLastFailure = null;
       if (rn) { rn.style.display = ''; rn.textContent = approvedNote; }
       if (ab) ab.style.display = 'none';
     };
@@ -4175,19 +4201,25 @@
     if (!auth || !api || typeof api.vpnGetRoutes !== 'function') { showWaiting(); return; }
     try {
       var r = await api.vpnGetRoutes(auth);
-      if (!r || !r.success) { showWaiting('Advertising ' + st.lanSubnet + ' — could not read the route state: ' + ((r && r.error) || 'unknown error') + ' — approve it in the Tailscale admin console.'); return; }
+      if (!r || !r.success) { vpnRoutesLastFailure = 'could not read the route state: ' + ((r && r.error) || 'unknown error'); showWaiting('Advertising ' + st.lanSubnet + ' — ' + vpnRoutesLastFailure + ' — approve it in the Tailscale admin console.'); return; }
       var approved = (r.routes || []).some(function (x) { return x.route === st.lanSubnet && x.enabled; });
       if (approved) { showApproved(); return; }
       if (typeof api.vpnApproveRoutes === 'function' && Date.now() - vpnRoutesLastApproveTry > 60000) {
         vpnRoutesLastApproveTry = Date.now();
         var ap = await api.vpnApproveRoutes(auth, [st.lanSubnet]);
         if (ap && ap.success) { vpnRoutesApprovedHint = { subnet: st.lanSubnet, at: Date.now() }; showApproved(); return; }
-        showWaiting('Advertising ' + st.lanSubnet + ' — automatic approval failed: ' + ((ap && ap.error) || 'unknown error') + ' — approve it in the Tailscale admin console.');
+        vpnRoutesLastFailure = 'automatic approval failed: ' + ((ap && ap.error) || 'unknown error');
+        showWaiting('Advertising ' + st.lanSubnet + ' — ' + vpnRoutesLastFailure + ' — approve it in the Tailscale admin console.');
         return;
       }
-      showWaiting('Advertising ' + st.lanSubnet + ' — waiting for approval…');
+      // No fresh attempt (throttled): keep showing the last failure
+      // instead of a bare "waiting…", so the reason stays visible
+      // until the next attempt — or the route gets approved.
+      if (vpnRoutesLastFailure) showWaiting('Advertising ' + st.lanSubnet + ' — waiting for approval… ' + vpnRoutesLastFailure + ' — approve it in the Tailscale admin console.');
+      else showWaiting('Advertising ' + st.lanSubnet + ' — waiting for approval…');
     } catch (e) {
-      showWaiting('Advertising ' + st.lanSubnet + ' — could not reach the Tailscale API: ' + (e && e.message ? e.message : 'unknown error') + ' — approve it in the Tailscale admin console.');
+      vpnRoutesLastFailure = 'could not reach the Tailscale API: ' + (e && e.message ? e.message : 'unknown error');
+      showWaiting('Advertising ' + st.lanSubnet + ' — ' + vpnRoutesLastFailure + ' — approve it in the Tailscale admin console.');
     }
   }
   async function maybeDisableVpnKeyExpiry() {

@@ -555,22 +555,40 @@ function authRefusedError(via, status, scope) {
   return 'Tailscale API refused the token (HTTP ' + status + '). Check the API access token in the VPN settings.';
 }
 
-/* Does the saved credential actually work? "Saved" says nothing about
-   that, so the UI shows a word instead — Connected or Disconnected.
-   Any non-401/403 answer proves the credential authenticates, so even
-   a 404 (device id unknown — e.g. never connected on this machine)
-   counts as valid; only a refused auth or a failed exchange means the
-   credential itself is wrong. Returns { valid, via?, error? }. */
+/* Does the saved credential actually work — and with which scopes?
+   "Saved" says nothing about that, so the UI shows a word instead —
+   Connected or Disconnected. Any non-401/403 answer proves the
+   credential authenticates, so even a 404 (device id unknown — e.g.
+   never connected on this machine) counts as valid; only a refused
+   auth or a failed exchange means the credential itself is wrong.
+   But "Connected" proves auth only, NOT scopes: the device read
+   needs devices:core, so after it succeeds the routes read (which
+   needs devices:routes) is probed too. A 403 there means that scope
+   is missing, and the result says so explicitly instead of a plain
+   "Connected". Any other probe answer (404, 500, unreachable) proves
+   nothing about the scope, so missingScopes is null ("unknown")
+   rather than an invented claim — the API has no endpoint that
+   lists a credential's scopes, so the 403-on-probe is the only
+   honest signal. An API token carries its creator's permissions
+   instead of scopes, so a routes 403 for a token means that user
+   cannot read routes. Returns { valid, via?, error?, missingScopes? }
+   where missingScopes is [] (probed, nothing missing), a list of
+   missing scope names, or null (not probed / unknown). */
 async function verifyApiAuth(auth) {
   const a = typeof auth === 'string' ? { apiToken: auth } : (auth || {});
   if (!a.clientId && !a.apiToken) return { valid: false, error: 'No API credentials saved.' };
   const idRes = await selfDeviceId().catch(() => ({ id: null }));
   const id = (idRes && idRes.id) || lastDeviceId || 'nUNKNOWN';
   const r = await apiCallWithAuth('/device/' + encodeURIComponent(id), auth, { method: 'GET' });
-  if (r.ok) return { valid: true, via: r.via };
-  if (r.status === 404) return { valid: true, via: r.via };
-  if (r.status === 401 || r.status === 403) return { valid: false, via: r.via, error: authRefusedError(r.via, r.status) };
-  return { valid: false, via: r.via || null, error: r.error || ('Tailscale API answered HTTP ' + (r.status || '?') + '.') };
+  if (r.ok) {
+    const probe = await apiCallWithAuth('/device/' + encodeURIComponent(id) + '/routes', auth, { method: 'GET' });
+    if (probe.ok) return { valid: true, via: r.via, missingScopes: [] };
+    if (probe.status === 403) return { valid: true, via: r.via, missingScopes: ['devices:routes'] };
+    return { valid: true, via: r.via, missingScopes: null };
+  }
+  if (r.status === 404) return { valid: true, via: r.via, missingScopes: null };
+  if (r.status === 401 || r.status === 403) return { valid: false, via: r.via, error: authRefusedError(r.via, r.status), missingScopes: r.via === 'oauth' ? ['devices:core'] : null };
+  return { valid: false, via: r.via || null, error: r.error || ('Tailscale API answered HTTP ' + (r.status || '?') + '.'), missingScopes: null };
 }
 
 async function disableKeyExpiryViaApi(auth) {
