@@ -518,6 +518,57 @@ async function regQueryMultiSz(key, valueName) {
   return String(raw).split(/\\0|\n/).map((s) => s.trim()).filter(Boolean);
 }
 
+// Raw `reg query <key> [/v <name>]` result, for failure
+// diagnosis: runCmd's { success, stdout, stderr }. The parse
+// helpers throw the text away, but the text is the only thing that
+// tells a missing key/value apart from an unreadable registry —
+// real reg.exe reports a missing key/value as "ERROR: The system
+// was unable to find the specified registry key or value.", while
+// a denied or failed read says something else (e.g. "ERROR:
+// Access is denied."). An exit code alone cannot tell them apart
+// (both exit 1), and the fake reg.exe prints the same not-found
+// text, so the distinction holds in the harness too.
+async function regQueryAttempt(key, valueName) {
+  const args = ['query', key];
+  if (valueName === '(Default)') args.push('/ve');
+  else if (valueName) args.push('/v', valueName);
+  return runCmd('reg.exe', args, 15000);
+}
+
+function regReadFailedNotFound(attempt) {
+  const text = ((attempt.stdout || '') + '\n' + (attempt.stderr || '')).toLowerCase();
+  return /unable to find the specified registry/i.test(text);
+}
+
+// Checked read of a REG_MULTI_SZ value: null when the current list
+// is UNKNOWN — the registry could not be read — [] when it is
+// genuinely empty. The two empty cases are the normal first run:
+// the KEY is absent (no list was ever written — the seed-creds
+// contract: an empty store appends + restarts) or the key exists
+// but the VALUE is absent. Both report "unable to find" and count
+// as empty. Anything else — denied, reg.exe itself failing — is
+// UNKNOWN and must never be treated as empty: the old code read
+// through regQueryMultiSz, which returns [] on ANY read failure,
+// so a failed read looked like "everything missing" and rewrote
+// the list + restarted WebClient on every connect.
+async function regQueryMultiSzChecked(key, valueName) {
+  const keyAttempt = await regQueryAttempt(key);
+  if (!keyAttempt.success) {
+    if (regReadFailedNotFound(keyAttempt)) return [];
+    return null;
+  }
+  const valAttempt = await regQueryAttempt(key, valueName);
+  if (!valAttempt.success) {
+    if (regReadFailedNotFound(valAttempt)) return [];
+    return null;
+  }
+  const sections = parseRegQueryOutput(valAttempt.stdout);
+  if (!sections.length) return [];
+  const v = sections[0].values[valueName];
+  if (!v || v.data === null || v.data === undefined) return [];
+  return String(v.data).split(/\\0|\n/).map((s) => s.trim()).filter(Boolean);
+}
+
 async function regAddValue(key, valueName, type, data) {
   const r = await runCmd('reg.exe', ['add', key, '/v', valueName, '/t', type, '/d', String(data), '/f'], 15000);
   return { success: !!r.success, error: r.success ? '' : (r.error || 'reg add failed') };
@@ -585,27 +636,52 @@ async function ensureIntranetZone(hosts) {
 // never forwards a stored credential for that server, so
 // non-Office files opened from the mapped drive prompt. Entries
 // are `https://<host>` — no port, no share. HKLM, so one UAC
-// prompt, and only when an entry is actually missing; the WebClient
-// service is restarted once in the same elevated call so the list
-// takes effect. Best-effort — a failure never blocks the connect;
-// the Intranet-zone fix above still covers Office.
-async function ensureAuthForwardServerList(hosts) {
+// prompt, and only when an entry is actually missing. Best-effort
+// — a failure never blocks the connect; the Intranet-zone fix
+// above still covers Office.
+//
+// The WebClient restart (2026-11-30 fix): restarting the service
+// briefly drops live WebDAV connections, so it must never fire
+// while a mapping is live. The old code restarted at connect time
+// on the claim that "no mapping exists yet" — false on a reconnect
+// or a relaunch, where the mapping survives in the logon session
+// and the connect runs BEFORE reconnectMapDrives. So the caller
+// passes opts.liveMappingExists (true when any of the app's drives
+// is currently mapped): the list is still written — the new entry
+// takes effect the next time WebClient starts, and the live
+// connection keeps working because its host is already listed —
+// but the restart is SKIPPED and the result reports
+// restartDeferred: true instead of restarted: true. A registry
+// read that fails for any reason other than "not found" is
+// likewise never treated as "empty": the list is left untouched
+// and the result reports readFailed: true, so a denied or failed
+// read cannot trigger a rewrite + restart on every connect (a
+// missing key/value is the normal first run and counts as empty —
+// see regQueryMultiSzChecked).
+async function ensureAuthForwardServerList(hosts, opts) {
   if (!isWindows()) return { success: false, error: 'Windows only.' };
   const list = (Array.isArray(hosts) ? hosts : [hosts]).map((h) => String(h || '').trim()).filter(Boolean);
   if (!list.length) return { success: false, error: 'No server address.' };
-  const current = await regQueryMultiSz(WEBCLIENT_PARAMS_KEY, 'AuthForwardServerList');
+  const current = await regQueryMultiSzChecked(WEBCLIENT_PARAMS_KEY, 'AuthForwardServerList');
+  if (current === null) return { success: false, readFailed: true, error: 'Could not read the current WebDAV server list — leaving it unchanged (no restart).' };
   const lower = new Set(current.map((c) => String(c).trim().toLowerCase()));
   const missing = list.filter((h) => !lower.has(('https://' + h).toLowerCase()));
   if (!missing.length) return { success: true, alreadyPresent: true, entries: current };
   const next = current.concat(missing.map((h) => 'https://' + h));
+  const liveMapping = !!(opts && opts.liveMappingExists);
   // One elevation for the whole step: write the list, then restart
-  // the WebClient service so it picks the list up. A restart
-  // briefly drops WebDAV connections — this runs at connect time,
-  // before any mapping exists, so nothing live is dropped.
+  // the WebClient service so it picks the list up — unless a
+  // mapping is live, in which case the restart is skipped (see
+  // above): the written entry takes effect on the next WebClient
+  // start, and nothing live is dropped.
   const dataArg = next.join('\\0');
-  const script = '$ErrorActionPreference = "Stop"; reg.exe add "' + WEBCLIENT_PARAMS_KEY + '" /v AuthForwardServerList /t REG_MULTI_SZ /d "' + dataArg + '" /f; if ($LASTEXITCODE -ne 0) { exit 1 }; Restart-Service -Name WebClient -Force';
+  const writeCmd = 'reg.exe add "' + WEBCLIENT_PARAMS_KEY + '" /v AuthForwardServerList /t REG_MULTI_SZ /d "' + dataArg + '" /f; if ($LASTEXITCODE -ne 0) { exit 1 }';
+  const script = liveMapping
+    ? '$ErrorActionPreference = "Stop"; ' + writeCmd
+    : '$ErrorActionPreference = "Stop"; ' + writeCmd + '; Restart-Service -Name WebClient -Force';
   const r = await runElevatedCommand('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script]);
   if (!r.success) return { success: false, declined: !!r.declined, error: r.error || 'Could not update the WebDAV server list.' };
+  if (liveMapping) return { success: true, added: missing, entries: next, restarted: false, restartDeferred: true };
   return { success: true, added: missing, entries: next, restarted: true };
 }
 

@@ -416,7 +416,18 @@ function createVssProvider(options) {
       while (Date.now() < deadline) {
         try {
           if (fs.existsSync(entry.infoPath)) {
-            const info = JSON.parse(fs.readFileSync(entry.infoPath, 'utf8'));
+            // 2026-11-30: the helper writes this file with
+            // `Out-File -Encoding utf8` under Windows PowerShell
+            // 5.1, which ALWAYS writes a UTF-8 BOM — and
+            // JSON.parse throws on a leading U+FEFF. Without the
+            // strip below, a perfectly valid info file was never
+            // accepted (the throw was caught as "half-written file:
+            // keep polling") and _waitForInfo polled to its 120 s
+            // deadline and returned null, so every locked file was
+            // SKIPPED and VSS silently never worked on real
+            // Windows. Strip one leading BOM before parsing; the
+            // tag check below still runs unchanged.
+            const info = JSON.parse(fs.readFileSync(entry.infoPath, 'utf8').replace(/^\uFEFF/, ''));
             // F7: accept the info file ONLY when it echoes back this
             // run's 128-bit tag. A pre-placed forgery (no tag, or a
             // guessed/wrong tag) is ignored and polling continues —
@@ -447,7 +458,16 @@ function createVssProvider(options) {
       while (Date.now() < deadline) {
         try {
           if (fs.existsSync(entry.deletedPath)) {
-            const marker = JSON.parse(fs.readFileSync(entry.deletedPath, 'utf8'));
+            // 2026-11-30: same BOM strip as _waitForInfo — the
+            // helper writes this marker with `Out-File -Encoding
+            // utf8` under Windows PowerShell 5.1, which ALWAYS
+            // writes a UTF-8 BOM. Without the strip, the marker
+            // was never accepted and _waitForDeleted stalled the
+            // full 20 s per snapshot with a false "deletion
+            // unconfirmed" warning (the shadow itself was still
+            // deleted by the helper). The tag check below still
+            // runs unchanged.
+            const marker = JSON.parse(fs.readFileSync(entry.deletedPath, 'utf8').replace(/^\uFEFF/, ''));
             // Tag-verified, same class as the F7 info check: accept
             // the deleted marker ONLY when it echoes back this run's
             // 128-bit tag. A pre-placed forgery (no tag, or a

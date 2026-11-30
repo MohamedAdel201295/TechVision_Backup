@@ -618,7 +618,13 @@ class CloudServer {
     const u = new URL(req.url || '/', 'https://localhost');
     const pathname = u.pathname;
     if (req.method === 'POST' && pathname === '/api/login') {
-      if (this._lockInfo(ip)) { this._sendJson(res, 429, { error: 'Too many failed logins. Try again later.' }); return; }
+      // 2026-11-30: a 429 used to leave NO audit line, so lockout
+      // responses were invisible in the Full log — the lockout
+      // itself is logged once when created (_noteLoginFail), but
+      // every rejected attempt after that was silent. Audit each
+      // one (IP + lockout reason; no user is known yet — the body
+      // has not been read — and no password is ever logged).
+      if (this._lockInfo(ip)) { this._audit(ip, null, 'login locked out', `too many failed attempts (${MAX_LOGIN_FAILS})`); this._sendJson(res, 429, { error: 'Too many failed logins. Try again later.' }); return; }
       let body;
       try { body = await this._readJsonBody(req); }
       catch (e) { this._sendJson(res, 400, { error: e.message }); return; }
@@ -939,10 +945,12 @@ class CloudServer {
   // Basic auth for DAV. Returns { name, root, canWrite } or null
   // (the 401/429 response is already sent).
   async _davAuth(req, res, ip) {
-    if (this._lockInfo(ip)) {
-      this._sendJson(res, 429, { error: 'Too many failed logins. Try again later.' });
-      return null;
-    }
+    // The Basic credential is decoded FIRST (username only — the
+    // password is never logged) so the lockout audit below can name
+    // who was locked out, exactly like the 'dav login failed' audit
+    // further down. Decoding here changes nothing about the auth
+    // decision: verification still happens only after the lockout
+    // check, as before.
     const h = req.headers.authorization || '';
     const m = /^Basic\s+(\S+)$/.exec(h);
     let name = '', password = '';
@@ -952,6 +960,19 @@ class CloudServer {
         const i = decoded.indexOf(':');
         if (i >= 0) { name = decoded.slice(0, i); password = decoded.slice(i + 1); }
       } catch (e) {}
+    }
+    // 2026-11-30: this 429 used to leave NO audit line, so lockout
+    // responses were invisible in the Full log — a player hitting a
+    // locked-out server reported every open as "file not found"
+    // with nothing in the log to explain it. Audit each 429 (client
+    // IP, user if one was presented, reason = lockout), the same
+    // fields as the other auth events. Lockout behaviour is
+    // unchanged: still 5 counted fails -> 10-minute lockout per
+    // socket IP, still 429 on further attempts.
+    if (this._lockInfo(ip)) {
+      this._audit(ip, name || null, 'dav login locked out', `too many failed attempts (${MAX_LOGIN_FAILS})`);
+      this._sendJson(res, 429, { error: 'Too many failed logins. Try again later.' });
+      return null;
     }
     const users = this._serverCfg().users || [];
     const user = users.find((x) => x.name === name);

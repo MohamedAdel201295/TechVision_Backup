@@ -3288,6 +3288,29 @@ async function wgTunnelToPeerCheck(host) {
   }
 }
 
+// Is any of the app's Cloud drives currently mapped (live in this
+// logon session)? A mapping survives an app restart, so at connect
+// time — on a reconnect or a relaunch — a drive can already be live
+// BEFORE this connect runs, and a WebClient restart would drop it.
+// The connect handler passes the answer to
+// ensureAuthForwardServerList so it writes a new list entry without
+// restarting while a mapping is live. Best-effort: a status check
+// that errors is treated as "not mapped" for that letter (the old
+// behaviour), never as a reason to fail the connect.
+async function hasLiveCloudMapping() {
+  try {
+    const state = getMapdriveState();
+    for (const m of (state.mappings || [])) {
+      if (!m || !m.letter) continue;
+      try {
+        const st = await cloudMapDrive.getDriveStatus(m.letter);
+        if (st && st.success && st.mapped) return true;
+      } catch (e) {}
+    }
+  } catch (e) {}
+  return false;
+}
+
 ipcMain.handle('cloud-client-connect', async (event, opts) => {
   // Entry gate (Problem 5): no saved state before the master password.
   if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
@@ -3332,14 +3355,25 @@ ipcMain.handle('cloud-client-connect', async (event, opts) => {
     // (WinHTTP) only forwards a stored credential for servers on
     // this list — without it, non-Office files opened from the
     // mapped drive prompt. One UAC prompt, only when an entry is
-    // actually missing, and the WebClient restart happens here at
-    // connect time, before any mapping exists. Best-effort: a
-    // failure never blocks the connect — the Intranet-zone fix
-    // (in seedCloudCredentialsForOpen) still covers Office.
+    // actually missing. Best-effort: a failure never blocks the
+    // connect — the Intranet-zone fix (in
+    // seedCloudCredentialsForOpen) still covers Office.
+    // WebClient restart (2026-11-30 fix): the restart that makes a
+    // new list entry take effect briefly drops live WebDAV
+    // connections, and this handler runs at connect time — on a
+    // reconnect or a relaunch a mapping from the earlier session
+    // can ALREADY be live here (mappings survive an app restart in
+    // the same logon session), so "before any mapping exists" was
+    // never true for reconnects. When a drive is live, the list is
+    // still written but the restart is deferred (the new entry
+    // takes effect on the next WebClient start; the live
+    // connection's host is already listed, so it keeps working).
     if (rec) {
       try {
-        const a = await cloudMapDrive.ensureAuthForwardServerList(cloudMapDrive.zoneHostsFor(rec));
-        if (a.success && a.added) console.log(`[Cloud] WebDAV server list updated for ${rec.host} (WebClient restarted).`);
+        const liveMappingExists = await hasLiveCloudMapping();
+        const a = await cloudMapDrive.ensureAuthForwardServerList(cloudMapDrive.zoneHostsFor(rec), { liveMappingExists });
+        if (a.success && a.added && a.restarted) console.log(`[Cloud] WebDAV server list updated for ${rec.host} (WebClient restarted).`);
+        else if (a.success && a.added && a.restartDeferred) appendAppLog('info', `[Cloud] WebDAV server list updated for ${rec.host} — WebClient restart deferred because a mapped drive is live; the new entry takes effect when WebClient next starts.`);
         else if (!a.success) appendAppLog('warn', `[Cloud] Could not add ${rec.host} to the WebDAV server list (${a.error || 'unknown error'}) — non-Office files from the mapped drive may still ask for the Cloud login.`);
       } catch (e) {}
     }
