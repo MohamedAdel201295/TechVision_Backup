@@ -2843,11 +2843,25 @@ function vaultUnlockLockoutMessage() {
   return 'Too many wrong attempts \u2014 try again in 10 minutes.';
 }
 function resetVaultUnlockFails() { vaultUnlockFails = 0; vaultUnlockLockedUntil = 0; }
+// Shared by vault-unlock and vault-change-password (F4 fix, 2026-11-30):
+// both paths guess the master password, so both count toward the same
+// counter and both refuse while locked. Exactly +1 per wrong-password
+// failure — the verify inside changeMasterPassword throws the same
+// 'Wrong master password.' the unlock path throws, so a shared helper
+// (not a second count in vault.js) is what keeps it at +1.
+function isVaultUnlockLocked() { return Date.now() < vaultUnlockLockedUntil; }
+function recordVaultUnlockFail() {
+  vaultUnlockFails += 1;
+  if (vaultUnlockFails >= VAULT_UNLOCK_MAX_FAILS) {
+    vaultUnlockLockedUntil = Date.now() + VAULT_UNLOCK_LOCKOUT_MS;
+    vaultUnlockFails = 0;
+  }
+}
 
 ipcMain.handle('vault-unlock', async (event, masterPassword) => {
   // Vault-unlock lockout (F4): 5 wrong guesses lock the prompt for
   // 10 minutes — even the correct password is refused while locked.
-  if (Date.now() < vaultUnlockLockedUntil) return { success: false, error: vaultUnlockLockoutMessage() };
+  if (isVaultUnlockLocked()) return { success: false, error: vaultUnlockLockoutMessage() };
   try {
     vaultKey = vault.unlockVault(app.getPath('userData'), masterPassword);
     resetVaultUnlockFails();
@@ -2858,13 +2872,7 @@ ipcMain.handle('vault-unlock', async (event, masterPassword) => {
     // Only a wrong password counts toward the lockout — a missing or
     // unreadable vault is not a guess, and the setup/reset/change
     // paths clear the counter when the vault is replaced.
-    if (e && e.message === 'Wrong master password.') {
-      vaultUnlockFails += 1;
-      if (vaultUnlockFails >= VAULT_UNLOCK_MAX_FAILS) {
-        vaultUnlockLockedUntil = Date.now() + VAULT_UNLOCK_LOCKOUT_MS;
-        vaultUnlockFails = 0;
-      }
-    }
+    if (e && e.message === 'Wrong master password.') recordVaultUnlockFail();
     return { success: false, error: e.message };
   }
 });
@@ -5067,6 +5075,13 @@ ipcMain.handle('wg-install-amneziawg', async (event) => {
   } catch (e) { return { success: false, error: e && e.message ? e.message : 'Could not install AmneziaWG.' }; }
 });
 ipcMain.handle('vault-change-password', async (event, oldPassword, newPassword) => {
+  // F4 lockout (2026-11-30): change-password verifies the old master
+  // password, so it is a guessing path too — refuse while locked, and
+  // count a wrong old password toward the SAME counter as
+  // vault-unlock. A weak NEW password throws before the old one is
+  // verified and is not a guess, so it never counts (only
+  // 'Wrong master password.' counts, below).
+  if (isVaultUnlockLocked()) return { success: false, error: vaultUnlockLockoutMessage() };
   try {
     vaultKey = vault.changeMasterPassword(app.getPath('userData'), oldPassword, newPassword);
     resetVaultUnlockFails(); // new key: failures against the old one no longer count
@@ -5077,7 +5092,10 @@ ipcMain.handle('vault-change-password', async (event, oldPassword, newPassword) 
     // asks for the master password.
     afterVaultUnlocked();
     return { success: true };
-  } catch (e) { return { success: false, error: e.message }; }
+  } catch (e) {
+    if (e && e.message === 'Wrong master password.') recordVaultUnlockFail();
+    return { success: false, error: e.message };
+  }
 });
 ipcMain.handle('vault-has-job-password', async (event, jobId) => {
   if (!vaultKey || !jobId) return { has: false };

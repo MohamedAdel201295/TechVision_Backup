@@ -281,7 +281,11 @@ function extraLines(v) {
  * every AllowedIPs value written by a config builder goes through
  * validateAllowedIPs() first, and every server Address through
  * validateSingleCidr(). Both fail closed (throw) on anything that is
- * not exactly a comma-separated list of CIDR entries.
+ * not exactly a comma-separated list of CIDR entries. The same rule
+ * covers the other verbatim values (item 1, 2026-11-30): the client
+ * Address goes through validateSingleCidr() too, and ListenPort /
+ * PersistentKeepalive through validateListenPort() /
+ * validatePersistentKeepalive() — strict integers, no free text.
  *
  * One entry is an IPv4 or IPv6 address with an optional /prefix
  * (bare IPv4 = /32, bare IPv6 = /128). The existing full-tunnel
@@ -345,12 +349,51 @@ function validateSingleCidr(value) {
   return v;
 }
 
+/* Strict integer for the one-number .conf values (item 1 fix,
+ * 2026-11-30): ListenPort and PersistentKeepalive were written
+ * verbatim, so a string with a newline could smuggle a whole extra
+ * [Peer] into the file — the same class as the F1/F2 holes. A
+ * number must be an integer in range; a string must be digits only
+ * (no trim — a space or newline is junk, not a number) and in
+ * range; everything else throws. Returns the value as a number, so
+ * a digit-string normalises to the same bytes a number writes.
+ * Long digit strings are rejected on length (after stripping
+ * leading zeros) before parseInt, so no huge value can round its
+ * way into range. */
+function validateStrictInt(value, min, max, label) {
+  let n;
+  if (typeof value === 'number') {
+    if (!Number.isInteger(value)) throw new Error(label + ' must be a whole number between ' + min + ' and ' + max + '.');
+    n = value;
+  } else if (typeof value === 'string') {
+    if (!/^\d+$/.test(value)) throw new Error(label + ' must be a whole number between ' + min + ' and ' + max + '.');
+    const digits = value.replace(/^0+/, '') || '0';
+    if (digits.length > String(max).length) throw new Error(label + ' must be a whole number between ' + min + ' and ' + max + '.');
+    n = parseInt(digits, 10);
+  } else {
+    throw new Error(label + ' must be a whole number between ' + min + ' and ' + max + '.');
+  }
+  if (n < min || n > max) throw new Error(label + ' must be a whole number between ' + min + ' and ' + max + '.');
+  return n;
+}
+
+/* ListenPort: 1–65535. */
+function validateListenPort(value) {
+  return validateStrictInt(value, 1, 65535, 'ListenPort');
+}
+
+/* PersistentKeepalive: 0–65535 (0 = disabled, the WireGuard
+ * default — it MUST be accepted, so this is NOT 1–65535). */
+function validatePersistentKeepalive(value) {
+  return validateStrictInt(value, 0, 65535, 'PersistentKeepalive');
+}
+
 function buildServerConf(opts) {
   const o = opts || {};
   if (!isWgKey(o.privateKey)) throw new Error('Server private key is not a valid WireGuard key.');
   const extraIface = extraLines(o.extraInterfaceLines);
   const extraPeer = extraLines(o.extraPeerLines);
-  const lines = ['[Interface]', 'PrivateKey = ' + o.privateKey, 'Address = ' + validateSingleCidr(withCidr(o.address || SERVER_ADDRESS, '/24')), 'ListenPort = ' + (o.listenPort || LISTEN_PORT)];
+  const lines = ['[Interface]', 'PrivateKey = ' + o.privateKey, 'Address = ' + validateSingleCidr(withCidr(o.address || SERVER_ADDRESS, '/24')), 'ListenPort = ' + (o.listenPort == null ? LISTEN_PORT : validateListenPort(o.listenPort))];
   lines.push.apply(lines, extraIface);
   lines.push('');
   for (const p of o.peers || []) {
@@ -394,7 +437,7 @@ function buildClientConf(opts) {
   const lines = [
     '[Interface]',
     'PrivateKey = ' + o.privateKey,
-    'Address = ' + (withCidr(o.address || o.tunnelIp || '10.0.0.2/32', '/32')),
+    'Address = ' + validateSingleCidr(withCidr(o.address || o.tunnelIp || '10.0.0.2/32', '/32')),
   ];
   lines.push.apply(lines, extraIface);
   lines.push(
@@ -403,7 +446,7 @@ function buildClientConf(opts) {
     'PublicKey = ' + o.serverPublicKey,
     'Endpoint = ' + o.endpoint.trim(),
     'AllowedIPs = ' + validateAllowedIPs(o.allowedIPs || TUNNEL_SUBNET),
-    'PersistentKeepalive = ' + (o.persistentKeepalive || DEFAULT_KEEPALIVE),
+    'PersistentKeepalive = ' + (o.persistentKeepalive == null ? DEFAULT_KEEPALIVE : validatePersistentKeepalive(o.persistentKeepalive)),
   );
   lines.push.apply(lines, extraPeer);
   lines.push('');
@@ -1125,6 +1168,7 @@ async function downloadAndInstallAmnezia(progress) {
 
 module.exports = {
   getStatus, genkey, pubkey, genkeypair, isWgKey, validateAllowedIPs, validateSingleCidr,
+  validateListenPort, validatePersistentKeepalive,
   buildServerConf, buildClientConf, parseConf,
   parseWgShowDump, parseWgShowInterfaces,
   installTunnelService, uninstallTunnelService,

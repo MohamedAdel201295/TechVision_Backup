@@ -134,7 +134,10 @@ function qPs(s) {
 // delete the shadow copy, publish the deleted marker. Written to
 // %TEMP% fresh for every snapshot attempt (unique names). The info
 // JSON echoes the run's $Tag back so the Node side can tell its own
-// helper's file apart from a pre-placed forgery (see _waitForInfo).
+// helper's file apart from a pre-placed forgery (see _waitForInfo);
+// the deleted marker echoes the same $Tag back and _waitForDeleted
+// verifies it the same way, so a forged marker cannot fake a
+// confirmed deletion.
 function helperScriptText() {
   return [
     'param([string]$Volume, [string]$InfoPath, [string]$DonePath, [string]$DeletedPath, [int]$ParentPid, [int]$MaxWaitSeconds, [string]$Tag)',
@@ -171,7 +174,7 @@ function helperScriptText() {
     '  $sc = Get-WmiObject -Query "SELECT * FROM Win32_ShadowCopy WHERE ID=\'$id\'"',
     '  if ($sc) { $null = $sc.Delete() }',
     '} catch {}',
-    'Write-JsonFile $DeletedPath @{ deleted = $true; shadowId = $id }',
+    'Write-JsonFile $DeletedPath @{ deleted = $true; shadowId = $id; tag = $Tag }',
   ].join('\r\n');
 }
 
@@ -444,10 +447,23 @@ function createVssProvider(options) {
       while (Date.now() < deadline) {
         try {
           if (fs.existsSync(entry.deletedPath)) {
-            try { JSON.parse(fs.readFileSync(entry.deletedPath, 'utf8')); } catch (e) {}
-            return true;
+            const marker = JSON.parse(fs.readFileSync(entry.deletedPath, 'utf8'));
+            // Tag-verified, same class as the F7 info check: accept
+            // the deleted marker ONLY when it echoes back this run's
+            // 128-bit tag. A pre-placed forgery (no tag, or a
+            // guessed/wrong tag) is ignored and polling continues —
+            // the real helper overwrites the file when it reports,
+            // so a forgery can only delay, never poison, the read.
+            // An entry without a tag accepts nothing (safe default).
+            // A half-written file throws in JSON.parse and is
+            // retried on the next poll, as before.
+            if (marker && entry.tag && marker.tag === entry.tag) return true;
+            if (!entry._deletedTagMismatchLogged) {
+              entry._deletedTagMismatchLogged = true;
+              log('warn', 'VSS: ignoring a deleted marker whose tag does not match this run — waiting for the helper to confirm.');
+            }
           }
-        } catch (e) {}
+        } catch (e) { /* half-written file: keep polling */ }
         if (entry.child && entry.child.exitCode !== null && !fs.existsSync(entry.deletedPath)) return false;
         await sleep(250);
       }
