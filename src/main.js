@@ -3398,6 +3398,13 @@ ipcMain.handle('cloud-client-save', async (event, s) => {
     // Same host + port + user is the same server: update it in place
     // instead of adding a duplicate row every time it is saved again.
     let i = cfg.clients.findIndex((c) => c.id === id);
+    // A match BY ID is an edit of a record the user already trusted
+    // (rename, password save, trust flow) — keeping its fingerprint
+    // is legitimate. A match only by host+port+user dedupe is a fresh
+    // add that happens to match: it must NOT inherit trust. NOTE: this
+    // flag is read BEFORE the dedupe fallback below reassigns `i` —
+    // after the fallback `i >= 0` is true for either kind of match.
+    const matchedById = i >= 0;
     if (i < 0) i = cfg.clients.findIndex((c) => c.host === host && c.port === port && c.user === String(s.user || ''));
     const existing = i >= 0 ? cfg.clients[i] : null;
     // Keep the saved access mode when the caller did not send one
@@ -3437,7 +3444,17 @@ ipcMain.handle('cloud-client-save', async (event, s) => {
         if (!vault.vaultExists(app.getPath('userData'))) needsMasterKey = true; else needsUnlock = true;
       }
     }
-    if (i >= 0) { if (!rec.fingerprint) rec.fingerprint = cfg.clients[i].fingerprint; if (!rec.certPem) rec.certPem = cfg.clients[i].certPem; cfg.clients[i] = rec; }
+    if (i >= 0) {
+      // Inherit the fingerprint / pinned cert only when the save
+      // matched BY ID (an edit of an already-trusted record). A
+      // fresh add that only deduped by host+port+user stays
+      // untrusted (fingerprint/certPem null) until the user
+      // explicitly trusts it through Trust & connect — silently
+      // reusing the old fingerprint would skip the first-trust
+      // ceremony the user never saw for this add.
+      if (matchedById) { if (!rec.fingerprint) rec.fingerprint = cfg.clients[i].fingerprint; if (!rec.certPem) rec.certPem = cfg.clients[i].certPem; }
+      cfg.clients[i] = rec;
+    }
     else cfg.clients.push(rec);
     saveCloudConfig();
     // Return the id the record is actually stored under: on an
