@@ -2193,20 +2193,20 @@
           offerTrust(probe, true);
           return;
         }
-        if (!selected.fingerprint && !autoTrust) {
-          // Manual path: show the fingerprint and wait for the user to
-          // compare it with the server screen and press Trust & connect.
+        if (!selected.fingerprint) {
+          // First trust, manual or one-click: show the fingerprint
+          // and wait for the user to compare it with the server
+          // screen and press Trust & connect. A one-click Save &
+          // connect must never trust a fingerprint the user has not
+          // seen — the probed fingerprint is stored only after that
+          // explicit press (in the save below), never on this path.
           offerTrust(probe, false);
           return;
         }
-        // Save & connect asked for one click: trust this fingerprint
-        // now and keep going to connect below. It is shown in the
-        // Connected toast and stays pinned afterwards; a changed
-        // certificate is still refused on the next connect.
       }
 
-      // Trust the probed fingerprint (user pressed Trust & connect, or
-      // Save & connect is doing the whole thing in one click).
+      // Trust the probed fingerprint: the user pressed Trust & connect
+      // after comparing it (first trust and changed certificate alike).
       if (probe && probe.fingerprint !== selected.fingerprint) {
         if (btn) btn.textContent = 'Saving…';
         var saved = await api.cloudClientSave({

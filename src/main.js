@@ -3513,6 +3513,22 @@ ipcMain.handle('cloud-client-connect', async (event, opts) => {
       const check = await wgTunnelToPeerCheck(String(opts.host || '').trim());
       if (!check.ok) return { success: false, error: check.error };
     }
+    /* Defense in depth (checkServerIdentity audit): the renderer is
+       the trust gate, but a forged or buggy renderer call must not
+       log in to a different certificate than the one the user
+       trusted for this server. When a fingerprint is stored, the
+       certificate the caller passes must hash to it — otherwise
+       refuse before any password leaves this machine. A first trust
+       has no stored fingerprint yet (the trust flow saves it before
+       connecting), and a re-trust saves the new fingerprint first
+       too, so a legitimate connect always matches. */
+    if (rec && rec.fingerprint && opts.certPem) {
+      let presentedFp = null;
+      try { presentedFp = cloudServerMod.fingerprintOfCertPem(String(opts.certPem)); } catch (e) { presentedFp = null; }
+      if (!presentedFp || presentedFp !== rec.fingerprint) {
+        return { success: false, error: 'The server certificate does not match the trusted fingerprint. Remove the server and add it again.' };
+      }
+    }
     const conn = await cloudClient.login(opts.host, parseInt(opts.port, 10), opts.certPem, opts.user, password);
     const info = await cloudClient.info(conn);
     // Keep the password that just authenticated in the session
