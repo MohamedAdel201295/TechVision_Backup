@@ -420,8 +420,42 @@ class CloudServer {
   // rel == '' is the virtual root itself (no single target).
   // Returns { target, root, displayName, isVirtualRoot, isRoot } or
   // null when it escapes / names no root.
+  // Decode a client-relative /api path until stable (at most 5
+  // passes) BEFORE the jail check — the same double-encoding fix
+  // _davRel applies to /dav (2026-12-01), extended to the /api
+  // layer (obs8b #3, 2026-12-01). /api paths arrive once-decoded
+  // (URLSearchParams on the ?path= query) or raw (JSON body), so a
+  // double-encoded traversal (%252e%252e%252f -> %2e%2e%2f -> ../)
+  // used to split into the single literal segment '%2e%2e%2f' and
+  // land as a literal file inside the root. Decoding until stable
+  // makes _jail see the real '../' and reject it. A decode that
+  // throws stops the loop and keeps the last good value, so a
+  // legit '%' in a name (e.g. '50%off.txt') still works — unlike
+  // _davRel, a first decode that throws is NOT an error here:
+  // /api names arrive raw and a bare '%' is a legal filename
+  // character. Tradeoff (same as the DAV fix): a name that decodes
+  // into a traversal within the cap is rejected even if it was
+  // meant literally, and a 6x-encoded traversal still lands as a
+  // literal file — cap limit, not an escape. _resolveUserPath is
+  // the single choke point for every /api and /dav path, so this
+  // covers list/download/upload/mkdir/delete/rename/copy and the
+  // DAV Destination too; re-running it over an already-decoded
+  // DAV rel is a no-op (stable strings decode to themselves, and
+  // a throwing decode keeps the value).
+  _decodeApiRel(rel) {
+    let cur = String(rel || '');
+    for (let i = 0; i < 5; i++) {
+      let next;
+      try { next = decodeURIComponent(cur); }
+      catch (e) { break; }
+      if (next === cur) break;
+      cur = next;
+    }
+    return cur;
+  }
+
   _resolveUserPath(roots, rel) {
-    const clean = String(rel || '').replace(/^[/\\]+/, '').split(/[\\/]+/).filter((p) => p && p !== '.');
+    const clean = this._decodeApiRel(rel).replace(/^[/\\]+/, '').split(/[\\/]+/).filter((p) => p && p !== '.');
     const names = this._rootDisplayNames(roots);
     if (roots.length === 1) {
       const root = roots[0];
@@ -966,15 +1000,21 @@ class CloudServer {
         return;
       }
       const target = resolved.target;
-      if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) {
+      // TOCTOU fix (obs8b #4): re-resolve at read time — a symlink
+      // in the path swapped after _jail must not make this listing
+      // read outside the root (names/metadata only, no write, but
+      // outside names still leak). The entries are then read and
+      // stat'ed under the RESOLVED directory, never the lexical one.
+      const openTarget = this._resolveAtOpen(resolved.root, target);
+      if (openTarget === null || !fs.existsSync(openTarget) || !fs.statSync(openTarget).isDirectory()) {
         this._sendJson(res, 404, { error: 'Folder not found.' });
         return;
       }
       let entries = [];
       try {
-        entries = fs.readdirSync(target, { withFileTypes: true }).map((e) => {
+        entries = fs.readdirSync(openTarget, { withFileTypes: true }).map((e) => {
           let size = 0, mtime = 0, isDir = e.isDirectory();
-          try { const st = fs.statSync(path.join(target, e.name)); size = st.size; mtime = st.mtimeMs; isDir = st.isDirectory(); }
+          try { const st = fs.statSync(path.join(openTarget, e.name)); size = st.size; mtime = st.mtimeMs; isDir = st.isDirectory(); }
           catch (_) {}
           return { name: e.name, isDir, size, mtime };
         });
@@ -1024,7 +1064,24 @@ class CloudServer {
       const rel = u.searchParams.get('path') || '';
       const resolved = this._resolveUserPath(session.roots || [session.root], rel);
       const dir = resolved && !resolved.isVirtualRoot ? resolved.target : null;
-      const fileName = String(req.headers['x-filename'] || '').split(/[\\/]/).pop();
+      // Obs8b #3: the upload NAME is a path too — an X-Filename of
+      // '%252e%252e%252fevil.txt' used to land as a literal file of
+      // that confusing name (headers are never URL-decoded, so
+      // _resolveUserPath never saw it). Decode it until stable with
+      // the same cap, then reject it when the decoded name still
+      // carries a separator or is '.' / '..' — a real client never
+      // sends a separator in a filename (it sends a basename), so
+      // this cannot break legit uploads, and a legit '%' name
+      // ('50%off.txt') survives because a throwing decode keeps
+      // the value. A decoded plain name is kept and saved as-is.
+      let fileName = String(req.headers['x-filename'] || '').split(/[\\/]/).pop();
+      if (fileName) {
+        fileName = this._decodeApiRel(fileName);
+        if (!fileName || fileName === '.' || fileName === '..' || fileName.indexOf('/') >= 0 || fileName.indexOf('\\') >= 0) {
+          this._sendJson(res, 400, { error: 'Bad upload destination.' });
+          return;
+        }
+      }
       if (dir === null || !fileName || !fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
         this._sendJson(res, 400, { error: 'Bad upload destination.' });
         return;
@@ -1528,19 +1585,26 @@ class CloudServer {
         res.end(body);
         return;
       }
-      if (!fs.existsSync(target)) { this._sendJson(res, 404, { error: 'Not found.' }); return; }
+      // TOCTOU fix (obs8b #4): re-resolve at read time — a symlink
+      // in the path swapped after _jail must not make this listing
+      // read outside the root (names/metadata only, no write, but
+      // outside names still leak). The self entry, the readdir and
+      // every child stat below all use the RESOLVED directory,
+      // never the lexical one.
+      const openTarget = this._resolveAtOpen(resolved.root, target);
+      if (openTarget === null || !fs.existsSync(openTarget)) { this._sendJson(res, 404, { error: 'Not found.' }); return; }
       const depth = String(req.headers.depth || '1').toLowerCase();
       const deep = depth !== '0';
       let st;
-      try { st = fs.statSync(target); } catch (e) { this._sendJson(res, 404, { error: 'Not found.' }); return; }
+      try { st = fs.statSync(openTarget); } catch (e) { this._sendJson(res, 404, { error: 'Not found.' }); return; }
       const isDir = st.isDirectory();
       let xml = '<?xml version="1.0" encoding="utf-8" ?>\n<D:multistatus xmlns:D="DAV:">\n';
-      xml += this._davPropXml(target, rel, isDir) + '\n';
+      xml += this._davPropXml(openTarget, rel, isDir) + '\n';
       if (deep && isDir) {
         let names = [];
-        try { names = fs.readdirSync(target); } catch (e) { names = []; }
+        try { names = fs.readdirSync(openTarget); } catch (e) { names = []; }
         for (const name of names) {
-          const child = path.join(target, name);
+          const child = path.join(openTarget, name);
           let cisDir = false;
           try { cisDir = fs.statSync(child).isDirectory(); } catch (e) {}
           xml += this._davPropXml(child, (rel ? rel + '/' : '') + name, cisDir) + '\n';

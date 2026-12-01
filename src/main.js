@@ -218,6 +218,40 @@ function readSettingsFile() {
   return {};
 }
 
+// obs8b fix #1: restore destinations the user picked, recorded so
+// the startup .tvtmp sweep can cover them. settings.json is plain
+// text and readable before the entry gate, so startup can read this
+// list without loading any saved state. Bounded (last 10), deduped,
+// most-recent first; never holds anything secret — plain folder
+// paths only. Written by recordRestoreDir via read-modify-write of
+// the on-disk file, so no other setting (including plaintext secrets
+// waiting for migration) is ever lost by the write.
+function readPersistedRestoreDirs() {
+  try {
+    const s = readSettingsFile();
+    if (Array.isArray(s.restoreDirs)) return s.restoreDirs.filter((d) => typeof d === 'string' && d);
+  } catch (e) {}
+  return [];
+}
+function recordRestoreDir(dir) {
+  try {
+    if (typeof dir !== 'string' || !dir) return;
+    const abs = path.resolve(dir);
+    const settingsDir = path.join(app.getPath('userData'), '.techvision');
+    const settingsPath = path.join(settingsDir, 'settings.json');
+    let s = {};
+    try { if (fs.existsSync(settingsPath)) s = JSON.parse(fs.readFileSync(settingsPath, 'utf-8')) || {}; } catch (e) { s = {}; }
+    if (!s || typeof s !== 'object') s = {};
+    let list = Array.isArray(s.restoreDirs) ? s.restoreDirs.filter((d) => typeof d === 'string' && d) : [];
+    list = [abs, ...list.filter((d) => path.resolve(d) !== abs)].slice(0, 10);
+    s.restoreDirs = list;
+    if (!fs.existsSync(settingsDir)) fs.mkdirSync(settingsDir, { recursive: true });
+    const tmp = settingsPath + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(s, null, 2));
+    fs.renameSync(tmp, settingsPath);
+  } catch (e) { /* recording a restore dir must never fail a restore */ }
+}
+
 // Tailscale credentials for the vpn.* API calls: the renderer only
 // ever sends the non-secret client id (secrets no longer reach it).
 // Secrets come from the vault when unlocked. There is NO plaintext
@@ -1615,12 +1649,12 @@ app.whenReady().then(() => {
   // #3 startup sweep: delete stale .tvtmp files left behind by a
   // crashed/interrupted restore. The sweep lives in tvb.js and runs
   // once, here, before any service starts. Guarded: a sweep failure
-  // can never block startup. It also covers the fixed default restore
-  // folder (obs8 fix #1): restore destinations are not recorded
-  // anywhere, so Documents/TechVision Restores is the only restore
-  // dir knowable at startup (before the entry gate).
+  // can never block startup. It covers the fixed default restore
+  // folder plus every restore dir recorded by recordRestoreDir
+  // (obs8b fix #1): settings.json is plaintext and readable before
+  // the entry gate, so the persisted list is knowable at startup.
   try {
-    if (tvb && typeof tvb.sweepStaleTvtmpFiles === 'function') tvb.sweepStaleTvtmpFiles([path.join(app.getPath('documents'), 'TechVision Restores')]);
+    if (tvb && typeof tvb.sweepStaleTvtmpFiles === 'function') tvb.sweepStaleTvtmpFiles([path.join(app.getPath('documents'), 'TechVision Restores'), ...readPersistedRestoreDirs()]);
   } catch (e) {}
   // Master-password model (2026-11-27): NO auto-unlock at startup.
   // The renderer asks for the master password on every launch. Any
@@ -2291,6 +2325,9 @@ ipcMain.handle('restore-all', async (event, zipPath, restoreDir, password, optio
     if (result && result.success === false) {
       return { success: false, error: (result.errors && result.errors[0]) || 'Restore failed.', files_skipped: (result && result.files_skipped) || 0 };
     }
+    // obs8b fix #1: remember where this restore went, so the
+    // startup .tvtmp sweep can cover this folder on the next launch.
+    recordRestoreDir(restoreDir);
     return { success: true, files: (result && result.files_restored) || 0, size: (result && result.total_bytes) || 0, files_skipped: (result && result.files_skipped) || 0 };
   } catch (err) {
     return { success: false, error: err && err.message ? err.message : String(err) };
@@ -2303,6 +2340,9 @@ ipcMain.handle('restore-single', async (event, zipPath, entryName, destPath, pas
   try {
     const restoreEngine = new RestoreEngine();
     const result = await restoreEngine.restoreFile(zipPath, entryName, destPath, password || null, options || {});
+    // obs8b fix #1: remember the destination folder (its parent dir)
+    // so the startup .tvtmp sweep can cover it on the next launch.
+    try { if (typeof destPath === 'string' && destPath) recordRestoreDir(path.dirname(destPath)); } catch (e) {}
     return { success: true, files: result && result.files ? result.files : 0, skipped: result && result.skipped ? result.skipped : 0 };
   } catch (err) {
     return { success: false, error: err && err.message ? err.message : String(err) };
@@ -2816,13 +2856,23 @@ ipcMain.handle('settings-get', async () => {
     if (fs.existsSync(settingsPath)) {
       // Secrets never leave main: the renderer gets *InVault flags
       // instead of the passwords/tokens themselves.
-      return stripSecretsFromSettings(JSON.parse(fs.readFileSync(settingsPath, 'utf-8')));
+      const stripped = stripSecretsFromSettings(JSON.parse(fs.readFileSync(settingsPath, 'utf-8')));
+      // obs8b #7/#8: the VPN view needs the last unlock's migration
+      // failures (a torn settings.json, a token that could not move)
+      // — carried here, never persisted (settings-save deletes it).
+      stripped.migrationFailures = vaultMigrationFailures.map((f) => ({ section: f.section, reason: f.reason }));
+      return stripped;
     }
   } catch (e) {}
+  // obs8b #8: even when settings.json is torn (unparseable) the
+  // renderer must still learn about the recorded 'settings' failure
+  // — the defaults below carry it, so the VPN view can say the file
+  // could not be read instead of "No credentials saved yet".
   return {
     theme: 'dark',
     language: 'en',
-    defaultBackupLocation: app.getPath('documents')
+    defaultBackupLocation: app.getPath('documents'),
+    migrationFailures: vaultMigrationFailures.map((f) => ({ section: f.section, reason: f.reason }))
   };
 });
 
@@ -2863,19 +2913,38 @@ ipcMain.handle('settings-save', async (event, settings) => {
   const next = (settings && typeof settings === 'object') ? JSON.parse(JSON.stringify(settings)) : {};
   if (!next.email || typeof next.email !== 'object') next.email = {};
   if (!next.vpn || typeof next.vpn !== 'object') next.vpn = {};
-  // Carry the saved-secret flags from disk: a save while the vault
-  // is locked sends blank password fields ("keep what is saved"),
-  // and the flags must not be lost just because nothing was typed.
+  // migrationFailures rides along on the settings object the
+  // renderer got from settings-get (obs8b #7/#8) — it is main-side
+  // state, never a setting to persist.
+  delete next.migrationFailures;
+  // obs8b fix #6 (b): re-run migration before the save, so a secret
+  // whose move failed at unlock is re-attempted now instead of being
+  // silently dropped by this save. afterVaultUnlocked refreshes
+  // vaultMigrationFailures and moves anything that can move now.
+  if (vaultKey) { try { afterVaultUnlocked(); } catch (e) {} }
+  // obs8b fix #6 (a): the save MUST merge with the on-disk
+  // settings.json for secret fields. The renderer sends a STRIPPED
+  // copy — it never carries a stored secret back — so writing `next`
+  // as-is deletes any plaintext secret still on disk (e.g. after a
+  // failed migration) and the old code then wrote *InVault flags
+  // copied blindly from disk, claiming a vault copy that did not
+  // exist. From here on: a plaintext secret the save never received
+  // is preserved on disk unless the vault really holds it, and an
+  // *InVault flag is written true only when the vault was just
+  // verified to hold that secret (or it was just stored there).
   const prevSettings = readSettingsFile();
-  if (prevSettings.email && prevSettings.email.smtpPassInVault) next.email.smtpPassInVault = true;
-  if (prevSettings.vpn) {
-    if (prevSettings.vpn.apiTokenInVault) next.vpn.apiTokenInVault = true;
-    if (prevSettings.vpn.oauthClientSecretInVault) next.vpn.oauthClientSecretInVault = true;
-  }
+  // The recorded restore dirs (obs8b #1) also ride on the settings
+  // object: a renderer copy that predates them must not drop them.
+  if (!Array.isArray(next.restoreDirs) && Array.isArray(prevSettings.restoreDirs)) next.restoreDirs = prevSettings.restoreDirs;
   const vaultExists = vault.vaultExists(app.getPath('userData'));
   function takeSecret(obj, field, secretName, label) {
     const value = obj[field];
     delete obj[field];
+    // Never trust an incoming flag: recompute it from the vault
+    // below. A flag the renderer echoed (from a plaintext-counts-as-
+    // saved strip, or from a stale disk copy) must not survive a
+    // save when the vault does not hold the secret.
+    delete obj[field + 'InVault'];
     if (typeof value === 'string' && value) {
       if (vaultKey) {
         try {
@@ -2895,11 +2964,25 @@ ipcMain.handle('settings-save', async (event, settings) => {
   takeSecret(next.email, 'smtpPass', 'smtp', 'smtp');
   takeSecret(next.vpn, 'apiToken', 'tailscale-api-token', 'apiToken');
   takeSecret(next.vpn, 'oauthClientSecret', 'tailscale-oauth-secret', 'oauthSecret');
+  // Preserve a plaintext secret this save never received, unless
+  // the vault now holds it (migration above just moved it, or it
+  // was already there): the renderer never sends stored secrets
+  // back, so a blank field means "keep", never "delete". When the
+  // plaintext is preserved the *InVault flag stays off — the flag
+  // must never claim a vault copy that does not exist.
+  function preservePlaintext(obj, prevObj, field, secretName) {
+    if (!obj || !prevObj || typeof prevObj !== 'object') return;
+    if (obj[field + 'InVault']) return; // in the vault: plaintext stays deleted
+    if (typeof prevObj[field] === 'string' && prevObj[field]) obj[field] = prevObj[field];
+  }
+  preservePlaintext(next.email, prevSettings.email, 'smtpPass', 'smtp');
+  preservePlaintext(next.vpn, prevSettings.vpn, 'apiToken', 'tailscale-api-token');
+  preservePlaintext(next.vpn, prevSettings.vpn, 'oauthClientSecret', 'tailscale-oauth-secret');
   fs.writeFileSync(settingsPath, JSON.stringify(next, null, 2));
   // Apply Start-with-Windows right away: saving the setting must
   // register/unregister the app at login without needing a restart.
   applyAutoStart();
-  return { success: true, secretsNotSaved: notSaved, needsMasterKey, needsUnlock };
+  return { success: true, secretsNotSaved: notSaved, needsMasterKey, needsUnlock, migrationFailures: vaultMigrationFailures.map((f) => ({ section: f.section, reason: f.reason })) };
 });
 
 // Send a test notification with the saved email settings — the SMTP
@@ -4618,6 +4701,13 @@ ipcMain.handle('vpn-key-expiry-state', async (event, auth) => {
 ipcMain.handle('vpn-verify-api', async (event, auth) => {
   // Entry gate (Problem 5): no saved state before the master password.
   if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+  // obs8b #7: the view needs the recorded migration failures even
+  // when the credential verifies, so a failed token can be warned
+  // about alongside "Connected".
+  const attachMig = (res) => {
+    try { res.migrationFailures = vaultMigrationFailures.map((f) => ({ section: f.section, reason: f.reason })); } catch (e) {}
+    return res;
+  };
   try {
     // A credential IS saved but the vault is locked: say so plainly
     // instead of "No API credential saved" — the token exists, the
@@ -4627,7 +4717,7 @@ ipcMain.handle('vpn-verify-api', async (event, auth) => {
     if (!vaultKey && vault.vaultExists(app.getPath('userData'))) {
       const s = readSettingsFile();
       if (s.vpn && (s.vpn.apiTokenInVault || s.vpn.oauthClientSecretInVault) && !s.vpn.apiToken && !s.vpn.oauthClientSecret) {
-        return { valid: false, error: 'The vault is locked — unlock it with your master password to use the saved credential.' };
+        return attachMig({ valid: false, error: 'The vault is locked — unlock it with your master password to use the saved credential.' });
       }
     }
     const resolved = resolveVpnAuth(auth);
@@ -4648,11 +4738,11 @@ ipcMain.handle('vpn-verify-api', async (event, auth) => {
         const detail = missing.every((f) => f.reason === missing[0].reason)
           ? (missing[0].reason || 'unknown error')
           : missing.map((f) => vaultMigrationSectionLabel(f.section) + ': ' + (f.reason || 'unknown error')).join('; ');
-        return { valid: false, via: r.via || null, error: 'VPN credentials could not be moved to the vault (' + detail + ') — re-enter them below.', missingScopes: r.missingScopes || null };
+        return attachMig({ valid: false, via: r.via || null, error: 'VPN credentials could not be moved to the vault (' + detail + ') — re-enter them below.', missingScopes: r.missingScopes || null });
       }
     }
-    return r;
-  } catch (e) { return { valid: false, error: e && e.message ? e.message : 'Could not check the credentials.' }; }
+    return attachMig(r);
+  } catch (e) { return attachMig({ valid: false, error: e && e.message ? e.message : 'Could not check the credentials.' }); }
 });
 ipcMain.handle('vpn-install-connect', async (event, adminCreds) => {
   // Entry gate (Problem 5): no saved state before the master password.
@@ -5779,6 +5869,9 @@ ipcMain.handle('job-restore', async (event, jobId) => {
   }
   const restoreEngine = new RestoreEngine();
   const result = await restoreEngine.restore_all(job.result.backup_path, restoreDir, restorePassword, { zipPassword: restoreZipPassword });
+  // obs8b fix #1: remember the (default) restore dir used here, so
+  // the startup .tvtmp sweep can cover it on the next launch.
+  if (result && result.success !== false) recordRestoreDir(restoreDir);
 
   return { success: result.success, files_restored: result.files_restored || 0, errors: result.errors || [] };
 });

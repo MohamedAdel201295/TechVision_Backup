@@ -282,7 +282,10 @@ class BackupState {
       fs.renameSync(tmp, this.stateFile);
       return true;
     } catch (e) {
-      try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (e2) {}
+      // Retry the remove: destroy() closes the fd asynchronously, so a
+      // single unlinkSync() in the same tick can fail EPERM on Windows
+      // while the handle is still open (see tvb.unlinkWithRetry).
+      tvb.unlinkWithRetry(tmp);
       // The state is advisory (a stale state only costs a re-backup),
       // so a failed save must never fail the backup itself.
       console.error('Error saving backup state:', e.message);
@@ -624,7 +627,10 @@ class BackupEngine {
         try { ws.destroy(); } catch (e) {}
         // A failed copy must not leave a truncated file behind that
         // looks like a successful backup — remove the partial file.
-        try { if (fs.existsSync(dest)) fs.unlinkSync(dest); } catch (e) {}
+        // Retry the remove: the stream destroy() above closes the fd
+        // asynchronously, so a single unlinkSync() can fail EPERM on
+        // Windows while the handle is still open (tvb.unlinkWithRetry).
+        tvb.unlinkWithRetry(dest);
         reject(err);
       };
       rs.on('data', chunk => {
@@ -1247,7 +1253,11 @@ class BackupEngine {
         if (plainCopy) {
           try { if (fs.existsSync(copyDir)) fs.rmSync(copyDir, { recursive: true, force: true }); } catch (e) {}
         } else {
-          try { if (fs.existsSync(artifactPath)) fs.unlinkSync(artifactPath); } catch (e) {}
+          // Retry the remove: the output stream was just destroyed and
+          // its fd closes asynchronously, so a single unlinkSync()
+          // can fail EPERM on Windows and leave the partial artifact
+          // behind (tvb.unlinkWithRetry: 3 attempts, never throws).
+          tvb.unlinkWithRetry(artifactPath);
         }
       } else {
         result.error_messages.push(err.message);
@@ -1258,7 +1268,9 @@ class BackupEngine {
         // that did copy (only the failed file's partial is removed,
         // in _copyPlainFile).
         if (!plainCopy) {
-          try { if (fs.existsSync(artifactPath)) fs.unlinkSync(artifactPath); } catch (e) {}
+          // Retry the remove (same Windows close race as the cancel
+          // path above — tvb.unlinkWithRetry: 3 attempts, never throws).
+          tvb.unlinkWithRetry(artifactPath);
         }
       }
     } finally {
@@ -1830,13 +1842,18 @@ class BackupEngine {
         if (plainCopyInc) {
           try { if (fs.existsSync(copyDirInc)) fs.rmSync(copyDirInc, { recursive: true, force: true }); } catch (e) {}
         } else {
-          try { if (fs.existsSync(artifactPathInc)) fs.unlinkSync(artifactPathInc); } catch (e) {}
+          // Retry the remove: same Windows close race as the full
+          // backup cancel path (tvb.unlinkWithRetry: 3 attempts,
+          // never throws).
+          tvb.unlinkWithRetry(artifactPathInc);
         }
       } else {
         result.error_messages.push(err.message);
         this.log('error', `Incremental backup failed: ${err.message}`);
         if (!plainCopyInc) {
-          try { if (fs.existsSync(artifactPathInc)) fs.unlinkSync(artifactPathInc); } catch (e) {}
+          // Retry the remove (same Windows close race — see the cancel
+          // path above; tvb.unlinkWithRetry: 3 attempts, never throws).
+          tvb.unlinkWithRetry(artifactPathInc);
         }
       }
     } finally {

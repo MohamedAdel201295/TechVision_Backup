@@ -197,6 +197,10 @@
         return false;
       }
       settings = next;
+      // obs8b #6 (b): the save re-ran migration — refresh the
+      // recorded failures so the VPN view does not keep warning
+      // about a secret that just moved into the vault.
+      if (res && Array.isArray(res.migrationFailures)) settings.migrationFailures = res.migrationFailures;
       // A password just stored in the vault must not sit in the field
       // or in the in-memory settings: the next save reads the fields,
       // and a blank field means "keep what is saved".
@@ -4207,6 +4211,10 @@
         return res;
       }
       settings = next;
+      // obs8b #6 (b): the save re-ran migration — refresh the
+      // recorded failures so the VPN view does not keep warning
+      // about a secret that just moved into the vault.
+      if (res && Array.isArray(res.migrationFailures)) settings.migrationFailures = res.migrationFailures;
       // A secret just stored in the vault leaves the field: the next
       // save reads the fields, and a blank field means "keep it".
       var notSaved = (res && res.secretsNotSaved) || [];
@@ -4314,6 +4322,26 @@
     if (/not installed/.test(e)) return 'Tailscale is not installed';
     return e.length > 80 ? e.slice(0, 80) + '…' : (e || 'did not work');
   }
+  // obs8b #7/#8: a recorded migration failure is shown in the VPN
+  // view, not just in the unlock log. `failures` is the list main
+  // attaches to vpn-verify-api results and to settings-get
+  // (settings.migrationFailures). Only VPN-secret failures warn here;
+  // a 'settings' failure is handled by the caller (it means the app
+  // cannot even prove a credential existed).
+  function vpnMigrationWarning(failures) {
+    var list = (failures && Array.isArray(failures)) ? failures : [];
+    var vpnFails = list.filter(function (f) { return f && (f.section === 'apiToken' || f.section === 'oauthSecret'); });
+    if (!vpnFails.length) return '';
+    var label = function (f) { return f.section === 'apiToken' ? 'API token' : 'OAuth client secret'; };
+    return ' Warning: the saved ' + vpnFails.map(function (f) { return label(f) + ' could not be moved to the vault' + (f.reason ? ' (' + f.reason + ')' : '') + ' — it is still in plain text and is not used; re-enter it below.'; }).join(' ');
+  }
+  function vpnSettingsFailure(failures) {
+    var list = (failures && Array.isArray(failures)) ? failures : [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && list[i].section === 'settings') return list[i];
+    }
+    return null;
+  }
   async function refreshVpnApiCredsStatus(force) {
     var word = $('vpnApiCredsStatusWord');
     var line = $('vpnApiCredsStatus');
@@ -4325,7 +4353,27 @@
     // hero above ("Tailscale connection"), this one is always the
     // API sign-in, so a lone "Disconnected" can never be read as
     // the VPN itself being down.
-    if (!auth) { setWord('· Not saved', ''); setLine('No credentials saved yet — save an OAuth client or a token below, and this line will say whether it works.'); return { valid: false, error: 'No credentials saved.' }; }
+    if (!auth) {
+      // obs8b #8: a torn settings.json records a 'settings' failure
+      // at unlock — the app cannot prove a VPN credential existed,
+      // so say the file could not be read instead of the plain
+      // "No credentials saved yet".
+      var settingsFail = vpnSettingsFailure(settings.migrationFailures);
+      if (settingsFail) {
+        setWord('· Settings unreadable', 'vpn-creds-bad');
+        setLine('Settings file could not be read — credentials may exist but could not be loaded' + (settingsFail.reason ? ' (' + settingsFail.reason + ')' : '') + '.');
+        return { valid: false, error: 'Settings file could not be read.' };
+      }
+      // obs8b #7 (no-auth side): a VPN secret failed to migrate and
+      // nothing verifies — say so instead of "No credentials saved".
+      var noAuthWarn = vpnMigrationWarning(settings.migrationFailures);
+      if (noAuthWarn) {
+        setWord('· Not saved — could not be moved to the vault', 'vpn-creds-bad');
+        setLine('No usable credentials saved.' + noAuthWarn);
+        return { valid: false, error: 'VPN credentials could not be moved to the vault.' };
+      }
+      setWord('· Not saved', ''); setLine('No credentials saved yet — save an OAuth client or a token below, and this line will say whether it works.'); return { valid: false, error: 'No credentials saved.' };
+    }
     if (!force && Date.now() - vpnApiCredsLastVerify < 60000) return null;
     if (vpnApiCredsVerifying) return null;
     if (!api || typeof api.vpnVerifyApi !== 'function') return null;
@@ -4337,6 +4385,12 @@
       vpnApiCredsLastVerify = Date.now();
       if (r && r.valid) {
         var via = r.via === 'oauth' ? 'OAuth client' : (r.via === 'token' ? 'API token' : 'credentials');
+        // obs8b #7: the credential that verified may not be the only
+        // saved one — a token whose migration failed stays plaintext
+        // and unused while OAuth verifies, so "Connected" alone would
+        // hide it. Warn alongside Connected (the verify result
+        // carries the failures; settings-get is the fallback).
+        var migWarn = vpnMigrationWarning((r && r.migrationFailures) || settings.migrationFailures);
         // "Connected" proves the credential authenticates, not that it
         // can do everything: a valid credential can still be missing
         // the devices:routes scope, and that must be said explicitly
@@ -4357,11 +4411,11 @@
           var scopeNote = missingWriteRoute
             ? 'Route approval needs the devices:routes scope, so approval will fail until it is added.'
             : 'The app cannot read the state those scopes cover, so it cannot confirm or approve routes automatically.';
-          setLine('Connected — the ' + via + ' works with the Tailscale API, but the scope check found it is missing the ' + missing + ' scope' + (r.missingScopes.length > 1 ? 's' : '') + '. ' + scopeNote + ' ' + (r.via === 'oauth' ? 'Add the scope to the OAuth client in the Tailscale admin console (Settings → Trust credentials), then save it again.' : 'Use a token from a user who has the scope, or an OAuth client with the scope.'));
+          setLine('Connected — the ' + via + ' works with the Tailscale API, but the scope check found it is missing the ' + missing + ' scope' + (r.missingScopes.length > 1 ? 's' : '') + '. ' + scopeNote + ' ' + (r.via === 'oauth' ? 'Add the scope to the OAuth client in the Tailscale admin console (Settings → Trust credentials), then save it again.' : 'Use a token from a user who has the scope, or an OAuth client with the scope.') + migWarn);
           return { valid: true, via: r.via, missingScopes: r.missingScopes };
         }
         setWord('· Connected', 'vpn-creds-ok');
-        setLine('Connected — the ' + via + ' works with the Tailscale API.');
+        setLine('Connected — the ' + via + ' works with the Tailscale API.' + migWarn);
         return { valid: true, via: r.via };
       } else {
         var err = (r && r.error) || 'the credentials did not work.';
