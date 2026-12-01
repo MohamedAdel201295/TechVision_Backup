@@ -62,18 +62,21 @@ async function sendMail(userDataDir, subject, text, emailSettings) {
   }
   try {
     const port = Number(email.smtpPort) || 465;
-    // Port decides the encryption: 465 = implicit SSL, 587 = STARTTLS.
-    // Company mail servers usually run on one of these two.
-    // requireTLS on 587: STARTTLS used to be opportunistic, so on a
-    // network that strips it the credentials and the mail went in
-    // cleartext. Now the send fails loudly instead.
+    // Port decides the encryption: 465 = implicit SSL, anything else =
+    // STARTTLS. requireTLS on every non-465 port: STARTTLS used to be
+    // opportunistic on ports other than 587, so on a network that
+    // strips it — or a server that never offers it — the credentials
+    // and the mail went in cleartext. Now the send fails loudly
+    // instead (nodemailer sends STARTTLS even when unadvertised and
+    // errors out when the upgrade fails, so no password is ever sent
+    // over a plaintext connection).
     // Timeouts: a hung SMTP server used to stall the main process
     // indefinitely (no timeout was set at all).
     const transporter = nodemailer.createTransport({
       host: email.smtpHost || 'smtp.gmail.com',
       port: port,
       secure: port === 465,
-      requireTLS: port === 587,
+      requireTLS: port !== 465,
       connectionTimeout: 30000,
       greetingTimeout: 30000,
       socketTimeout: 30000,

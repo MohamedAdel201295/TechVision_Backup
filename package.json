@@ -21,7 +21,7 @@
     "yauzl": "^3.4.0"
   },
   "devDependencies": {
-    "electron": "^32.0.0",
+    "electron": "^45.5.0",
     "electron-builder": "^26.18.0",
     "javascript-obfuscator": "^4.1.0"
   },
@@ -64,6 +64,6 @@
     }
   },
   "allowScripts": {
-    "electron@32.3.3": true
+    "electron@45.5.0": true
   }
 }

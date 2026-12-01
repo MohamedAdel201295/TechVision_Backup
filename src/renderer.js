@@ -116,12 +116,33 @@
     var lightBox = $('settingLightTheme');
     if (lightBox) lightBox.checked = (t === 'light');
   }
+  /* Vault-gate theme (2026-12-01): apply the saved theme BEFORE the
+     gate shows, from the theme-only channel — settings-get returns
+     dark defaults while the gate is locked, so loadSettings() alone
+     can never theme the unlock modal. Dark stays the default when
+     nothing is saved or the channel is unavailable. */
+  async function applySavedThemeEarly() {
+    if (!api || typeof api.getTheme !== 'function') return;
+    try {
+      var r = await api.getTheme();
+      if (r && (r.theme === 'light' || r.theme === 'dark')) applyTheme(r.theme);
+    } catch (e) { /* keep the dark default */ }
+  }
   async function loadSettings() {
     if (!api || typeof api.getSettings !== 'function') return;
     try {
       var s = await api.getSettings();
       settings = (s && typeof s === 'object') ? s : {};
-      applyTheme(settings.theme || settings.appearance || 'dark');
+      // While the gate is closed settings-get returns dark defaults,
+      // not the saved theme — a re-lock (tray) would flip the gate
+      // back to dark through blankUI. Ask the theme-only channel
+      // instead; once unlocked, the saved theme comes from settings.
+      if (gateClosed && typeof api.getTheme === 'function') {
+        try {
+          var tr = await api.getTheme();
+          applyTheme((tr && tr.theme) || settings.theme || settings.appearance || 'dark');
+        } catch (e) { applyTheme(settings.theme || settings.appearance || 'dark'); }
+      } else applyTheme(settings.theme || settings.appearance || 'dark');
       if ($('settingAutoStart')) $('settingAutoStart').checked = settings.autoStart !== false;
       var em = (settings.email && typeof settings.email === 'object') ? settings.email : {};
       if ($('settingEmailEnabled')) $('settingEmailEnabled').checked = em.enabled === true;
@@ -166,7 +187,20 @@
     });
     try {
       var res = await api.saveSettings(next);
+      // A refused save (the gate is locked, or any other error) must
+      // not look like a success: nothing was written, so keep the
+      // typed password in the field, keep smtpPassInVault false, and
+      // say so instead of toasting "Settings saved".
+      if (!res || res.success === false) {
+        if (res && res.error === 'GATE_LOCKED') toast('Settings not saved', 'The settings were not saved because the app is locked. Unlock the app first.', 'error');
+        else toast('Settings not saved', (res && res.error) || 'Could not save settings.', 'error');
+        return false;
+      }
       settings = next;
+      // obs8b #6 (b): the save re-ran migration — refresh the
+      // recorded failures so the VPN view does not keep warning
+      // about a secret that just moved into the vault.
+      if (res && Array.isArray(res.migrationFailures)) settings.migrationFailures = res.migrationFailures;
       // A password just stored in the vault must not sit in the field
       // or in the in-memory settings: the next save reads the fields,
       // and a blank field means "keep what is saved".
@@ -193,8 +227,10 @@
         var unlocked = await offerVaultUnlockThen(function () { saveSettings(); }, 'The vault is locked. Enter your master password to save the email password.');
         if (!unlocked) toast('Vault is locked', 'The password was not saved because the vault is locked.', 'warning');
       }
+      return true;
     } catch (e) {
       toast('Settings failed', e && e.message ? e.message : 'Could not save settings.', 'error');
+      return false;
     }
   }
 
@@ -353,30 +389,70 @@
         });
         tds[2].appendChild(stopBtn);
       }
-      tr.dataset.dest = job.destination || '';
-      tr.addEventListener('click', function () { openDrawer(job); });
+      // Review 1b #4 (renderer completion): the row carries the
+      // destination of the RUN it represents — the latest run's OWN
+      // destination (see storageDestForJob) — not the merged job's
+      // top-level destination, which is the template's and may have
+      // been edited since the run wrote. A pre-fix run with no own
+      // destination falls back to the job destination, as before.
+      tr.dataset.dest = storageDestForJob(job) || '';
+      // Review 1 #2: the row carries its JOB IDENTITY, not just its
+      // destination string — the storage lookup resolves the job by
+      // id (never by name: two jobs may share a name) and the
+      // destination is the latest run's OWN destination, falling
+      // back to the merged job's destination for pre-fix runs with
+      // none (see storageDestForJob, review 1b #4).
+      tr.dataset.jobId = job.id || '';
+      tr.addEventListener('click', function () { selectStorageJob(job); openDrawer(job); });
       body.appendChild(tr);
     });
-    // The list was just re-built: if the mouse is still over a row,
-    // re-apply the hover — a re-render replaces the row element, and
-    // a stationary mouse fires no new mouseover to restore it.
-    if (storageHoverDest !== null) {
-      var hoveredRow = body.querySelector('tr:hover');
-      if (hoveredRow) showStorageHover(hoveredRow.dataset.dest || '');
-      else clearStorageHover();
-    }
+    // Review 1 #2 (sticky): the card keeps the last selected job's
+    // storage across re-builds — a rebuild never clears it, and the
+    // re-apply below keys off the stored selection, never off :hover
+    // (a fresh row under a stationary mouse may not match :hover yet,
+    // and the old guard cleared the card in exactly that case).
+    // loadJobs() calls refreshStorageCard() right after renderStats(),
+    // which re-renders the sticky selection; nothing more is needed
+    // here.
   }
-  /* Storage donut: EMPTY by default (dictation #1) — it shows a
-     job's storage only while a Recent row is hovered/selected, and
-     clears again on mouse-leave, even after a run finishes. The
-     latest backup's destination is still tracked in storageDest for
-     "Open Location" (it opens the latest backup's folder when
-     nothing is hovered), but it is never displayed on its own. A
-     failed read shows "—", never a fake number. A request token
-     keeps a slow hover read from overwriting a newer revert
-     (round 2 #6). */
+  /* Storage donut — review 1 #2 (supersedes dictation #1 and the
+     batch-1 "clears on leave" rule): EMPTY by default, but once a
+     Recent row is hovered/selected the card shows THAT job's storage
+     and KEEPS showing it — leaving the list, or a background refresh
+     rebuilding the list, never clears it back to dashes.
+     ROOT CAUSE (verified in code + rig probe): the old lookup keyed
+     the card off the row's bare destination string
+     (tr.dataset.dest). A job whose merged destination is empty —
+     e.g. a legacy run record with no jobId, keyed by NAME in main's
+     merge and carrying no destination and no template — resolved to
+     '' and the card showed all dashes, as if the row did not exist
+     at all. The lookup is now by JOB IDENTITY: the row carries its
+     job id, the job is found by id (never by name — two jobs may
+     share a name), and the destination resolves from the latest
+     run's OWN destination first, falling back to the job's
+     destination for pre-fix runs with none (run records carry
+     their destination; see storageDestForJob, review 1b #4). A row whose destination cannot be resolved
+     at all shows all dashes with a "No destination" note on the
+     drive line (review 1b #3) — it never keeps showing the previous
+     job's storage.
+     The latest backup's destination is still tracked in storageDest
+     for "Open Location" (it opens the latest backup's folder when
+     nothing is selected). A failed drive read shows "—", never a
+     fake number. A request token keeps a stale read from overwriting
+     a newer selection (round 2 #6). */
   var storageDest = '';
   var storageReq = 0;
+  var storageShownDest = ''; // destination currently displayed on the card
+  // Sticky selection: { jobId, dest } of the last row hovered or
+  // clicked. Set on hover/click, never cleared on mouse-leave or by
+  // a background refresh — the card keeps showing this job's storage
+  // until another row is selected. A row with NO resolvable
+  // destination is also sticky (review 1b #3): it replaces the card
+  // with all dashes + a "no destination" note instead of keeping
+  // the previous job's storage; storageNoDest marks that state.
+  var storageSelected = null;
+  var storageNoDest = false;
+  var storageHoverTimer = null;
   /* Drive-usage reads, guarded (round 3): a dead share / sleeping
      drive answers slowly or never, so reads are cached per destination
      (30s), duplicate in-flight reads for the same destination share
@@ -427,6 +503,7 @@
     return p;
   }
   async function renderStorageFor(dest, req) {
+    syncOpenLocationBtn();
     var pctEl = $('dashStoragePct'); if (!pctEl) return;
     var arc = $('dashDonutArc');
     var set = function (id, v) {
@@ -438,12 +515,26 @@
       if (id === 'dashStoragePct') el.classList.toggle('donut-narrow', String(v).length >= 4);
     };
     if (!dest) {
+      // Empty by default — but ONLY when nothing is selected. A
+      // sticky RESOLVABLE selection is never cleared by an empty
+      // render (that was the old "revert on leave": a background
+      // refresh landing mid-hover discarded the hover read and left
+      // dashes). A sticky NO-DESTINATION selection (review 1b #3)
+      // renders as all dashes with a "no destination" note instead
+      // of keeping the previous job's storage.
+      if (storageSelected && !storageNoDest) return;
       if (req !== storageReq) return;
+      storageShownDest = '';
       set('dashStoragePct', '—');
       set('dashUsed', '—'); set('dashFree', '—'); set('dashTotal', '—');
-      // Empty by default (dictation #1): the card shows a job's
-      // storage only while a Recent row is hovered. When jobs exist
-      // the hint says so; with no jobs at all it says there are none.
+      if (storageNoDest) {
+        set('dashStorageDrive', 'No destination — this backup has no destination folder.');
+        if (arc) arc.setAttribute('stroke-dasharray', '0 339.292');
+        return;
+      }
+      // The card shows a job's storage only once a Recent row is
+      // hovered/selected. When jobs exist the hint says so; with no
+      // jobs at all it says there are none.
       var anyJob = jobs.some(function (j) { return j.type !== 'TEMPLATE'; });
       set('dashStorageDrive', anyJob ? 'Hover a backup job to see its storage.' : 'No backups yet — run a job to see storage.');
       if (arc) arc.setAttribute('stroke-dasharray', '0 339.292');
@@ -451,11 +542,12 @@
     }
     set('dashStorageDrive', dest);
     if (!api || typeof api.getDriveUsage !== 'function') return;
-    // A hover preview switches the card to another job's drive: show
-    // the neutral placeholder at once instead of the previous job's
-    // numbers while the read is in flight. The default card (no hover)
-    // keeps its old values until the fresh read lands — no flicker.
-    if (storageHoverDest !== null) {
+    // Switching the card to another job's drive: show the neutral
+    // placeholder at once instead of the previous job's numbers
+    // while the read is in flight. Re-rendering the SAME drive the
+    // card already shows keeps its old values until the fresh read
+    // lands — no flicker on background refreshes.
+    if (dest !== storageShownDest) {
       set('dashStoragePct', '—');
       set('dashUsed', '—'); set('dashFree', '—'); set('dashTotal', '—');
     }
@@ -463,6 +555,10 @@
       var r = await getDriveUsageCached(dest);
       if (req !== storageReq) return;
       if (!r || !r.success) {
+        // The drive itself is unreadable (unplugged, sleeping): the
+        // card says so plainly for THIS destination instead of
+        // showing another drive's numbers.
+        storageShownDest = dest;
         set('dashStoragePct', '—');
         set('dashUsed', '—'); set('dashFree', '—'); set('dashTotal', '—');
         set('dashStorageDrive', dest + ' — could not read drive usage.');
@@ -472,6 +568,7 @@
       var total = r.total, free = r.free, used = Math.max(0, total - free);
       var pct = total > 0 ? Math.round((used / total) * 100) : 0;
       var C = 339.292;
+      storageShownDest = dest;
       if (arc) arc.setAttribute('stroke-dasharray', (pct / 100 * C).toFixed(1) + ' ' + C);
       set('dashStoragePct', pct + '%');
       set('dashUsed', formatBytes(used));
@@ -479,50 +576,135 @@
       set('dashTotal', formatBytes(total));
     } catch (e) {
       if (req !== storageReq) return;
+      storageShownDest = dest;
       set('dashStoragePct', '—');
     }
   }
   async function refreshStorageCard() {
     var pctEl = $('dashStoragePct'); if (!pctEl) return;
-    // Track the latest destination for "Open Location" only — the
-    // card itself stays empty unless a hover is on screen.
+    // Track the latest destination for "Open Location" only.
     var last = lastCompletedRun(jobs.filter(function (j) { return j.type !== 'TEMPLATE'; }));
     storageDest = last ? (last.destination || '') : '';
-    // A hover preview is on screen: a background refresh must not
-    // clobber it — the revert happens on mouseleave instead.
-    if (storageHoverDest !== null) return;
-    var req = ++storageReq;
-    await renderStorageFor('', req);
+    // Sticky (review 1 #2): a selection survives background refreshes
+    // — re-read ITS drive (cached, so this is cheap) instead of
+    // clearing the card. Only with no selection does the card go back
+    // to its empty default.
+    if (storageSelected) {
+      var req = ++storageReq;
+      await renderStorageFor(storageSelected.dest, req);
+      return;
+    }
+    var req2 = ++storageReq;
+    await renderStorageFor('', req2);
   }
-  /* Hover preview (round 2 #6, dictation #1): hovering a row in
-     Recent Backup Jobs shows THAT job's backup storage in the card
-     at once — its destination, donut %, Used/Free/Total. Leaving
-     the list reverts to EMPTY (the card shows nothing by default).
-     The hover never touches storageDest (the "Open Location"
-     cache), so the revert is a plain forced refresh. */
-  var storageHoverDest = null;
-  var storageHoverTimer = null;
+  /* Storage selection (round 2 #6, review 1 #2): hovering — or
+     clicking — a row in Recent Backup Jobs shows THAT job's backup
+     storage in the card at once: its destination, donut %,
+     Used/Free/Total. The selection is by job id (never by name) and
+     STICKY: leaving the list never clears it, and neither does a
+     background refresh. The selection never touches storageDest (the
+     "Open Location" cache). */
+  /* Resolve a job's destination for the card, by identity: the
+     LATEST run's OWN destination first — that is where the run the
+     Recent row represents actually wrote (review 1b #4: the merged
+     job's top-level destination is the template's, which may have
+     been edited since the run). A pre-fix run record carries no own
+     destination (''), so it falls back to the job's destination,
+     exactly as main.js runFromRecord documents; and a job whose
+     merged destination is empty too falls back to any run's OWN
+     destination (the review-1 legacy case). A job with no
+     destination anywhere resolves to '' — and selectStorageJob
+     renders the card as all dashes with a "no destination" note
+     (review 1b #3). */
+  /* The run a Recent row represents: the latest run by timestamp
+     (ties: the last one in the list, matching merge order). */
+  function latestRunForJob(job) {
+    var runs = (job && (job.runs || (job.raw && job.raw.runs))) || [];
+    var best = null, bestT = -1;
+    runs.forEach(function (r) {
+      if (!r) return;
+      var t = r.timestamp ? new Date(r.timestamp).getTime() : 0;
+      if (isNaN(t)) t = 0;
+      if (!best || t >= bestT) { best = r; bestT = t; }
+    });
+    return best;
+  }
+  function storageDestForJob(job) {
+    if (!job) return '';
+    var latest = latestRunForJob(job);
+    if (latest && latest.destination) return latest.destination;
+    if (job.destination) return job.destination;
+    var runs = job.runs || (job.raw && job.raw.runs) || [];
+    var best = null, bestT = -1;
+    runs.forEach(function (r) {
+      if (!r || !r.destination) return;
+      var t = r.timestamp ? new Date(r.timestamp).getTime() : 0;
+      if (isNaN(t)) t = 0;
+      if (!best || t >= bestT) { best = r; bestT = t; }
+    });
+    return best ? best.destination : '';
+  }
+  /* The selection itself: review 1b #3 — a row with no resolvable
+     destination does NOT keep the previous job's storage on the
+     card: the card goes to all dashes with a "no destination" note
+     on the drive line. Resolvable rows stay sticky exactly as
+     before (review 1 #2). */
+  /* Review 1c: the "Open Location" button must never open the wrong
+     folder. While a no-destination row is selected it is disabled
+     (greyed out); the click handler guards the same state, so even a
+     programmatic click cannot open the latest backup's folder. The
+     state is synced at the top of renderStorageFor, which runs on
+     every selection change and background refresh. */
+  function syncOpenLocationBtn() {
+    var dopen = $('dashOpenLocation');
+    if (!dopen) return;
+    var noDest = !!(storageSelected && storageNoDest);
+    dopen.disabled = noDest;
+    dopen.title = noDest ? 'No destination — this backup has no destination folder.' : '';
+  }
+  function selectStorageJob(job) {
+    if (!job) return;
+    var dest = storageDestForJob(job);
+    if (!dest) {
+      if (storageSelected && storageNoDest && storageSelected.jobId === (job.id || '')) return;
+      storageSelected = { jobId: job.id || '', dest: '' };
+      storageNoDest = true;
+      var req0 = ++storageReq;
+      renderStorageFor('', req0);
+      return;
+    }
+    storageNoDest = false;
+    if (storageSelected && storageSelected.jobId === job.id && storageSelected.dest === dest) return;
+    storageSelected = { jobId: job.id || '', dest: dest };
+    var req = ++storageReq;
+    renderStorageFor(dest, req);
+  }
   /* Debounced (round 3): sweeping the mouse across rows used to fire
      a drive read per row. The read only starts 150ms after the mouse
-     settles on a row, so a quick pass costs nothing. */
-  function showStorageHover(dest) {
+     settles on a row, so a quick pass costs nothing. The hover
+     resolves the row's JOB by id — never by name and never by the
+     bare destination string alone. */
+  function showStorageHover(jobId, dest) {
     if (storageHoverTimer) { clearTimeout(storageHoverTimer); storageHoverTimer = null; }
-    if (dest === storageHoverDest) return;
+    if (storageSelected && storageSelected.jobId === jobId && storageSelected.dest === dest) return;
     storageHoverTimer = setTimeout(function () {
       storageHoverTimer = null;
-      if (dest === storageHoverDest) return;
-      storageHoverDest = dest;
-      var req = ++storageReq;
-      renderStorageFor(dest, req);
+      var job = null;
+      if (jobId) {
+        for (var i = 0; i < jobs.length; i++) { if (jobs[i].id === jobId) { job = jobs[i]; break; } }
+      }
+      if (job) selectStorageJob(job);
+      else if (dest) {
+        // The row's job is gone from the list (deleted mid-hover):
+        // fall back to the row's own destination rather than nothing.
+        if (!storageSelected || storageSelected.dest !== dest) {
+          storageSelected = { jobId: jobId || '', dest: dest };
+          storageNoDest = false;
+          var req = ++storageReq;
+          renderStorageFor(dest, req);
+        }
+      }
     }, 150);
-  }
-  function clearStorageHover() {
-    // A hover that has not fired yet must not fire after the mouse
-    // left — otherwise it would re-show a preview nobody is on.
-    if (storageHoverTimer) { clearTimeout(storageHoverTimer); storageHoverTimer = null; }
-    if (storageHoverDest === null) return;
-    storageHoverDest = null;
-    refreshStorageCard();
   }
 
   /* ---------- history list ---------- */
@@ -644,7 +826,14 @@
        on navigation. A view reached from elsewhere (Back button, jump
        button, Quick Action) shows in the main area on the right while
        the sidebar stays exactly as the user left it. */
-    if (name === 'jobs') renderJobsView();
+    if (name === 'jobs') {
+      /* Review 1 #3: opening the Jobs page never auto-selects a row
+         — the table is full-width with no details panel until the
+         user clicks a row. (Background refreshes via loadJobs() keep
+         the selection; only entering the view clears it.) */
+      jobsSelectedId = null;
+      renderJobsView();
+    }
     if (name === 'logs') { renderLogs(currentLogTab); startLogsAutoRefresh(); }
     else stopLogsAutoRefresh();
     /* The dashboard has nowhere to go back to — hiding its back bar
@@ -665,7 +854,13 @@
     if (name === 'dashboard' || name === 'jobs' || name === 'logs') {
       lastBackupView = name; applyModuleUI('backup');
       setBackTitle('Backup');
-      setAppTitle('Backup Dashboard', 'Manage backups, monitor jobs, and protect your data.');
+      /* Review 1 #7: the big top title is the PAGE title, not the
+         module name — "Backup Dashboard" stays only on the Dashboard
+         itself. Jobs and Logs carry their own titles (their view
+         heads already say "Jobs" / "Logs"). */
+      if (name === 'dashboard') setAppTitle('Backup Dashboard', 'Manage backups, monitor jobs, and protect your data.');
+      else if (name === 'jobs') setAppTitle('Jobs', 'Every backup job — pick one to see its details, run it, or edit it.');
+      else setAppTitle('Logs', 'Today\'s tasks, what finished, what failed or is still waiting for its drive — and the full log.');
     }
     if (name === 'settings') {
       /* A full page, not a drawer: it belongs to the Backup module
@@ -678,17 +873,21 @@
     if (name === 'wizard') {
       /* In-place wizard: it belongs to the Backup module but is NOT
          a lastBackupView — Back / Cancel returns to the view it was
-         opened from (wizardReturnView). */
+         opened from (wizardReturnView). Review 1 #7: the header is
+         "< Back" + "Backup" (the module name) — the card keeps its
+         own title "New Backup Job" (h1 #wizardTitle, unchanged). */
       applyModuleUI('backup');
-      setBackTitle('New Backup Job');
-      setAppTitle('New Backup Job', 'Five quick steps — pick folders, options and encryption.');
+      setBackTitle('Backup');
+      setAppTitle('Backup', 'Five quick steps — pick folders, options and encryption.');
     }
     if (name === 'restore') {
       /* Same rule as the wizard: Back / Cancel returns to
-         wizardReturnView, never to the dashboard unconditionally. */
+         wizardReturnView, never to the dashboard unconditionally.
+         Review 1 #7: the header is "< Back" + "Backup" — the card
+         keeps its own title "Restore Backup" (unchanged). */
       applyModuleUI('backup');
-      setBackTitle('Restore');
-      setAppTitle('Restore Backup', 'Pick a .zip backup file and a folder to restore it into.');
+      setBackTitle('Backup');
+      setAppTitle('Backup', 'Pick a .zip backup file and a folder to restore it into.');
     }
     if (name === 'cloud') {
       lastBackupView = name;
@@ -755,9 +954,17 @@
     var h = document.createElement('h3'); h.className = 'job-name'; h.textContent = job.name;
     var meta = document.createElement('div'); meta.className = 'job-meta';
     var pill = document.createElement('span'); pill.className = 'pill ' + pillClass(status, run.type || 'full'); pill.textContent = status;
-    var when = document.createElement('span'); when.textContent = ' ' + formatDate(run.timestamp);
+    /* Review 1 #6: every run shows its start time, its end time and
+       whether it was scheduled or manual. End time is the existing
+       timestamp field; start time is run.startedAt (ISO string, or
+       null when the run never started — shown as "—"); origin is
+       run.origin ('scheduled' | 'manual', "—" when unknown, e.g. a
+       run still waiting for its drive). */
+    var started = document.createElement('span'); started.textContent = ' Started ' + (run.startedAt ? formatDate(run.startedAt) : '—');
+    var when = document.createElement('span'); when.textContent = ' Ended ' + formatDate(run.timestamp);
+    var origin = document.createElement('span'); origin.textContent = ' ' + (run.origin === 'scheduled' ? 'Scheduled' : run.origin === 'manual' ? 'Manual' : '—');
     var files = document.createElement('span'); files.textContent = ' ' + safeNum(run.files, 0) + ' files · ' + formatBytes(run.size);
-    meta.appendChild(pill); meta.appendChild(when); meta.appendChild(files);
+    meta.appendChild(pill); meta.appendChild(started); meta.appendChild(when); meta.appendChild(origin); meta.appendChild(files);
     body.appendChild(h); body.appendChild(meta);
     var pathLine = document.createElement('div'); pathLine.className = 'job-path';
     pathLine.textContent = (job.source || '—') + '  →  ' + (job.destination || '—');
@@ -817,7 +1024,8 @@
       var r = it.run;
       return (it.job.id || it.job.name) + '|' + (r.timestamp || '') + '|' +
         String(r.status || (r.success ? 'COMPLETED' : 'FAILED')).toUpperCase() + '|' +
-        safeNum(r.files, 0) + '|' + (r.size || 0) + '|' + (r.error || '') + '|' + (it.waiting ? 'W' : '');
+        safeNum(r.files, 0) + '|' + (r.size || 0) + '|' + (r.error || '') + '|' + (it.waiting ? 'W' : '') + '|' +
+        (r.startedAt || '') + '|' + (r.origin || '');
     }).join('\n');
     if (sig === lastLogsSig) return;
     lastLogsSig = sig;
@@ -1232,15 +1440,33 @@
   // status pill / Tailscale line already show the result); a toast only
   // when the save fails. Note main's save handler also APPLIES the
   // config: flipping "Server enabled" on starts the server, off stops it.
+  // The two failure shapes of cloud-server-save, said distinctly
+  // (fix #17, known #2 follow-up): main saves the config BEFORE it
+  // tries to start/stop the server, so a failure while applying is
+  // NOT a failed save. Only a pre-save refusal (bad port, locked
+  // gate) saved nothing. Either way the checkbox/pill must show the
+  // true saved state afterwards — on an apply failure main flips
+  // enabled back to false and saves that, so the toggle the user
+  // just flipped is stale until the reload below.
+  async function cloudServerSaveFailed(r, enabled, wasRunning, port) {
+    await loadCloud();
+    if (r && r.error === 'GATE_LOCKED') { toast('Save failed', 'The Cloud settings were not saved because the app is locked. Unlock the app first.', 'error'); return; }
+    if (!(port >= 1 && port <= 65535)) { toast('Save failed', (r && r.error) || 'Could not save Cloud settings.', 'error'); return; }
+    var verb = !enabled ? 'stopped' : wasRunning ? 'restarted' : 'started';
+    toast('Cloud settings saved — server not ' + verb, 'The new settings were saved, but the server could not be ' + verb + ': ' + ((r && r.error) || 'unknown error'), 'warning');
+  }
+
   function saveCloudServerSettings() {
     cloudServerSaveQueue = cloudServerSaveQueue.then(async function () {
       if (!api || typeof api.cloudServerSave !== 'function') { cloudMissing(); return; }
       try {
         var port = parseInt(($('cloudServerPort') || {}).value, 10);
-        var r = await api.cloudServerSave({ enabled: $('cloudServerEnabled') ? $('cloudServerEnabled').checked : false, port: port, accessMode: cloudServerAccess, ddnsHostname: ($('cloudServerDdns') || {}).value || '' });
+        var enabled = $('cloudServerEnabled') ? $('cloudServerEnabled').checked : false;
+        var wasRunning = cloudCfg && cloudCfg.server && cloudCfg.server.running;
+        var r = await api.cloudServerSave({ enabled: enabled, port: port, accessMode: cloudServerAccess, ddnsHostname: ($('cloudServerDdns') || {}).value || '' });
         if (r && r.success) { await loadCloud(); }
-        else toast('Save failed', (r && r.error) || 'Could not save Cloud settings.', 'error');
-      } catch (e) { toast('Save error', e && e.message ? e.message : 'Could not save Cloud settings.', 'error'); }
+        else await cloudServerSaveFailed(r, enabled, wasRunning, port);
+      } catch (e) { await loadCloud(); toast('Save error', e && e.message ? e.message : 'Could not save Cloud settings.', 'error'); }
     });
     return cloudServerSaveQueue;
   }
@@ -1870,7 +2096,8 @@
      15s probe timeout and fail with a network error. Server role:
      the host must be a live peer (a recent handshake); client
      role: the client must be online and the host must be the
-     server's tunnel address (.1 of the tunnel subnet). */
+     server's tunnel address — the configured server address when
+     the status carries it, else .1 of the tunnel subnet. */
   async function wgTunnelUpFor(host) {
     if (!api || typeof api.wgGetStatus !== 'function') return { ok: false, error: 'WireGuard module is not available.' };
     try {
@@ -1882,8 +2109,21 @@
         return { ok: false, error: 'The WireGuard tunnel to ' + h + ' is not up — the peer is known but has not handshaken yet. Start the server on the other machine and check it connects.' };
       }
       if (st.client && st.client.tunnelIp && st.client.online) {
-        var parts = String(st.client.tunnelIp).split('.');
-        var serverIp = parts.length === 4 ? (parts[0] + '.' + parts[1] + '.' + parts[2] + '.1') : '';
+        // Gate = the tunnel address of the server this client
+        // connects to. wg-get-status already publishes it as
+        // tunnelServer.tunnelIp (main's single source of truth), so
+        // use that first; without it, fall back to .1 of the
+        // client's subnet — the app's convention (peers start at
+        // .2 because .1 is the server).
+        // A remote server on a non-.1 address IS recognised here:
+        // main advertises the configured server.address as
+        // tunnelServer.tunnelIp (fix #1) when it is in the client's
+        // subnet — otherwise the .1 fallback below stands.
+        var serverIp = (st.tunnelServer && st.tunnelServer.tunnelIp) || '';
+        if (!serverIp) {
+          var parts = String(st.client.tunnelIp).split('.');
+          serverIp = parts.length === 4 ? (parts[0] + '.' + parts[1] + '.' + parts[2] + '.1') : '';
+        }
         if (h === serverIp) return { ok: true };
         return { ok: false, error: 'The WireGuard tunnel is up, but the server address ' + h + ' is not the tunnel server (' + serverIp + '). Pick the server from the WireGuard peer list.' };
       }
@@ -1957,20 +2197,20 @@
           offerTrust(probe, true);
           return;
         }
-        if (!selected.fingerprint && !autoTrust) {
-          // Manual path: show the fingerprint and wait for the user to
-          // compare it with the server screen and press Trust & connect.
+        if (!selected.fingerprint) {
+          // First trust, manual or one-click: show the fingerprint
+          // and wait for the user to compare it with the server
+          // screen and press Trust & connect. A one-click Save &
+          // connect must never trust a fingerprint the user has not
+          // seen — the probed fingerprint is stored only after that
+          // explicit press (in the save below), never on this path.
           offerTrust(probe, false);
           return;
         }
-        // Save & connect asked for one click: trust this fingerprint
-        // now and keep going to connect below. It is shown in the
-        // Connected toast and stays pinned afterwards; a changed
-        // certificate is still refused on the next connect.
       }
 
-      // Trust the probed fingerprint (user pressed Trust & connect, or
-      // Save & connect is doing the whole thing in one click).
+      // Trust the probed fingerprint: the user pressed Trust & connect
+      // after comparing it (first trust and changed certificate alike).
       if (probe && probe.fingerprint !== selected.fingerprint) {
         if (btn) btn.textContent = 'Saving…';
         var saved = await api.cloudClientSave({
@@ -2021,6 +2261,8 @@
       // cloudSelected below cannot lose the server name.
       var _conn = { serverId: selected.id, info: r.info, name: selected.name };
       cloudConns[selected.id] = _conn;
+      delete cloudDownConns[selected.id];
+      cloudReloginTriedByServer[selected.id] = false;
       cloudConn = _conn;
       cloudMapInvalidateCache();
       closeCloudConnect();
@@ -2070,7 +2312,7 @@
     if (targetId && api && typeof api.cloudClientDisconnect === 'function') {
       try { await api.cloudClientDisconnect(targetId); } catch (e) {}
     }
-    if (targetId) delete cloudConns[targetId];
+    if (targetId) { delete cloudConns[targetId]; delete cloudDownConns[targetId]; delete cloudReloginTriedByServer[targetId]; }
     var wasViewed = !!(cloudConn && cloudConn.serverId === targetId);
     if (wasViewed) {
       cloudStopPoller();
@@ -2122,6 +2364,37 @@
   var cloudLinkDown = false;
   var cloudReloginTried = false;
   var cloudLastSig = '';
+  // Connection objects of servers whose link is down (their badge is
+  // off, but the session object is kept so the badge can come back
+  // on its own once the server answers again). cloudDisconnect() clears
+  // both maps for its target, so a real disconnect is never resurrected.
+  var cloudDownConns = {};
+  var cloudReloginTriedByServer = {};
+  // The "● Connected" badge on a server card is drawn from cloudConns,
+  // and the poller is the only thing that learns a session died on its
+  // own (server stopped, network cut): the banner already says
+  // "Disconnected", so the badge must say so too. Dropping the entry
+  // flips the badge; cloudConn (the viewed connection) stays, so the
+  // poller keeps retrying — and the first successful list afterwards
+  // puts the entry back. The mapping itself is never touched here.
+  function cloudMarkLinkDown(serverId) {
+    if (serverId && cloudConns[serverId]) {
+      cloudDownConns[serverId] = cloudConns[serverId];
+      delete cloudConns[serverId];
+      renderCloudClientList();
+    }
+  }
+  function cloudMarkLinkUp(serverId) {
+    if (!serverId || cloudConns[serverId]) return;
+    if (cloudDownConns[serverId]) {
+      cloudConns[serverId] = cloudDownConns[serverId];
+      delete cloudDownConns[serverId];
+      renderCloudClientList();
+    } else if (cloudConn && cloudConn.serverId === serverId) {
+      cloudConns[serverId] = cloudConn;
+      renderCloudClientList();
+    }
+  }
   function cloudStartPoller() {
     cloudStopPoller();
     cloudPollTimer = setInterval(cloudPollTick, 10000);
@@ -2144,21 +2417,33 @@
     if (!api || typeof api.cloudClientList !== 'function') return;
     cloudPollBusy = true;
     try {
+      // The viewed server is polled below; the other connected servers
+      // get their own lightweight probe on the same cycle, so their
+      // badges follow their own hosts dying and coming back.
+      await cloudPollOtherServers();
       var r = await api.cloudClientList(cloudConn.serverId, cloudPath);
       if (r && r.success) {
+        cloudMarkLinkUp(cloudConn.serverId);
         if (cloudLinkDown) { cloudLinkDown = false; cloudSetConnBanner(false); cloudReloginTried = false; toast('Reconnected', 'The server is reachable again.', 'success'); renderCloudHome(); }
         if ((r.path || '') === cloudPath && cloudEntriesSig(r.entries || []) !== cloudLastSig) renderCloudBrowser(r.entries || []);
         return;
       }
       if (r && r.code === 'auth') { await cloudPollRelogin(); return; }
+      if (r && r.code === 'cert') {
+        // The server certificate changed (rotated / reinstalled): the
+        // pin guard rejects it and no amount of retrying can heal it —
+        // say so honestly instead of promising an automatic retry.
+        if (!cloudLinkDown) { cloudLinkDown = true; cloudSetConnBanner(true, 'Disconnected — the server certificate changed. Reconnect and trust the new certificate.'); cloudUpdateToolbar(); cloudMarkLinkDown(cloudConn.serverId); }
+        return;
+      }
       if (r && r.code === 'unreachable') {
-        if (!cloudLinkDown) { cloudLinkDown = true; cloudSetConnBanner(true, 'Disconnected — the server is not reachable. Retrying automatically…'); cloudUpdateToolbar(); }
+        if (!cloudLinkDown) { cloudLinkDown = true; cloudSetConnBanner(true, 'Disconnected — the server is not reachable. Retrying automatically…'); cloudUpdateToolbar(); cloudMarkLinkDown(cloudConn.serverId); }
         return;
       }
       // Any other error (e.g. the folder was deleted on the server):
       // leave the view alone — a manual browse will surface it.
     } catch (e) {
-      if (!cloudLinkDown) { cloudLinkDown = true; cloudSetConnBanner(true, 'Disconnected — the server is not reachable. Retrying automatically…'); cloudUpdateToolbar(); }
+      if (!cloudLinkDown) { cloudLinkDown = true; cloudSetConnBanner(true, 'Disconnected — the server is not reachable. Retrying automatically…'); cloudUpdateToolbar(); cloudMarkLinkDown(cloudConn.serverId); }
     } finally { cloudPollBusy = false; }
   }
   async function cloudPollRelogin() {
@@ -2180,7 +2465,7 @@
         var p = await api.cloudClientProbe(srv.host, srv.port);
         if (!p || !p.success) {
           cloudReloginTried = false;
-          if (!cloudLinkDown) { cloudLinkDown = true; cloudSetConnBanner(true, 'Disconnected — the server is not reachable. Retrying automatically…'); cloudUpdateToolbar(); }
+          if (!cloudLinkDown) { cloudLinkDown = true; cloudSetConnBanner(true, 'Disconnected — the server is not reachable. Retrying automatically…'); cloudUpdateToolbar(); cloudMarkLinkDown(srv.id); }
           return;
         }
         if (p.fingerprint !== srv.fingerprint) {
@@ -2197,6 +2482,7 @@
       if (r && r.success) {
         var _reConn = { serverId: srv.id, info: r.info, name: srv.name };
         cloudConns[srv.id] = _reConn;
+        delete cloudDownConns[srv.id];
         cloudConn = _reConn;
         cloudMapInvalidateCache();
         cloudLinkDown = false;
@@ -2204,6 +2490,7 @@
         cloudReloginTried = false;
         toast('Reconnected', 'Signed in again automatically.', 'success');
         renderCloudHome();
+        renderCloudClientList();
         await cloudBrowse(cloudPath);
         return;
       }
@@ -2211,13 +2498,97 @@
         // The server is down, not the password: keep retrying the list,
         // and allow one fresh login attempt once it answers again.
         cloudReloginTried = false;
-        if (!cloudLinkDown) { cloudLinkDown = true; cloudSetConnBanner(true, 'Disconnected — the server is not reachable. Retrying automatically…'); cloudUpdateToolbar(); }
+        if (!cloudLinkDown) { cloudLinkDown = true; cloudSetConnBanner(true, 'Disconnected — the server is not reachable. Retrying automatically…'); cloudUpdateToolbar(); cloudMarkLinkDown(srv.id); }
         return;
       }
       toast('Session expired', 'Could not sign in again automatically: ' + ((r && r.error) || 'unknown error') + ' — press Connect on the server to sign in again.', 'error');
       await cloudDisconnect();
     } catch (e) {
-      if (!cloudLinkDown) { cloudLinkDown = true; cloudSetConnBanner(true, 'Disconnected — the server is not reachable. Retrying automatically…'); cloudUpdateToolbar(); }
+      if (!cloudLinkDown) { cloudLinkDown = true; cloudSetConnBanner(true, 'Disconnected — the server is not reachable. Retrying automatically…'); cloudUpdateToolbar(); cloudMarkLinkDown(srv.id); }
+    }
+  }
+
+  // Probe every connected server except the viewed one (the tick
+  // already polls that one): one root list per server per cycle.
+  // The banner belongs to the viewed connection and is never touched
+  // here — only the badges move. A dead session is re-logged-in the
+  // same way the viewed one is (saved password only, one attempt per
+  // incident); without a saved password the server disconnects, as
+  // the viewed one does.
+  async function cloudPollOtherServers() {
+    if (!api || typeof api.cloudClientList !== 'function') return;
+    var ids = {};
+    Object.keys(cloudConns).forEach(function (id) { ids[id] = true; });
+    Object.keys(cloudDownConns).forEach(function (id) { ids[id] = true; });
+    var viewedId = cloudConn && cloudConn.serverId;
+    var list = Object.keys(ids).filter(function (id) { return id !== viewedId; });
+    for (var i = 0; i < list.length; i++) {
+      var serverId = list[i];
+      try {
+        var r = await api.cloudClientList(serverId, '');
+        if (r && r.success) { cloudReloginTriedByServer[serverId] = false; cloudMarkLinkUp(serverId); }
+        else if (r && r.code === 'auth') { await cloudPollReloginServer(serverId); }
+        else if (r && (r.code === 'unreachable' || r.code === 'cert')) { cloudReloginTriedByServer[serverId] = false; cloudMarkLinkDown(serverId); }
+        // Any other error (e.g. a folder deleted on the server):
+        // leave the badge alone — a manual browse will surface it.
+      } catch (e) { cloudReloginTriedByServer[serverId] = false; cloudMarkLinkDown(serverId); }
+    }
+  }
+
+  async function cloudPollReloginServer(serverId) {
+    if (cloudReloginTriedByServer[serverId]) return;
+    cloudReloginTriedByServer[serverId] = true;
+    var srv = (cloudCfg && cloudCfg.clients || []).find(function (c) { return c.id === serverId; });
+    if (!srv || !srv.hasPassword) {
+      // No saved password: nothing automatic to do — disconnect and
+      // say so instead of looping on a dead session.
+      toast('Session expired', 'The server was restarted or the session ended. Press Connect on the server to sign in again.', 'error');
+      await cloudDisconnect(serverId);
+      return;
+    }
+    try {
+      // The renderer never holds the certificate itself — re-probe for
+      // it (the fingerprint must still match the trusted one).
+      var certPem = srv.certPem || null;
+      if (!certPem) {
+        var p = await api.cloudClientProbe(srv.host, srv.port);
+        if (!p || !p.success) {
+          cloudReloginTriedByServer[serverId] = false;
+          cloudMarkLinkDown(serverId);
+          return;
+        }
+        if (p.fingerprint !== srv.fingerprint) {
+          toast('Certificate changed', 'The server certificate does not match the trusted fingerprint. Remove the server and add it again.', 'error');
+          await cloudDisconnect(serverId);
+          return;
+        }
+        certPem = p.certPem;
+      }
+      var r = await api.cloudClientConnect({
+        serverId: srv.id, host: srv.host, port: srv.port,
+        certPem: certPem, user: srv.user, password: null,
+      });
+      if (r && r.success) {
+        var _reConn = { serverId: srv.id, info: r.info, name: srv.name };
+        cloudConns[srv.id] = _reConn;
+        delete cloudDownConns[srv.id];
+        cloudReloginTriedByServer[serverId] = false;
+        toast('Reconnected', srv.name + ' signed in again automatically.', 'success');
+        renderCloudClientList();
+        return;
+      }
+      if (r && /Cannot reach the server|did not answer in time/i.test(r.error || '')) {
+        // The server is down, not the password: keep retrying the
+        // list, and allow one fresh login attempt once it answers again.
+        cloudReloginTriedByServer[serverId] = false;
+        cloudMarkLinkDown(serverId);
+        return;
+      }
+      toast('Session expired', 'Could not sign in again automatically: ' + ((r && r.error) || 'unknown error') + ' — press Connect on the server to sign in again.', 'error');
+      await cloudDisconnect(serverId);
+    } catch (e) {
+      cloudReloginTriedByServer[serverId] = false;
+      cloudMarkLinkDown(serverId);
     }
   }
 
@@ -3183,6 +3554,18 @@
         : await api.runFullBackup(cfg);
       if (stopProgress) stopProgress();
       currentRunJobId = null;
+      // Review 1 (queue): a run that lands while another backup is
+      // active returns IMMEDIATELY { success: true, queued: true } —
+      // it is NOT an error and NOT a completion. Hide the progress
+      // card (nothing is running yet for this job), say it is queued,
+      // and refresh the lists; main starts it when the current backup
+      // finishes and notifies jobs-updated then.
+      if (result && result.queued) {
+        hideProgress();
+        toast('Backup queued', (job.name || 'Backup') + ' is queued — it will start when the current backup finishes.', '');
+        await loadJobs();
+        return;
+      }
       if (result && result.status === 'cancelled') {
         // Stopped by the user: the bar never reaches 100% (the run
         // did not finish), and it is neither a success nor a failure.
@@ -3381,9 +3764,9 @@
   // tray, which locked the vault — showing it again asks for the
   // master password, the same unlock modal as at startup. The
   // "I forgot it" reset button stays hidden (showVaultUnlockModal
-  // hides it): the key is locked, not lost. "Skip for now" still
-  // works — the app keeps running with a locked vault, exactly
-  // like skipping the startup prompt.
+  // hides it): the key is locked, not lost. The modal cannot be
+  // dismissed without unlocking — the app stays locked until the
+  // correct master password is entered.
   async function showVaultModalOnTrayRestore() {
     if (!api || typeof api.vaultStatus !== 'function') return;
     try {
@@ -3404,8 +3787,9 @@
   /* ---------- Master Password as the ENTRY GATE (Problem 5) ----------
      Without the correct master password the program is BLANK: the
      gate overlay covers the main area, no jobs / history / settings /
-     Cloud / WireGuard / VPN state is loaded, and Skip leaves it that
-     way (nothing is deleted — a later correct password brings back
+     Cloud / WireGuard / VPN state is loaded, and the unlock modal
+     cannot be dismissed without unlocking — there is no Skip
+     (nothing is deleted — a later correct password brings back
      exactly what was there). The overlay sits BELOW the modals, so
      the unlock modal always appears on top of it. */
   var gateClosed = true; // true until main says the gate opened
@@ -3507,8 +3891,9 @@
   // Unlock on demand: when the vault is locked and an action needs a
   // secret, the unlock modal itself appears — the old toasts pointed
   // at "Settings → Security", where no Unlock button ever existed.
-  // The retry runs once, after a successful unlock; Skip clears it
-  // so a later unrelated unlock never re-runs a stale action.
+  // The retry runs once, after a successful unlock; the modal
+  // cannot be dismissed, so the pending retry is never cleared
+  // without running.
   var vaultUnlockPending = null;
   function showVaultUnlockModal(retry, text) {
     var modal = $('vaultModal'), back = $('vaultBackdrop');
@@ -3775,6 +4160,19 @@
     }
   }
 
+  // `tailscale down` can return before the daemon reports itself Stopped,
+  // so a single status read right after disconnect can catch it
+  // mid-shutdown and freeze the view on "Connected" after a "VPN
+  // disconnected." toast — the mirror of the connect race above.
+  // Re-check a few times until the view agrees with the result.
+  async function pollVpnUntilDisconnected() {
+    for (var i = 0; i < 4; i++) {
+      if (vpnStatusCache && !vpnStatusCache.connected) return;
+      await new Promise(function (res) { setTimeout(res, 2000); });
+      await loadVpn();
+    }
+  }
+
   /* ---------- VPN key expiry (stay connected forever) ---------- */
   var vpnKeyExpiryAttempted = false; // one auto attempt per app session
   function vpnKeyExpiryWanted() {
@@ -3795,7 +4193,15 @@
   // and the toast carries the real outcome.
   async function confirmVpnCredentialSaved(kind) {
     var vr = await refreshVpnApiCredsStatus(true);
-    if (vr && vr.valid) toast('VPN', kind + ' saved and verified — it works with the Tailscale API.', 'success');
+    if (vr && vr.valid && vr.missingScopes && vr.missingScopes.length) {
+      // Same scope-check wording as refreshVpnApiCredsStatus: only a
+      // missing WRITE scope (devices:routes) blocks route approval;
+      // a missing READ scope only means the app cannot read that
+      // state. Never a blanket "approval will fail".
+      var missingWriteRoute = vr.missingScopes.indexOf('devices:routes') >= 0;
+      toast('VPN', kind + ' saved and verified, but the scope check found it is missing the ' + vr.missingScopes.join(', ') + ' scope' + (vr.missingScopes.length > 1 ? 's' : '') + (missingWriteRoute ? ' — route approval needs that scope and will fail until it is added.' : ' — the app cannot read the state those scopes cover until they are added.'), 'warning');
+    }
+    else if (vr && vr.valid) toast('VPN', kind + ' saved and verified — it works with the Tailscale API.', 'success');
     else if (vr) toast('VPN', kind + ' saved, but it does not work: ' + (vr.error || 'could not verify it.'), 'error');
     else toast('VPN', kind + ' saved.', 'success');
   }
@@ -3804,7 +4210,20 @@
     try {
       var next = Object.assign({}, settings, { vpn: v });
       var res = await api.saveSettings(next);
+      // A refused save (the gate is locked, or any other error) must
+      // not look like a success: nothing was written, so keep the
+      // typed secrets in their fields and keep the in-vault flags
+      // false. Same shape as the saveSettings fix.
+      if (!res || res.success === false) {
+        if (res && res.error === 'GATE_LOCKED') toast('VPN', 'The Tailscale credential was not saved because the app is locked. Unlock the app first.', 'error');
+        else toast('VPN', 'The Tailscale credential was not saved: ' + ((res && res.error) || 'could not save settings.'), 'error');
+        return res;
+      }
       settings = next;
+      // obs8b #6 (b): the save re-ran migration — refresh the
+      // recorded failures so the VPN view does not keep warning
+      // about a secret that just moved into the vault.
+      if (res && Array.isArray(res.migrationFailures)) settings.migrationFailures = res.migrationFailures;
       // A secret just stored in the vault leaves the field: the next
       // save reads the fields, and a blank field means "keep it".
       var notSaved = (res && res.secretsNotSaved) || [];
@@ -3870,8 +4289,22 @@
         el.textContent = r.disabled
           ? 'Key expiry: OFF — this device stays connected, no more sign-ins.'
           : 'Key expiry: ON — the device will ask to sign in again when the key expires' + (r.expires ? ' (' + r.expires + ')' : '') + '.';
-        if (r.disabled) await saveVpnSettings({ keyExpiryDisabled: true, autoDisableKeyExpiry: true });
-        else await saveVpnSettings({ keyExpiryDisabled: false });
+        // Save the state only when it actually changed: this runs on
+        // every 15-second poll, and the old unconditional save rewrote
+        // settings.json four times a minute forever, even when the
+        // state had not moved at all.
+        // An explicit opt-out must survive the poll: when the user
+        // turned the auto-disable off (autoDisableKeyExpiry false),
+        // the API reporting disabled must NOT flip the flag back to
+        // true — the poll records the API state (keyExpiryDisabled)
+        // and leaves the user's choice alone. Only a user who never
+        // opted out gets autoDisableKeyExpiry true written.
+        var curVpn = (settings.vpn && typeof settings.vpn === 'object') ? settings.vpn : {};
+        var wantKeyExpiry = r.disabled
+          ? { keyExpiryDisabled: true, autoDisableKeyExpiry: curVpn.autoDisableKeyExpiry === false ? false : true }
+          : { keyExpiryDisabled: false };
+        var keyExpiryChanged = Object.keys(wantKeyExpiry).some(function (k) { return curVpn[k] !== wantKeyExpiry[k]; });
+        if (keyExpiryChanged) await saveVpnSettings(wantKeyExpiry);
       } else {
         el.textContent = 'Key expiry state: unknown — ' + ((r && r.error) || 'could not read it.');
       }
@@ -3892,10 +4325,31 @@
     if (/refused the OAuth client/.test(e)) return 'OAuth client refused';
     if (/Could not reach the Tailscale API|did not answer in time/.test(e)) return 'could not reach the Tailscale API';
     if (/vault is locked/i.test(e)) return 'vault is locked';
+    if (/could not be moved to the vault/.test(e)) return 'could not be moved to the vault';
     if (/No API credential/.test(e)) return 'no credentials saved';
     if (/Connect to Tailscale first/.test(e)) return 'connect to Tailscale first';
     if (/not installed/.test(e)) return 'Tailscale is not installed';
     return e.length > 80 ? e.slice(0, 80) + '…' : (e || 'did not work');
+  }
+  // obs8b #7/#8: a recorded migration failure is shown in the VPN
+  // view, not just in the unlock log. `failures` is the list main
+  // attaches to vpn-verify-api results and to settings-get
+  // (settings.migrationFailures). Only VPN-secret failures warn here;
+  // a 'settings' failure is handled by the caller (it means the app
+  // cannot even prove a credential existed).
+  function vpnMigrationWarning(failures) {
+    var list = (failures && Array.isArray(failures)) ? failures : [];
+    var vpnFails = list.filter(function (f) { return f && (f.section === 'apiToken' || f.section === 'oauthSecret'); });
+    if (!vpnFails.length) return '';
+    var label = function (f) { return f.section === 'apiToken' ? 'API token' : 'OAuth client secret'; };
+    return ' Warning: the saved ' + vpnFails.map(function (f) { return label(f) + ' could not be moved to the vault' + (f.reason ? ' (' + f.reason + ')' : '') + ' — it is still in plain text and is not used; re-enter it below.'; }).join(' ');
+  }
+  function vpnSettingsFailure(failures) {
+    var list = (failures && Array.isArray(failures)) ? failures : [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && list[i].section === 'settings') return list[i];
+    }
+    return null;
   }
   async function refreshVpnApiCredsStatus(force) {
     var word = $('vpnApiCredsStatusWord');
@@ -3908,7 +4362,27 @@
     // hero above ("Tailscale connection"), this one is always the
     // API sign-in, so a lone "Disconnected" can never be read as
     // the VPN itself being down.
-    if (!auth) { setWord('· Not saved', ''); setLine('No credentials saved yet — save an OAuth client or a token below, and this line will say whether it works.'); return { valid: false, error: 'No credentials saved.' }; }
+    if (!auth) {
+      // obs8b #8: a torn settings.json records a 'settings' failure
+      // at unlock — the app cannot prove a VPN credential existed,
+      // so say the file could not be read instead of the plain
+      // "No credentials saved yet".
+      var settingsFail = vpnSettingsFailure(settings.migrationFailures);
+      if (settingsFail) {
+        setWord('· Settings unreadable', 'vpn-creds-bad');
+        setLine('Settings file could not be read — credentials may exist but could not be loaded' + (settingsFail.reason ? ' (' + settingsFail.reason + ')' : '') + '.');
+        return { valid: false, error: 'Settings file could not be read.' };
+      }
+      // obs8b #7 (no-auth side): a VPN secret failed to migrate and
+      // nothing verifies — say so instead of "No credentials saved".
+      var noAuthWarn = vpnMigrationWarning(settings.migrationFailures);
+      if (noAuthWarn) {
+        setWord('· Not saved — could not be moved to the vault', 'vpn-creds-bad');
+        setLine('No usable credentials saved.' + noAuthWarn);
+        return { valid: false, error: 'VPN credentials could not be moved to the vault.' };
+      }
+      setWord('· Not saved', ''); setLine('No credentials saved yet — save an OAuth client or a token below, and this line will say whether it works.'); return { valid: false, error: 'No credentials saved.' };
+    }
     if (!force && Date.now() - vpnApiCredsLastVerify < 60000) return null;
     if (vpnApiCredsVerifying) return null;
     if (!api || typeof api.vpnVerifyApi !== 'function') return null;
@@ -3920,8 +4394,37 @@
       vpnApiCredsLastVerify = Date.now();
       if (r && r.valid) {
         var via = r.via === 'oauth' ? 'OAuth client' : (r.via === 'token' ? 'API token' : 'credentials');
+        // obs8b #7: the credential that verified may not be the only
+        // saved one — a token whose migration failed stays plaintext
+        // and unused while OAuth verifies, so "Connected" alone would
+        // hide it. Warn alongside Connected (the verify result
+        // carries the failures; settings-get is the fallback).
+        var migWarn = vpnMigrationWarning((r && r.migrationFailures) || settings.migrationFailures);
+        // "Connected" proves the credential authenticates, not that it
+        // can do everything: a valid credential can still be missing
+        // the devices:routes scope, and that must be said explicitly
+        // instead of a plain "Connected". missingScopes null means the
+        // probe could not tell (e.g. the routes read 404'd) — then the
+        // plain word stands, with no scope claim either way.
+        if (r.missingScopes && r.missingScopes.length) {
+          var missing = r.missingScopes.join(', ');
+          setWord('· Connected — missing scopes: ' + missing, 'vpn-creds-bad');
+          // Scope-check wording only: the probe reports which scopes
+          // are missing, it does not prove a write operation will
+          // fail. A missing READ scope (devices:*:read) only means
+          // the app cannot read that state; only a missing WRITE
+          // scope (devices:routes) blocks route approval itself.
+          // Say which one it is — never a blanket "approval will
+          // fail" for a read-scope gap.
+          var missingWriteRoute = r.missingScopes.indexOf('devices:routes') >= 0;
+          var scopeNote = missingWriteRoute
+            ? 'Route approval needs the devices:routes scope, so approval will fail until it is added.'
+            : 'The app cannot read the state those scopes cover, so it cannot confirm or approve routes automatically.';
+          setLine('Connected — the ' + via + ' works with the Tailscale API, but the scope check found it is missing the ' + missing + ' scope' + (r.missingScopes.length > 1 ? 's' : '') + '. ' + scopeNote + ' ' + (r.via === 'oauth' ? 'Add the scope to the OAuth client in the Tailscale admin console (Settings → Trust credentials), then save it again.' : 'Use a token from a user who has the scope, or an OAuth client with the scope.') + migWarn);
+          return { valid: true, via: r.via, missingScopes: r.missingScopes };
+        }
         setWord('· Connected', 'vpn-creds-ok');
-        setLine('Connected — the ' + via + ' works with the Tailscale API.');
+        setLine('Connected — the ' + via + ' works with the Tailscale API.' + migWarn);
         return { valid: true, via: r.via };
       } else {
         var err = (r && r.error) || 'the credentials did not work.';
@@ -3969,13 +4472,19 @@
   var vpnRoutesApprovedHint = null; // {subnet, at} — a successful approve
   // call is trusted for a minute, so the note says "approved" at once
   // instead of waiting for the control plane to show it on a re-read.
+  // The last route read/approve failure, kept across polls: the
+  // approve attempt is throttled to once a minute, and the polls in
+  // between used to overwrite the note with a bare "waiting for
+  // approval…", hiding the real reason (e.g. a missing scope) until
+  // the next attempt. The note keeps the reason until it is fixed.
+  var vpnRoutesLastFailure = null;
   async function refreshVpnRoutesState() {
     var rn = $('vpnRoutesNote');
     var ab = $('vpnApproveBtn');
     if (!rn && !ab) return;
     var st = vpnStatusCache || {};
     var advertising = (st.advertiseRoutes || []).indexOf(st.lanSubnet) >= 0;
-    if (!advertising || !st.connected) { if (rn) rn.style.display = 'none'; if (ab) ab.style.display = 'none'; return; }
+    if (!advertising || !st.connected) { vpnRoutesLastFailure = null; if (rn) rn.style.display = 'none'; if (ab) ab.style.display = 'none'; return; }
     var waiting = 'Advertising ' + st.lanSubnet + ' — approve this route once in the Tailscale admin console.';
     var approvedNote = 'Advertising ' + st.lanSubnet + ' — approved.';
     var showWaiting = function (text) {
@@ -3983,27 +4492,43 @@
       if (ab) ab.style.display = '';
     };
     var showApproved = function () {
+      vpnRoutesLastFailure = null;
       if (rn) { rn.style.display = ''; rn.textContent = approvedNote; }
       if (ab) ab.style.display = 'none';
     };
     if (vpnRoutesApprovedHint && vpnRoutesApprovedHint.subnet === st.lanSubnet && Date.now() - vpnRoutesApprovedHint.at < 60000) { showApproved(); return; }
     var auth = vpnAuth();
-    if (!auth || !api || typeof api.vpnGetRoutes !== 'function') { showWaiting(); return; }
+    // No credential saved (or no routes API): the note must keep a
+    // stored failure reason instead of a bare "waiting…" — the
+    // reason stays visible until it is fixed, same as the throttled
+    // branch below. Only with no reason stored does the bare
+    // waiting text show.
+    if (!auth || !api || typeof api.vpnGetRoutes !== 'function') {
+      if (vpnRoutesLastFailure) showWaiting('Advertising ' + st.lanSubnet + ' — ' + vpnRoutesLastFailure + ' — approve it in the Tailscale admin console.');
+      else showWaiting();
+      return;
+    }
     try {
       var r = await api.vpnGetRoutes(auth);
-      if (!r || !r.success) { showWaiting('Advertising ' + st.lanSubnet + ' — could not read the route state: ' + ((r && r.error) || 'unknown error') + ' — approve it in the Tailscale admin console.'); return; }
+      if (!r || !r.success) { vpnRoutesLastFailure = 'could not read the route state: ' + ((r && r.error) || 'unknown error'); showWaiting('Advertising ' + st.lanSubnet + ' — ' + vpnRoutesLastFailure + ' — approve it in the Tailscale admin console.'); return; }
       var approved = (r.routes || []).some(function (x) { return x.route === st.lanSubnet && x.enabled; });
       if (approved) { showApproved(); return; }
       if (typeof api.vpnApproveRoutes === 'function' && Date.now() - vpnRoutesLastApproveTry > 60000) {
         vpnRoutesLastApproveTry = Date.now();
         var ap = await api.vpnApproveRoutes(auth, [st.lanSubnet]);
         if (ap && ap.success) { vpnRoutesApprovedHint = { subnet: st.lanSubnet, at: Date.now() }; showApproved(); return; }
-        showWaiting('Advertising ' + st.lanSubnet + ' — automatic approval failed: ' + ((ap && ap.error) || 'unknown error') + ' — approve it in the Tailscale admin console.');
+        vpnRoutesLastFailure = 'automatic approval failed: ' + ((ap && ap.error) || 'unknown error');
+        showWaiting('Advertising ' + st.lanSubnet + ' — ' + vpnRoutesLastFailure + ' — approve it in the Tailscale admin console.');
         return;
       }
-      showWaiting('Advertising ' + st.lanSubnet + ' — waiting for approval…');
+      // No fresh attempt (throttled): keep showing the last failure
+      // instead of a bare "waiting…", so the reason stays visible
+      // until the next attempt — or the route gets approved.
+      if (vpnRoutesLastFailure) showWaiting('Advertising ' + st.lanSubnet + ' — waiting for approval… ' + vpnRoutesLastFailure + ' — approve it in the Tailscale admin console.');
+      else showWaiting('Advertising ' + st.lanSubnet + ' — waiting for approval…');
     } catch (e) {
-      showWaiting('Advertising ' + st.lanSubnet + ' — could not reach the Tailscale API: ' + (e && e.message ? e.message : 'unknown error') + ' — approve it in the Tailscale admin console.');
+      vpnRoutesLastFailure = 'could not reach the Tailscale API: ' + (e && e.message ? e.message : 'unknown error');
+      showWaiting('Advertising ' + st.lanSubnet + ' — ' + vpnRoutesLastFailure + ' — approve it in the Tailscale admin console.');
     }
   }
   async function maybeDisableVpnKeyExpiry() {
@@ -4348,7 +4873,7 @@
     var peers = (wgStatusCache && wgStatusCache.peers) || [];
     var ts = wgStatusCache && wgStatusCache.tunnelServer;
     var known = peers.some(function (p) { return p.tunnelIp === peerTunnelIp; }) || (ts && ts.tunnelIp === peerTunnelIp);
-    if (!known) return fail('The remote gateway (' + peerTunnelIp + ') is not a WireGuard peer yet — add it first (with the add-peer form, or over Cloud join), then save.');
+    if (!known) return fail('The remote gateway (' + peerTunnelIp + ') is not a WireGuard peer yet — add it first in the WireGuard view, with the Add peer form (public key, endpoint host, port), then save.');
     /* The form sends just the mode, the mapping rows and the
        picked peer: the subnets, the gateway LAN address and the
        far virtual address are auto-detected / auto-picked in main,
@@ -4423,7 +4948,7 @@
      a button never disappears under the mouse on the 15s refresh. */
 
   /* ---------- wiring ---------- */
-  document.addEventListener('DOMContentLoaded', function () {
+  document.addEventListener('DOMContentLoaded', async function () {
     var nnj = $('navNewJob'); if (nnj) nnj.addEventListener('click', function () { openJobWizard(null); });
     var jnb = $('jobsNewJobBtn'); if (jnb) jnb.addEventListener('click', function () { openJobWizard(null); });
     var jenb = $('jobsEmptyNewJobBtn'); if (jenb) jenb.addEventListener('click', function () { openJobWizard(null); });
@@ -4439,7 +4964,10 @@
     });
     var jeb = $('jobsEditBtn'); if (jeb) jeb.addEventListener('click', function () { var j = selectedJob(); if (j) openJobWizard(j); });
     var jdb = $('jobsDeleteBtn'); if (jdb) jdb.addEventListener('click', deleteSelectedJob);
-    var jrf = $('jobsRefreshBtn'); if (jrf) jrf.addEventListener('click', function () { playManualRefreshAnim(); refreshJobs(); });
+    /* Review 1 #4: the labeled Jobs Refresh button is gone (removed
+       from the toolbar in index.html) — the topbar ⟳ icon next to
+       the gear is the only refresh now, and it already refreshes the
+       Jobs list (refreshJobs → loadJobs), so nothing is lost. */
     var jch = $('jobsClearHistoryBtn'); if (jch) jch.addEventListener('click', function () {
       if (!api || typeof api.clearJobHistory !== 'function') return;
       askConfirm('Delete ALL jobs? This removes every job template, its run history, its waiting state and its schedule. This cannot be undone.', async function () {
@@ -4457,6 +4985,26 @@
     var jdr = $('jobsDetailsRun'); if (jdr) jdr.addEventListener('click', function () { var j = selectedJob(); if (j) runBackup(j, false); });
     var jdrs = $('jobsDetailsRestore'); if (jdrs) jdrs.addEventListener('click', function () { var j = selectedJob(); if (j) openRestore(j); });
     var jde = $('jobsDetailsEdit'); if (jde) jde.addEventListener('click', function () { var j = selectedJob(); if (j) openJobWizard(j); });
+    /* Review 1 #3: click-outside clears the Jobs selection — clicking
+       empty space in the main area (not a row, not the details panel,
+       not the toolbar / chips / header / topbar) hides the details
+       panel and returns the table to full width. The toolbar buttons
+       keep working on the selection while it exists; with nothing
+       selected they are disabled and their handlers no-op
+       (selectedJob() returns null), so they can never act on a stale
+       selection. (A row click re-renders the table first, which
+       detaches the clicked row — its closest() then finds no .main
+       ancestor, so the handler below returns without clearing the
+       just-made selection.) */
+    document.addEventListener('click', function (ev) {
+      if (currentView !== 'jobs' || !jobsSelectedId) return;
+      var t = ev.target;
+      if (!t || !t.closest) return;
+      if (t.closest('#jobsTableBody, #jobsDetails, .jobs-toolbar, .jobs-chips, .view-head, .topbar, .backbar')) return;
+      if (!t.closest('.main')) return;
+      jobsSelectedId = null;
+      renderJobsView();
+    });
     /* Live % for the Jobs details progress bar (dictation #2): one
        persistent backup-progress subscription, separate from the
        progress card's per-run one. Manual runs carry the job id in
@@ -4489,19 +5037,21 @@
     /* Round 2 #10: Backup Settings and Check Storage were removed
        from Quick Actions — the gear (top bar) opens Settings, and
        the storage card re-reads on its own. */
-    /* Recent Backup Jobs hover (round 2 #6): the row under the mouse
-       drives the Backup Storage card; leaving the list reverts. */
+    /* Recent Backup Jobs hover (round 2 #6, review 1 #2): the row
+       under the mouse drives the Backup Storage card — by job id,
+       and STICKY: there is no mouseleave handler any more, so
+       leaving the list never clears the card. */
     var drb = $('dashRecentBody');
     if (drb) {
       drb.addEventListener('mouseover', function (e) {
         var tr = e.target && e.target.closest ? e.target.closest('tr') : null;
         if (!tr || !drb.contains(tr)) return;
-        showStorageHover(tr.dataset.dest || '');
+        showStorageHover(tr.dataset.jobId || '', tr.dataset.dest || '');
       });
-      drb.addEventListener('mouseleave', clearStorageHover);
     }
     var dopen = $('dashOpenLocation'); if (dopen) dopen.addEventListener('click', function () {
-      var dest = storageHoverDest === null ? storageDest : storageHoverDest;
+      if (storageSelected && storageNoDest) return; // review 1c: never open the wrong folder
+      var dest = (storageSelected && storageSelected.dest) || storageDest;
       if (dest && api && typeof api.openPath === 'function') api.openPath(dest).catch(function () {});
     });
 
@@ -4514,9 +5064,19 @@
     if (brb) brb.addEventListener('click', function () { playManualRefreshAnim(); refreshJobs().then(function () { if (currentView === 'logs') renderLogs(currentLogTab); }); });
     $('themeToggle').addEventListener('click', async function () {
       var next = document.body.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+      var prevTheme = settings.theme || 'dark';
       applyTheme(next);
       if (api && typeof api.saveSettings === 'function') {
-        try { await api.saveSettings(Object.assign({}, settings, { theme: next })); settings.theme = next; } catch (e) { /* theme already applied visually */ }
+        try {
+          var res = await api.saveSettings(Object.assign({}, settings, { theme: next }));
+          if (!res || res.success === false) {
+            // The save was refused: revert the visual theme and keep
+            // the in-memory flag on the last-saved value.
+            applyTheme(prevTheme);
+            if (res && res.error === 'GATE_LOCKED') toast('Settings not saved', 'The theme was not saved because the app is locked. Unlock the app first.', 'error');
+            else toast('Settings not saved', (res && res.error) || 'Could not save settings.', 'error');
+          } else settings.theme = next;
+        } catch (e) { applyTheme(prevTheme); /* theme already applied visually */ }
       }
     });
     $('settingsBtn').addEventListener('click', function () { openSettings(); refreshVaultStatus(); });
@@ -4610,14 +5170,9 @@
           onGateOpened();
           if (pend) { try { pend(); } catch (e) {} }
         }
-        else { $('vaultUnlockError').classList.add('show'); }
-      } catch (e) { $('vaultUnlockError').classList.add('show'); }
+        else { var ue = $('vaultUnlockError'); if (ue) { ue.textContent = (r && r.error) || 'Wrong master password.'; ue.classList.add('show'); } }
+      } catch (e) { var ue2 = $('vaultUnlockError'); if (ue2) { ue2.textContent = 'Wrong master password.'; ue2.classList.add('show'); } }
     });
-    var vus = $('vaultUnlockSkip');
-    // Entry gate: Skip leaves the program BLANK (nothing loaded,
-    // nothing deleted) — the overlay stays until the correct master
-    // password is entered. A later unlock brings everything back.
-    if (vus) vus.addEventListener('click', function () { vaultUnlockPending = null; hideVaultModal(); gateClosed = true; blankUI(); showGateOverlay(); });
     var vrb = $('vaultResetBtn');
     if (vrb) vrb.addEventListener('click', function () { startVaultReset(); });
     var mkg = $('masterKeyGoBtn');
@@ -4642,7 +5197,9 @@
     document.querySelectorAll('[data-settings-tab]').forEach(function (tab) {
       tab.addEventListener('click', function () { showSettingsView(tab.getAttribute('data-settings-tab')); });
     });
-    $('settingsSave').addEventListener('click', async function () { await saveSettings(); closeSettings(); });
+    // Close Settings only when the save actually succeeded: on a
+    // refused save the typed values must stay visible in their fields.
+    $('settingsSave').addEventListener('click', async function () { if (await saveSettings()) closeSettings(); });
     var etb = $('emailTestBtn');
     if (etb) etb.addEventListener('click', async function () {
       await saveSettings();
@@ -4655,12 +5212,23 @@
     });
     $('settingLightTheme').addEventListener('change', async function (ev) {
       var next = ev.target.checked ? 'light' : 'dark';
+      var prevTheme = settings.theme || 'dark';
       applyTheme(next);
       /* Persist on change: before this, toggling Light only changed the
          main window visually, settings.json still said dark, and the next
          New Job wizard opened black. Save immediately, like themeToggle. */
       if (api && typeof api.saveSettings === 'function') {
-        try { await api.saveSettings(Object.assign({}, settings, { theme: next })); settings.theme = next; } catch (e) { /* theme already applied visually */ }
+        try {
+          var res = await api.saveSettings(Object.assign({}, settings, { theme: next }));
+          if (!res || res.success === false) {
+            // The save was refused: revert the visual theme, the
+            // checkbox, and the in-memory flag to the last-saved value.
+            applyTheme(prevTheme);
+            ev.target.checked = (prevTheme === 'light');
+            if (res && res.error === 'GATE_LOCKED') toast('Settings not saved', 'The theme was not saved because the app is locked. Unlock the app first.', 'error');
+            else toast('Settings not saved', (res && res.error) || 'Could not save settings.', 'error');
+          } else settings.theme = next;
+        } catch (e) { applyTheme(prevTheme); ev.target.checked = (prevTheme === 'light'); }
       }
     });
     var cy = $('confirmYes'); if (cy) cy.addEventListener('click', function () { var cb = confirmCallback; closeConfirm(); if (cb) cb(); });
@@ -4766,7 +5334,10 @@
           else toast('VPN', wantOn ? 'VPN connected.' : 'VPN disconnected.', 'success');
         } else toast('VPN error', (r && r.error) || 'Could not change the VPN connection.', 'error');
         await loadVpn();
-        if (r && r.success && wantOn && !r.needsLogin) await pollVpnUntilConnected();
+        if (r && r.success && !r.needsLogin) {
+          if (wantOn) await pollVpnUntilConnected();
+          else await pollVpnUntilDisconnected();
+        }
       } catch (e) { toast('VPN error', e && e.message ? e.message : 'Could not change the VPN connection.', 'error'); }
       finally { vpnBusy = false; }
     });
@@ -4861,7 +5432,10 @@
       // The credentials box opens at once, before the verify: the
       // verify can take a few seconds when the API is slow.
       var d0 = $('vpnApiCreds'); if (d0) d0.open = true;
-      if (res && res.secretsNotSaved && res.secretsNotSaved.indexOf('apiToken') >= 0) {
+      if (!res || res.success === false) {
+        // The save was refused (the error toast already showed) —
+        // do not verify or congratulate a credential that was not saved.
+      } else if (res && res.secretsNotSaved && res.secretsNotSaved.indexOf('apiToken') >= 0) {
         if (!res.needsMasterKey && !res.needsUnlock) toast('VPN', 'API token could not be saved.', 'error');
         // needsMasterKey / needsUnlock: the prompt or the unlock
         // modal is already showing; its retry saves and verifies.
@@ -4883,7 +5457,10 @@
       var sec = secInp ? secInp.value.trim() : '';
       var res2 = await saveVpnSettings({ oauthClientId: id, oauthClientSecret: sec });
       var d1 = $('vpnApiCreds'); if (d1) d1.open = true;
-      if (res2 && res2.secretsNotSaved && res2.secretsNotSaved.indexOf('oauthSecret') >= 0) {
+      if (!res2 || res2.success === false) {
+        // The save was refused (the error toast already showed) —
+        // do not verify or congratulate a credential that was not saved.
+      } else if (res2 && res2.secretsNotSaved && res2.secretsNotSaved.indexOf('oauthSecret') >= 0) {
         if (!res2.needsMasterKey && !res2.needsUnlock) toast('VPN', 'OAuth client could not be saved.', 'error');
         refreshVpnApiCredsStatus(true);
       } else if (id && sec) {
@@ -5013,8 +5590,13 @@
         // Starting applies the port shown in the field first — changing
         // the port and pressing Start must not silently start the old one.
         var port = parseInt(($('cloudServerPort') || {}).value, 10);
-        var saved = await api.cloudServerSave({ enabled: $('cloudServerEnabled') ? $('cloudServerEnabled').checked : true, port: port, accessMode: cloudServerAccess, ddnsHostname: ($('cloudServerDdns') || {}).value || '' });
-        if (!saved || !saved.success) { toast('Save failed', (saved && saved.error) || 'Could not save Cloud settings.', 'error'); return; }
+        var enabled = $('cloudServerEnabled') ? $('cloudServerEnabled').checked : true;
+        var saved = await api.cloudServerSave({ enabled: enabled, port: port, accessMode: cloudServerAccess, ddnsHostname: ($('cloudServerDdns') || {}).value || '' });
+        // Same failure handling as the auto-save (fix #17): reload so
+        // the checkbox/pill show the true saved state, and say
+        // distinctly whether the save itself failed or the server
+        // could not be started with the saved settings.
+        if (!saved || !saved.success) { await cloudServerSaveFailed(saved, enabled, running, port); return; }
         var r = await api.cloudServerStart();
         if (r && r.success) { toast('Server started', 'The Cloud server is running.', 'success'); await loadCloud(); }
         else toast('Server error', (r && r.error) || 'Could not start the server.', 'error');
@@ -5447,6 +6029,16 @@
     try {
       var r = await api.wgSetServerSettings({ address: addr, listenPort: port });
       if (r && r.success) toast('Server settings saved', 'Tunnel address ' + r.address + ', UDP port ' + r.listenPort + (r.restarted ? ' — the running server was rebuilt with them.' : ' — they apply the next time the server starts.'), 'success');
+      else if (r && r.success === false && typeof r.address === 'string' && typeof r.error === 'string' && r.error.indexOf('Settings saved, but') === 0) {
+        // Saved-but-rebuild-failed (fix #17): main saves the new
+        // address/port BEFORE it tries to rebuild the running
+        // server, so the values ARE saved — only the rebuild failed.
+        // The old 'Save failed' title pretended the save didn't
+        // happen. Say so honestly; the body already carries the
+        // rebuild reason, and loadWireGuard below shows the true
+        // saved values.
+        toast('Server settings saved — but not rebuilt', r.error, 'warning');
+      }
       else toast('Save failed', (r && r.error) || 'Could not save the server settings.', 'error');
     } catch (e) { toast('Save failed', e && e.message ? e.message : 'Could not save the server settings.', 'error'); }
     await loadWireGuard();
@@ -5502,8 +6094,12 @@
     if (rbb) rbb.addEventListener('click', goBack);
 
     // Entry gate (Problem 5): startup loads NOTHING until the master
-    // password verifies. checkGateOnStartup shows the unlock / create
-    // prompt over a blank UI and loads only after the gate opens.
+    // password verifies. Theme the gate FIRST from the theme-only
+    // channel (awaited, so the unlock modal never paints dark when
+    // light is saved), then checkGateOnStartup shows the unlock /
+    // create prompt over a blank UI and loads only after the gate
+    // opens.
+    await applySavedThemeEarly();
     checkGateOnStartup();
     showView('dashboard');
   });

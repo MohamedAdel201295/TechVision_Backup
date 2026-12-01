@@ -292,29 +292,48 @@ function removeSecret(userDataDir, key, name) {
 //   settings.json vpn.apiToken     -> secret 'tailscale-api-token'
 //   settings.json vpn.oauthClientSecret -> secret 'tailscale-oauth-secret'
 // Idempotent: a second run finds nothing to move and changes nothing.
-// Returns { cloud, smtp, apiToken, oauthSecret } counts. Never throws
-// for a missing or unreadable file — there is simply nothing to move.
+// Returns { cloud, smtp, apiToken, oauthSecret, failures } counts.
+// `failures` is new (obs8 fix #6): one entry per secret — or file —
+// that could not be moved, { section, reason }. Section is one of
+// 'cloud' (a Cloud client password, or the cloud.json file itself),
+// 'smtp', 'apiToken', 'oauthSecret' (one secret that failed to store)
+// or 'settings' (settings.json could not be read, or written back
+// after a move). Never throws for a missing or unreadable file —
+// there is simply nothing to move — but a failure is now REPORTED
+// instead of swallowed: a plaintext password that could not be moved
+// is never used, and without the report the VPN view would call it
+// "No API credentials saved." A store failure for one secret never
+// blocks the others (before, one throw abandoned the whole section).
 function migrateLegacySecrets(userDataDir, key) {
-  const moved = { cloud: 0, smtp: false, apiToken: false, oauthSecret: false };
+  const moved = { cloud: 0, smtp: false, apiToken: false, oauthSecret: false, failures: [] };
   if (!key) return moved;
   const dir = path.join(userDataDir, '.techvision');
+  const fail = (section, e) => { moved.failures.push({ section: section, reason: (e && e.message) ? e.message : String(e) }); };
   // Cloud client passwords (cloud.json).
   try {
     const p = path.join(dir, 'cloud.json');
     if (fs.existsSync(p)) {
-      const cfg = JSON.parse(fs.readFileSync(p, 'utf-8'));
+      let cfg = null;
+      try {
+        cfg = JSON.parse(fs.readFileSync(p, 'utf-8'));
+      } catch (e) { fail('cloud', new Error('could not read cloud.json: ' + (e && e.message ? e.message : e))); }
       if (cfg && Array.isArray(cfg.clients)) {
         let changed = false;
         for (const c of cfg.clients) {
           if (c && typeof c.password === 'string' && c.password) {
-            storeSecret(userDataDir, key, 'cloud-client:' + c.id, c.password);
-            delete c.password;
-            c.passwordInVault = true;
-            moved.cloud++;
-            changed = true;
+            try {
+              storeSecret(userDataDir, key, 'cloud-client:' + c.id, c.password);
+              delete c.password;
+              c.passwordInVault = true;
+              moved.cloud++;
+              changed = true;
+            } catch (e) { fail('cloud', new Error('client ' + c.id + ': ' + (e && e.message ? e.message : e))); }
           }
         }
-        if (changed) fs.writeFileSync(p, JSON.stringify(cfg, null, 2));
+        if (changed) {
+          try { fs.writeFileSync(p, JSON.stringify(cfg, null, 2)); }
+          catch (e) { fail('cloud', new Error('could not save cloud.json: ' + (e && e.message ? e.message : e))); }
+        }
       }
     }
   } catch (e) { /* a torn config is not migration's job to fix */ }
@@ -322,32 +341,46 @@ function migrateLegacySecrets(userDataDir, key) {
   try {
     const p = path.join(dir, 'settings.json');
     if (fs.existsSync(p)) {
-      const s = JSON.parse(fs.readFileSync(p, 'utf-8'));
-      let changed = false;
-      if (s && s.email && typeof s.email.smtpPass === 'string' && s.email.smtpPass) {
-        storeSecret(userDataDir, key, 'smtp', s.email.smtpPass);
-        delete s.email.smtpPass;
-        s.email.smtpPassInVault = true;
-        moved.smtp = true;
-        changed = true;
-      }
-      if (s && s.vpn && typeof s.vpn === 'object') {
-        if (typeof s.vpn.apiToken === 'string' && s.vpn.apiToken) {
-          storeSecret(userDataDir, key, 'tailscale-api-token', s.vpn.apiToken);
-          delete s.vpn.apiToken;
-          s.vpn.apiTokenInVault = true;
-          moved.apiToken = true;
-          changed = true;
+      let s = null;
+      try {
+        s = JSON.parse(fs.readFileSync(p, 'utf-8'));
+      } catch (e) { fail('settings', new Error('could not read settings.json: ' + (e && e.message ? e.message : e))); }
+      if (s) {
+        let changed = false;
+        if (s.email && typeof s.email.smtpPass === 'string' && s.email.smtpPass) {
+          try {
+            storeSecret(userDataDir, key, 'smtp', s.email.smtpPass);
+            delete s.email.smtpPass;
+            s.email.smtpPassInVault = true;
+            moved.smtp = true;
+            changed = true;
+          } catch (e) { fail('smtp', e); }
         }
-        if (typeof s.vpn.oauthClientSecret === 'string' && s.vpn.oauthClientSecret) {
-          storeSecret(userDataDir, key, 'tailscale-oauth-secret', s.vpn.oauthClientSecret);
-          delete s.vpn.oauthClientSecret;
-          s.vpn.oauthClientSecretInVault = true;
-          moved.oauthSecret = true;
-          changed = true;
+        if (s.vpn && typeof s.vpn === 'object') {
+          if (typeof s.vpn.apiToken === 'string' && s.vpn.apiToken) {
+            try {
+              storeSecret(userDataDir, key, 'tailscale-api-token', s.vpn.apiToken);
+              delete s.vpn.apiToken;
+              s.vpn.apiTokenInVault = true;
+              moved.apiToken = true;
+              changed = true;
+            } catch (e) { fail('apiToken', e); }
+          }
+          if (typeof s.vpn.oauthClientSecret === 'string' && s.vpn.oauthClientSecret) {
+            try {
+              storeSecret(userDataDir, key, 'tailscale-oauth-secret', s.vpn.oauthClientSecret);
+              delete s.vpn.oauthClientSecret;
+              s.vpn.oauthClientSecretInVault = true;
+              moved.oauthSecret = true;
+              changed = true;
+            } catch (e) { fail('oauthSecret', e); }
+          }
+        }
+        if (changed) {
+          try { fs.writeFileSync(p, JSON.stringify(s, null, 2)); }
+          catch (e) { fail('settings', new Error('could not save settings.json: ' + (e && e.message ? e.message : e))); }
         }
       }
-      if (changed) fs.writeFileSync(p, JSON.stringify(s, null, 2));
     }
   } catch (e) { /* same as above */ }
   return moved;

@@ -198,7 +198,6 @@
       <button class="btn btn-primary btn-sm" type="button" id="jobsRunBtn">▶ Run Now</button>
       <button class="btn btn-sm" type="button" id="jobsEditBtn">✎ Edit</button>
       <button class="btn btn-danger btn-sm" type="button" id="jobsDeleteBtn">🗑 Delete</button>
-      <button class="btn btn-ghost btn-sm" type="button" id="jobsRefreshBtn">⟳ Refresh</button>
       <button class="btn btn-ghost btn-sm" type="button" id="jobsClearHistoryBtn">🗑 Delete All Jobs</button>
       <span class="jobs-toolbar-spacer"></span>
       <select class="filter" id="jobsStatusFilter" aria-label="Filter by status">
@@ -914,7 +913,6 @@
 <div class="modal-wrap">
   <div class="wizard-card">
     <div class="modal-head">
-      <img src="assets/TechVision_Logo.png" alt="" style="width:38px;height:38px;object-fit:contain;border-radius:9px;background:#fff;padding:2px;" onerror="this.style.display='none'">
       <div>
         <div class="title-row">
           <h1 id="wizardTitle">New Backup Job</h1>
@@ -1113,7 +1111,6 @@
 <div class="modal-wrap restore-wrap">
   <div class="wizard-card">
     <div class="modal-head">
-      <img src="assets/TechVision_Logo.png" alt="" style="width:38px;height:38px;object-fit:contain;border-radius:9px;background:#fff;padding:2px;" onerror="this.style.display='none'">
       <div>
         <div class="title-row">
           <h1>Restore Backup</h1>
@@ -1160,9 +1157,6 @@
           <div id="restoreAdvanced" style="display:none; margin-top:2px;">
             <label class="check"><input type="checkbox" id="optOverwrite"> Overwrite existing files</label>
           </div>
-          <div class="note" style="margin-top:4px;">
-            <strong>Phase 2</strong> — Streaming restore with yauzl is implemented. VSS (Volume Shadow Copy) is NOT implemented. Locked files will be skipped during backup.
-          </div>
         </section>
       </div>
       <aside class="restore-side">
@@ -1170,6 +1164,7 @@
           <h3>Backup Information</h3>
           <div class="restore-empty" id="restoreInfoEmpty">No backup file selected yet.</div>
           <dl class="restore-info-list" id="restoreInfoList" style="display:none;"></dl>
+          <ul class="restore-file-list" id="restoreFileList" style="display:none;"></ul>
         </div>
         <div class="card">
           <h3>Restore Progress</h3>
@@ -1281,10 +1276,9 @@
   </div>
   <div class="confirm-actions">
     <button class="btn btn-primary" type="button" id="vaultUnlockBtn">Unlock</button>
-    <button class="btn btn-ghost" type="button" id="vaultUnlockSkip">Skip for now</button>
   </div>
   <button class="btn btn-ghost" type="button" id="vaultResetBtn" style="display:none; margin-top:10px;">I forgot it — create a new master password instead</button>
-  <p style="font-size:12px; color:var(--muted); margin:10px 0 0;">Skipping leaves the program blank: no jobs, history or settings are shown until the correct master password is entered. Scheduled backups will not run while it is locked, and manual runs will ask for the job password instead.</p>
+  <p style="font-size:12px; color:var(--muted); margin:10px 0 0;">Until the correct master password is entered, the program stays blank: no jobs, history or settings are shown. Scheduled backups will not run while it is locked, and manual runs will ask for the job password instead. If you forgot the master password, use "I forgot it" above to create a new one.</p>
 </div>
 <div class="backdrop" id="masterKeyBackdrop"></div>
 <div class="confirm-modal" id="masterKeyModal" role="alertdialog" aria-labelledby="masterKeyTitle" style="display:none;">

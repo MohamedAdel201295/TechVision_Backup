@@ -150,6 +150,41 @@ function tempPathFor(dest) {
   return dest + '.tvtmp-' + process.pid + '-' + (++tempCounter);
 }
 
+// Best-effort temp-file removal with a Windows close-race retry.
+// stream.destroy() closes the fd asynchronously, so an unlinkSync()
+// issued in the same tick can fail EPERM on Windows while the handle
+// is still open — and the temp file (decrypted plaintext) survives
+// until the startup sweep. Retry a few times with a short pause so
+// the file does not survive on that account; the startup .tvtmp
+// sweep stays the backstop. Never throws. Returns true when the file
+// is gone (or never existed), false when it is still there after all
+// tries. (Same helper in tvb.js / restore.js / zip-aes.js: each
+// module stays independently requireable, no new cross-dependency.)
+const UNLINK_RETRY_ATTEMPTS = 3;
+const UNLINK_RETRY_DELAY_MS = 50;
+function sleepSync(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch (e) {
+    const end = Date.now() + ms;
+    while (Date.now() < end) { /* spin: Atomics.wait unavailable */ }
+  }
+}
+function unlinkWithRetry(filePath) {
+  if (typeof filePath !== 'string' || !filePath) return true;
+  for (let attempt = 0; attempt < UNLINK_RETRY_ATTEMPTS; attempt++) {
+    try {
+      if (!fs.existsSync(filePath)) return true;
+      fs.unlinkSync(filePath);
+      return true;
+    } catch (e) {
+      if (attempt === UNLINK_RETRY_ATTEMPTS - 1) return false;
+      sleepSync(UNLINK_RETRY_DELAY_MS);
+    }
+  }
+  return false;
+}
+
 // Read a backup folder's integrity manifest, or null when there is
 // none (backups made before manifests were added) or it is unreadable
 // — a bad manifest must never fail a restore, it just means the files
@@ -178,7 +213,7 @@ function copyFileHashed(src, dest) {
       failed = true;
       try { rs.destroy(); } catch (e) {}
       try { ws.destroy(); } catch (e) {}
-      try { if (fs.existsSync(dest)) fs.unlinkSync(dest); } catch (e) {}
+      unlinkWithRetry(dest);
       reject(err);
     };
     const tee = new Transform({
@@ -363,7 +398,7 @@ class RestoreEngine {
       // Written by an earlier artifact of this same chain restore:
       // the newer version must replace it, not be skipped.
       if (opts.chainWritten && opts.chainWritten.has(path.resolve(dest))) return false;
-      try { fs.unlinkSync(tmp); } catch (e) {}
+      unlinkWithRetry(tmp);
       result.files_skipped++;
       result.skipped_files.push(rel);
       return true;
@@ -415,7 +450,7 @@ class RestoreEngine {
             result.duration_seconds = Math.floor((Date.now() - startTime) / 1000);
             return result;
           } finally {
-            try { fs.unlinkSync(innerZip); } catch (e) {}
+            unlinkWithRetry(innerZip);
           }
         }
         const extracted = await tvb.extractTvb(zipPath, restoreDir, password, {
@@ -491,26 +526,34 @@ class RestoreEngine {
                 if (manifest) {
                   const want = manifest.files[rel.replace(/\\/g, '/')];
                   if (!want) {
-                    try { fs.unlinkSync(tmp); } catch (e) {}
+                    unlinkWithRetry(tmp);
                     result.errors.push(`No manifest entry for ${rel} — refusing to restore an unverified file`);
                     result.files_mismatched++;
                   } else if (copied.hash !== want.sha256 || copied.size !== want.size) {
-                    try { fs.unlinkSync(tmp); } catch (e) {}
+                    unlinkWithRetry(tmp);
                     result.errors.push(`Hash mismatch (corrupt backup file): ${rel}`);
                     result.files_mismatched++;
                   } else {
                     // Verified: rename over the destination — unless
                     // it already exists and overwrite is OFF, in
                     // which case the good file there is left alone.
+                    // A failed rename must not leave the temp file
+                    // behind: remove it and report the error.
                     if (!skipIfExists(tmp, dest, rel.replace(/\\/g, '/'))) {
-                      fs.renameSync(tmp, dest);
+                      try { fs.renameSync(tmp, dest); } catch (e) {
+                        unlinkWithRetry(tmp);
+                        throw e;
+                      }
                       if (opts.chainWritten) opts.chainWritten.add(path.resolve(dest));
                       result.files_restored++; result.files_verified++; result.total_bytes += copied.size;
                     }
                   }
                 } else {
                   if (!skipIfExists(tmp, dest, rel.replace(/\\/g, '/'))) {
-                    fs.renameSync(tmp, dest);
+                    try { fs.renameSync(tmp, dest); } catch (e) {
+                      unlinkWithRetry(tmp);
+                      throw e;
+                    }
                     if (opts.chainWritten) opts.chainWritten.add(path.resolve(dest));
                     result.files_restored++; result.total_bytes += copied.size;
                   }
@@ -768,7 +811,7 @@ class RestoreEngine {
               failed = true;
               try { ReadStream.destroy(); } catch (e) {}
               try { ws.destroy(); } catch (e) {}
-              try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch (e) {}
+              unlinkWithRetry(tmpPath);
               result.errors.push(msg);
               pendingEntries--;
               prog.bump(entry.fileName);
@@ -789,11 +832,11 @@ class RestoreEngine {
             ws.on('finish', () => {
               if (failed) return;
               if ((crc >>> 0) !== (entry.crc32 >>> 0)) {
-                try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch (e) {}
+                unlinkWithRetry(tmpPath);
                 result.errors.push(`CRC mismatch (corrupt data): ${entry.fileName}`);
                 result.files_mismatched++;
               } else if (bytes !== entry.uncompressedSize) {
-                try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch (e) {}
+                unlinkWithRetry(tmpPath);
                 result.errors.push(`Size mismatch (truncated data): ${entry.fileName}`);
                 result.files_mismatched++;
               } else {
@@ -807,7 +850,7 @@ class RestoreEngine {
                   return;
                 }
                 try { fs.renameSync(tmpPath, writePath); } catch (e) {
-                  try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch (e2) {}
+                  unlinkWithRetry(tmpPath);
                   result.errors.push(`Failed to write ${entry.fileName}: ${e.message}`);
                   pendingEntries--;
                   prog.bump(entry.fileName);
@@ -833,7 +876,7 @@ class RestoreEngine {
   /**
    * Get ZIP file info (streaming)
    */
-  async getZipInfo(zipPath) {
+  async getZipInfo(zipPath, password) {
     // Plain-copy backup folder: list its files instead of opening a ZIP.
     if (zipPath && fs.existsSync(zipPath) && fs.statSync(zipPath).isDirectory()) {
       const entries = [];
@@ -852,16 +895,29 @@ class RestoreEngine {
     // so the restore wizard knows when to ask for a password. A
     // corrupt/truncated .tvb throws here — a clear error, never a
     // silent fallback to yauzl (which cannot read a .tvb at all).
+    // Since v3 the index is encrypted: WITHOUT a password the
+    // inspector returns no entry names at all (entries: []) and
+    // indexEncrypted: true — the wizard then shows the password
+    // field and reveals the names only after the password verifies
+    // (it re-calls getZipInfo WITH the password). The layered flag
+    // lives in the header, so it is known even without a password
+    // and both password fields still appear up front for a layered
+    // backup. A WRONG password throws here (TVB_AUTH_FAILED) — the
+    // wizard treats that as "wrong password, no names", never as a
+    // readable backup.
     if (zipPath && /\.tvb$/i.test(zipPath) && fs.existsSync(zipPath) && !fs.statSync(zipPath).isDirectory()) {
-      const info = tvb.inspectTvb(zipPath);
+      const info = tvb.inspectTvb(zipPath, password);
       const entries = info.entries.map(function (e) {
         return { path: e.name.replace(/\//g, path.sep), size: e.size, isDir: false, encrypted: true };
       });
       // A layered .tvb's single entry is a whole ZIP, not a file —
       // the info card must not report "1 file" and the ZIP's size.
-      // Carried as a property on the array so the return shape (an
-      // array of entries) does not change for other callers.
+      // Carried as properties on the array so the return shape (an
+      // array of entries) does not change for other callers; the
+      // IPC handler forwards them as top-level fields (array
+      // properties do not survive structured clone).
       entries.layered = !!info.layered;
+      entries.indexEncrypted = !!info.indexEncrypted;
       return entries;
     }
     // Plain ZIP: yauzl lists the entries (no `encrypted` flag on
@@ -943,7 +999,7 @@ class RestoreEngine {
     // Checked AFTER the entry verified, like the bulk path.
     function skippedResult(tmp) {
       if (!opts.overwrite && destIsFile(destPath)) {
-        try { if (tmp && fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (e2) {}
+        unlinkWithRetry(tmp);
         return { files: 0, skipped: 1 };
       }
       return null;
@@ -993,13 +1049,18 @@ class RestoreEngine {
       if (manifest) {
         const want = manifest.files[rel];
         if (!want || copied.hash !== want.sha256 || copied.size !== want.size) {
-          try { fs.unlinkSync(tmpPath); } catch (e2) {}
+          unlinkWithRetry(tmpPath);
           throw new Error('Hash mismatch (corrupt backup file): ' + rel);
         }
       }
       const skipped = skippedResult(tmpPath);
       if (skipped) return skipped;
-      fs.renameSync(tmpPath, realDest);
+      // A failed rename must not leave the temp file behind:
+      // remove it and report the error to the caller.
+      try { fs.renameSync(tmpPath, realDest); } catch (e) {
+        unlinkWithRetry(tmpPath);
+        throw e;
+      }
       return { files: 1 };
     }
     // TechVision-only encrypted backup (.tvb): decrypt the entry
@@ -1035,7 +1096,7 @@ class RestoreEngine {
           // single-file path below.
           return await this._restoreFileSingle(innerZip, entryName, destPath, opts.zipPassword, opts);
         } finally {
-          try { fs.unlinkSync(innerZip); } catch (e) {}
+          unlinkWithRetry(innerZip);
         }
       }
       const hit = info.entries.find(function (e) { return e.name === wanted; });
@@ -1083,7 +1144,7 @@ class RestoreEngine {
         if (skipped) return skipped;
         fs.renameSync(tmpPath, realDest);
       } catch (e) {
-        try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch (e2) {}
+        unlinkWithRetry(tmpPath);
         throw e;
       }
       return { files: 1 };
@@ -1140,7 +1201,7 @@ class RestoreEngine {
         if (skipped) return skipped;
         fs.renameSync(tmpPath, realDest);
       } catch (e) {
-        try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch (e2) {}
+        unlinkWithRetry(tmpPath);
         throw e;
       }
       return { files: 1 };
@@ -1229,7 +1290,7 @@ class RestoreEngine {
                 settled2 = true;
                 try { ReadStream.destroy(); } catch (e2) {}
                 try { file.destroy(); } catch (e2) {}
-                try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch (e2) {}
+                unlinkWithRetry(tmpPath);
                 done(e);
               };
               const crcStream = new Transform({
@@ -1246,21 +1307,21 @@ class RestoreEngine {
                 if (settled2) return;
                 settled2 = true;
                 if ((crc >>> 0) !== (entry.crc32 >>> 0)) {
-                  try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch (e) {}
+                  unlinkWithRetry(tmpPath);
                   return done(new Error(`CRC mismatch (corrupt data): ${entry.fileName}`));
                 }
                 if (bytes !== entry.uncompressedSize) {
-                  try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch (e) {}
+                  unlinkWithRetry(tmpPath);
                   return done(new Error(`Size mismatch (truncated data): ${entry.fileName}`));
                 }
                 // Verified: rename over the destination — unless it
                 // already exists and overwrite is OFF.
                 if (!opts.overwrite && destIsFile(destPath)) {
-                  try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch (e) {}
+                  unlinkWithRetry(tmpPath);
                   return done(null, { files: 0, skipped: 1 });
                 }
                 try { fs.renameSync(tmpPath, realDest); } catch (e) {
-                  try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch (e2) {}
+                  unlinkWithRetry(tmpPath);
                   return done(e);
                 }
                 done(null, { files: 1 });
@@ -1277,5 +1338,6 @@ class RestoreEngine {
 module.exports = {
   RestoreEngine,
   RestoreResult,
-  findBackupChain
+  findBackupChain,
+  unlinkWithRetry
 };

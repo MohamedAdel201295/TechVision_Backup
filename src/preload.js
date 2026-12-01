@@ -28,7 +28,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     writeFile: (filePath, content) => ipcRenderer.invoke('fs-write-file', filePath, content),
     deleteFile: (filePath) => ipcRenderer.invoke('fs-delete', filePath),
     fileExists: (filePath) => ipcRenderer.invoke('fs-exists', filePath),
-    getZipInfo: (zipPath) => ipcRenderer.invoke('zip-get-info', zipPath),
+    getZipInfo: (zipPath, password) => ipcRenderer.invoke('zip-get-info', zipPath, password),
     getDriveUsage: (targetPath) => ipcRenderer.invoke('fs-drive-usage', targetPath),
     openPath: (targetPath) => ipcRenderer.invoke('fs-open-path', targetPath),
     getAppLog: () => ipcRenderer.invoke('logs-get'),
@@ -48,6 +48,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
     // Settings
     getSettings: () => ipcRenderer.invoke('settings-get'),
+    // Vault-gate theme (2026-12-01): the saved theme only — the
+    // unlock modal shows before the gate opens, so it themes from
+    // this channel instead of the gated settings-get.
+    getTheme: () => ipcRenderer.invoke('theme-get'),
     saveSettings: (settings) => ipcRenderer.invoke('settings-save', settings),
     sendTestEmail: () => ipcRenderer.invoke('email-test'),
 

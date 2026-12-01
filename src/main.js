@@ -9,6 +9,7 @@ const path = require('path');
 const fs = require('fs');
 const https = require('https');
 const { BackupEngine, JobConfig, BackupResult } = require('./techvision-core.js');
+const { createVssProvider } = require('./vss.js');
 const { RestoreEngine } = require('./restore.js');
 const mailer = require('./mailer.js');
 const vault = require('./vault.js');
@@ -22,6 +23,7 @@ const vpn = require('./vpn.js');
 const wireguard = require('./wireguard.js');
 const natGateway = require('./nat-gateway.js');
 const wgControl = require('./wg-control.js');
+const tvb = require('./tvb.js');
 // How long a due scheduled job waits for a missing removable drive
 // before it is recorded as failed (and emailed about): 2 hours.
 const DRIVE_WAIT_MS = 2 * 60 * 60 * 1000;
@@ -66,7 +68,7 @@ let vaultKey = null;
 //                 tell the renderer to load its views.
 //   closeGate() — on lock (tray hide / vault-lock): drop the
 //                 in-memory state and tell the renderer to blank.
-//                 Disk is untouched: Skip must never delete anything.
+//                 Disk is untouched: locking must never delete anything.
 let gateLoaded = false;
 let deferredServicesStarted = false;
 function isGateOpen() { return vaultKey !== null; }
@@ -128,10 +130,30 @@ function closeGate() {
   notifyGateClosed();
 }
 
+// Migration failures from the last unlock (obs8 fix #6): a plaintext
+// password that could not be moved into the vault is never used, so a
+// failed migration used to look exactly like "no credentials saved".
+// The failures are kept here so the VPN status check can say what
+// actually happened. Reset on every unlock; only ever read while the
+// gate is open — every gate-open runs through afterVaultUnlocked
+// first, and the vpn-verify-api handler refuses while locked.
+let vaultMigrationFailures = [];
+// Plain-English labels for migration failure sections.
+function vaultMigrationSectionLabel(section) {
+  if (section === 'apiToken') return 'API token';
+  if (section === 'oauthSecret') return 'OAuth client secret';
+  if (section === 'smtp') return 'SMTP password';
+  if (section === 'cloud') return 'Cloud client password';
+  if (section === 'settings') return 'settings file';
+  return section || 'saved password';
+}
+
 function afterVaultUnlocked() {
   try {
+    vaultMigrationFailures = [];
     if (vaultKey) {
       const moved = vault.migrateLegacySecrets(app.getPath('userData'), vaultKey);
+      vaultMigrationFailures = (moved && Array.isArray(moved.failures)) ? moved.failures : [];
       if (moved.cloud || moved.smtp || moved.apiToken || moved.oauthSecret) {
         console.log('[Vault] Migrated plaintext passwords into the vault: ' + JSON.stringify(moved));
         appendAppLog('info', 'Moved saved passwords (Cloud, email, Tailscale) into the encrypted vault — they no longer sit in plain text in the settings files.');
@@ -139,6 +161,11 @@ function afterVaultUnlocked() {
         // field that migration just deleted from disk: drop it so the
         // record reads from the vault from now on.
         try { const cfg = getCloudConfig(); for (const c of (cfg.clients || [])) { if (c.passwordInVault) delete c.password; } } catch (e) {}
+      }
+      if (vaultMigrationFailures.length) {
+        const detail = vaultMigrationFailures.map((f) => vaultMigrationSectionLabel(f.section) + ': ' + (f.reason || 'unknown error')).join('; ');
+        console.log('[Vault] Migration failed — some saved passwords could not be moved to the vault and are NOT used: ' + detail + '. Re-enter them to save them again.');
+        appendAppLog('warn', 'Migration failed — could not move some saved passwords into the encrypted vault — they are still in plain text in the settings files and are NOT used: ' + detail + '. Re-enter them to save them again.');
       }
     }
   } catch (e) { console.log('[Vault] Migration failed: ' + (e && e.message ? e.message : e)); }
@@ -191,11 +218,49 @@ function readSettingsFile() {
   return {};
 }
 
+// obs8b fix #1: restore destinations the user picked, recorded so
+// the startup .tvtmp sweep can cover them. settings.json is plain
+// text and readable before the entry gate, so startup can read this
+// list without loading any saved state. Bounded (last 10), deduped,
+// most-recent first; never holds anything secret — plain folder
+// paths only. Written by recordRestoreDir via read-modify-write of
+// the on-disk file, so no other setting (including plaintext secrets
+// waiting for migration) is ever lost by the write.
+function readPersistedRestoreDirs() {
+  try {
+    const s = readSettingsFile();
+    if (Array.isArray(s.restoreDirs)) return s.restoreDirs.filter((d) => typeof d === 'string' && d);
+  } catch (e) {}
+  return [];
+}
+function recordRestoreDir(dir) {
+  try {
+    if (typeof dir !== 'string' || !dir) return;
+    const abs = path.resolve(dir);
+    const settingsDir = path.join(app.getPath('userData'), '.techvision');
+    const settingsPath = path.join(settingsDir, 'settings.json');
+    let s = {};
+    try { if (fs.existsSync(settingsPath)) s = JSON.parse(fs.readFileSync(settingsPath, 'utf-8')) || {}; } catch (e) { s = {}; }
+    if (!s || typeof s !== 'object') s = {};
+    let list = Array.isArray(s.restoreDirs) ? s.restoreDirs.filter((d) => typeof d === 'string' && d) : [];
+    list = [abs, ...list.filter((d) => path.resolve(d) !== abs)].slice(0, 10);
+    s.restoreDirs = list;
+    if (!fs.existsSync(settingsDir)) fs.mkdirSync(settingsDir, { recursive: true });
+    const tmp = settingsPath + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(s, null, 2));
+    fs.renameSync(tmp, settingsPath);
+  } catch (e) { /* recording a restore dir must never fail a restore */ }
+}
+
 // Tailscale credentials for the vpn.* API calls: the renderer only
 // ever sends the non-secret client id (secrets no longer reach it).
-// Fill the secrets in here, from the vault when unlocked, else from
-// the legacy plaintext fields until migration runs. The renderer
-// value wins when it actually carries a secret (it never should).
+// Secrets come from the vault when unlocked. There is NO plaintext
+// fallback: a legacy plaintext token/secret still sitting in
+// settings.json is moved into the vault by vault.migrateLegacySecrets
+// (afterVaultUnlocked, at every unlock) and deleted from the file, so
+// a token that is only in settings.json must never be used. The
+// renderer value wins when it actually carries a secret (it never
+// should).
 function resolveVpnAuth(auth) {
   const a = (auth && typeof auth === 'object') ? Object.assign({}, auth) : {};
   const settings = readSettingsFile();
@@ -206,8 +271,7 @@ function resolveVpnAuth(auth) {
       if (!a.clientSecret) a.clientSecret = vault.getSecret(app.getPath('userData'), vaultKey, 'tailscale-oauth-secret') || a.clientSecret;
     }
   } catch (e) {}
-  if (!a.apiToken && legacy.apiToken) a.apiToken = legacy.apiToken;
-  if (!a.clientSecret && legacy.oauthClientSecret) a.clientSecret = legacy.oauthClientSecret;
+  // oauthClientId is not a secret, so reading it from settings is fine.
   if (!a.clientId && legacy.oauthClientId) a.clientId = legacy.oauthClientId;
   return a;
 }
@@ -302,6 +366,17 @@ function getCloudServer() {
       config: getCloudConfig(),
       onConfigChange: () => saveCloudConfig(),
       log: (level, message) => appendAppLog(level, message),
+      // The WireGuard server tunnel address (wireguard.json
+      // server.address, exactly as configured): the Cloud server
+      // binds to it — and only it — in WireGuard mode. Read live
+      // at start time so a WireGuard address change is picked up
+      // on restart. Strict: no default is applied here — when no
+      // address was ever configured this returns null and the
+      // Cloud server refuses to start in WireGuard mode instead
+      // of silently binding the default 10.0.0.1
+      // (getWgTunnelAddressStrict). Normal/Tailscale modes never
+      // use this address.
+      tunnelAddress: () => getWgTunnelAddressStrict(),
     });
   }
   return cloudServer;
@@ -492,6 +567,45 @@ function saveWgConfig() {
     fs.renameSync(tmp, wgConfigPath());
   } catch (e) { console.error('[Main] Could not save WireGuard config:', e.message); }
 }
+/* The WireGuard server tunnel address EXACTLY as configured in
+   wireguard.json (server.address, CIDR-stripped) — or null when no
+   address was ever configured. Unlike getWgConfig(), this reads the
+   file raw and applies NO default: a missing address must stay
+   missing, so the Cloud server in WireGuard mode fails closed
+   (cloud-server.js throws on a null tunnel address) instead of
+   silently binding the default 10.0.0.1. Used ONLY by the Cloud
+   server binding and the WireGuard-mode checks that must know
+   whether an address was really configured (localServerHosts,
+   wgTunnelToPeerCheck) — every other caller keeps the defaulting
+   getWgConfig(). */
+function getWgTunnelAddressStrict() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(wgConfigPath(), 'utf-8'));
+    const addr = raw && raw.server && typeof raw.server.address === 'string'
+      ? raw.server.address.trim().split('/')[0].trim() : '';
+    return addr || null;
+  } catch (e) { return null; }
+}
+/* The configured tunnel-server address for THIS machine as a client:
+   the strict server.address, but ONLY when it lies in the same /24
+   as the client's tunnel IP. getWgConfig() defaults a missing
+   server.address to 10.0.0.1 in memory and any save persists that
+   default into the file — after which the strict getter can no
+   longer tell a persisted default from a real configured address.
+   Without this check, a client-only machine in a 10.8.0.0/24 tunnel
+   would advertise/gate on the bogus persisted 10.0.0.1 after its
+   first save. A strict address outside the client's /24 (a persisted
+   default, or this machine's own server in another subnet) is not
+   the tunnel server for this client, so fall back to .1 — the old
+   behaviour, never worse than base. Returns null when there is no
+   client tunnel IP or no same-subnet configured address. */
+function wgConfiguredServerIpForClient(c) {
+  if (!c || !c.client || !c.client.tunnelIp) return null;
+  const strict = getWgTunnelAddressStrict();
+  if (!strict || !wireguard.isValidIpv4(strict)) return null;
+  if (wireguard.tunnelSubnetFor(strict) !== wireguard.tunnelSubnetFor(c.client.tunnelIp)) return null;
+  return strict;
+}
 // The stored peer list joined with live handshake/transfer data from
 // `wg show` (matched by public key). Live data is best-effort: a peer
 // that never connected simply shows online:false.
@@ -670,6 +784,174 @@ const activeJobs = new Map();
 const activeEngines = new Map();
 let jobHistory = [];
 
+// ---------- Backup FIFO queue (review 2026-11-29, item 1) ----------
+// ONE backup runs at a time, globally. A scheduled job that becomes
+// due while another backup runs waits here (FIFO) instead of starting
+// in parallel, and a manual Run Now joins the same queue. Entries:
+//   { kind: 'scheduled', job }                          — template job
+//   { kind: 'manual-job', job, backupConfig, runType }  — job-run-backup
+//   { kind: 'manual-full' | 'manual-incremental',
+//     jobConfig, event, jobName }                       — ad-hoc manual run
+// lastScheduledRun is set only when a scheduled job actually STARTS,
+// never when it is queued, so a queued job stays due and is never
+// dropped. A run's cleanup (finally / after the record) pumps the
+// queue, so stopping a run lets the next queued job start.
+const backupQueue = [];
+let pumpActive = false;
+
+function isBackupRunning() {
+  for (const a of activeJobs.values()) {
+    if (a.status === 'running') return true;
+  }
+  return false;
+}
+
+function queueEntryMatches(entry, name, jobId) {
+  if (entry.kind === 'scheduled' || entry.kind === 'manual-job') {
+    return !!entry.job && (entry.job.name === name || (jobId && entry.job.id === jobId));
+  }
+  return !!entry.jobConfig && (entry.jobConfig.name === name || (jobId && entry.jobConfig.id === jobId));
+}
+
+// Same job running OR already waiting in the queue: a second start
+// (or a second enqueue) is ALREADY_RUNNING, never a duplicate entry.
+function isJobActiveOrQueued(name, jobId) {
+  for (const a of activeJobs.values()) {
+    if (a.name === name || (jobId && a.jobId === jobId)) return true;
+  }
+  return backupQueue.some((e) => queueEntryMatches(e, name, jobId));
+}
+
+// Queue log lines go to both the app log and the console, so the
+// Logs view and a device log both show the queue story.
+function queueLog(message) {
+  appendAppLog('info', message);
+  console.log(message);
+}
+
+function enqueueBackup(entry) {
+  backupQueue.push(entry);
+  const name = entry.job ? entry.job.name : entry.jobName;
+  const label = entry.kind === 'scheduled' ? `Job "${name}"` : `Manual backup "${name}"`;
+  queueLog(`[Scheduler] ${label} queued — another backup is running; it will start when the current run finishes.`);
+}
+
+// Start a due scheduled job now, or queue it behind the running
+// backup (and behind anything already queued — FIFO, no jumping).
+// The same-job guard is re-checked here: two overlapping 30s ticks
+// can both pass checkSchedules' check before either resolves drives,
+// and the second must not enqueue a duplicate of a job that just started.
+function startOrQueueScheduled(job, resolved) {
+  if (isJobActiveOrQueued(job.name, job.id)) return;
+  if (isBackupRunning() || backupQueue.length) {
+    enqueueBackup({ kind: 'scheduled', job });
+    return;
+  }
+  executeScheduledBackup(job, resolved);
+}
+
+// Drain the queue one run at a time. Re-entrant calls (a run's own
+// cleanup calls this while the outer pump is still looping) return
+// immediately — the outer loop picks up whatever was enqueued. A
+// bad entry never stalls the queue: it is logged and skipped.
+async function pumpBackupQueue() {
+  if (pumpActive) return;
+  if (isBackupRunning()) return;
+  pumpActive = true;
+  try {
+    while (!isBackupRunning()) {
+      const entry = backupQueue.shift();
+      if (!entry) break;
+      try {
+        if (entry.kind === 'scheduled') {
+          const job = entry.job;
+          if (!jobHistory.includes(job)) {
+            queueLog(`[Scheduler] Job "${job.name}" was deleted while queued — skipping it.`);
+            continue;
+          }
+          // Drives may have moved while the job waited: re-resolve now.
+          const resolved = await resolveJobPaths(job);
+          if (!jobHistory.includes(job)) {
+            queueLog(`[Scheduler] Job "${job.name}" was deleted while queued — skipping it.`);
+            continue;
+          }
+          if (resolved.source.found && (resolved.destination.found || resolved.destination.drivePresent !== false)) {
+            if (job.waitingForDrive) { delete job.waitingForDrive; saveWaitingState(); notifyJobsUpdated(); }
+            queueLog(`[Scheduler] Job "${job.name}" starting from the queue.`);
+            await executeScheduledBackup(job, resolved);
+          } else {
+            // Drive vanished while the job waited: park it as
+            // waiting-for-drive instead of failing it. It stays due
+            // (lastScheduledRun untouched) and checkSchedules retries
+            // it when the drive appears.
+            const missing = !resolved.source.found ? 'source' : 'destination';
+            const missingPath = !resolved.source.found ? resolved.source.path : resolved.destination.path;
+            if (!job.waitingForDrive) {
+              job.waitingForDrive = {
+                since: new Date().toISOString(), due: new Date().toISOString(),
+                which: missing, path: missingPath, label: driveMatchLabel(job, missing)
+              };
+              saveWaitingState();
+            }
+            const msg = `Job "${job.name}" is due but the ${missing} drive is missing (${missingPath}). Waiting for the drive — the job will run as soon as it appears.`;
+            appendAppLog('warn', msg);
+            console.log(`[Scheduler] ${msg}`);
+            notifyJobsUpdated();
+          }
+        } else if (entry.kind === 'manual-job') {
+          if (!jobHistory.includes(entry.job)) {
+            queueLog(`[Scheduler] Manual backup "${entry.job.name}" was deleted while queued — skipping it.`);
+            continue;
+          }
+          // Drives may have moved while the job waited: re-resolve
+          // now, and fail loudly (no record — same as the handler's
+          // missing-drive path) if the drive is gone.
+          const msrc = await driveResolver.resolvePathAsync(jobPathValue(entry.job.source), entry.job.sourceDriveMatch || entry.job.sourceVolumeLabel || null);
+          const mdst = await driveResolver.resolvePathAsync(jobPathValue(entry.job.destination), entry.job.destinationDriveMatch || entry.job.destinationVolumeLabel || null);
+          if (!jobHistory.includes(entry.job)) {
+            queueLog(`[Scheduler] Manual backup "${entry.job.name}" was deleted while queued — skipping it.`);
+            continue;
+          }
+          const mmissing = !msrc.found ? { which: 'source', res: msrc } : ((!mdst.found && mdst.drivePresent === false) ? { which: 'destination', res: mdst } : null);
+          if (mmissing) {
+            const merrText = `${mmissing.which === 'source' ? 'Source' : 'Destination'} drive not found: ${mmissing.res.path} — plug the disk back in and run again.`;
+            appendAppLog('error', `Manual backup "${entry.job.name}" FAILED: ${merrText}`);
+            notifyEmail('failed', { name: entry.job.name, type: entry.runType, files: 0, size: 0, duration: 0, error: merrText });
+            continue;
+          }
+          if (msrc.remapped) entry.backupConfig.source = msrc.path;
+          if (mdst.remapped) entry.backupConfig.destination = mdst.path;
+          queueLog(`[Scheduler] Manual backup "${entry.job.name}" starting from the queue.`);
+          await runManualJobBackup(entry.job, entry.backupConfig, entry.runType);
+        } else {
+          // Ad-hoc manual run (backup-run-full / incremental): no
+          // template to check, the config carries everything. Drives
+          // may have moved while it waited: re-resolve now.
+          const asrc = await driveResolver.resolvePathAsync(jobPathValue(entry.jobConfig.source), entry.jobConfig.sourceDriveMatch || entry.jobConfig.sourceVolumeLabel || null);
+          const adst = await driveResolver.resolvePathAsync(jobPathValue(entry.jobConfig.destination), entry.jobConfig.destinationDriveMatch || entry.jobConfig.destinationVolumeLabel || null);
+          const amissing = !asrc.found ? { which: 'source', res: asrc } : ((!adst.found && adst.drivePresent === false) ? { which: 'destination', res: adst } : null);
+          if (amissing) {
+            const aerrText = `${amissing.which === 'source' ? 'Source' : 'Destination'} drive not found: ${amissing.res.path}` +
+              (amissing.res.label ? ` (volume "${amissing.res.label}")` : '') + ' — plug the disk back in and run again.';
+            appendAppLog('error', `Manual ${entry.kind === 'manual-incremental' ? 'incremental ' : ''}backup "${entry.jobName}" FAILED: ${aerrText}`);
+            notifyEmail('failed', { name: entry.jobName, type: entry.kind === 'manual-incremental' ? 'incremental' : 'full', files: 0, size: 0, duration: 0, error: aerrText });
+            continue;
+          }
+          if (asrc.remapped) entry.jobConfig.source = asrc.path;
+          if (adst.remapped) entry.jobConfig.destination = adst.path;
+          queueLog(`[Scheduler] Manual backup "${entry.jobName}" starting from the queue.`);
+          await runManualBackup(entry.event, entry.jobConfig, entry.jobName, entry.kind === 'manual-incremental' ? 'incremental' : 'full');
+        }
+      } catch (e) {
+        console.error('[Scheduler] Queued backup failed to start:', e && e.message ? e.message : e);
+        appendAppLog('error', '[Scheduler] Queued backup failed to start: ' + (e && e.message ? e.message : e));
+      }
+    }
+  } finally {
+    pumpActive = false;
+  }
+}
+
 // Get jobs history file path
 function getHistoryPath() {
   return path.join(app.getPath('userData'), '.techvision', 'jobs', 'history.json');
@@ -721,10 +1003,22 @@ function normalizeJobObject(job, defaultType = 'full') {
     destinationDriveMatch: job.destinationDriveMatch || null,
     waitingForDrive: job.waitingForDrive || null,
     encryptionEnabled: job.encryptionEnabled === true,
+    zipPasswordEnabled: job.zipPasswordEnabled === true,
     verify: job.verify,
     options: job.options || {},
     lastScheduledRun: job.lastScheduledRun || null,
     runs: Array.isArray(job.runs) ? job.runs : [],
+    // Review 2026-11-29, item 6: a run record reloaded from
+    // history.json must keep its start time and origin — merge
+    // reads them off the normalized record (runFromRecord), so
+    // dropping them here would lose them on every restart.
+    startedAt: job.startedAt || null,
+    origin: job.origin || null,
+    // Review 1b #2: same whitelist drop as startedAt/origin above
+    // — a reloaded run record lost `success` and `error` here, so
+    // the Logs view could only fall back to `status`. Keep them.
+    success: job.success,
+    error: job.error || null,
     runCount: job.runCount ?? (Array.isArray(job.runs) ? job.runs.length : 0),
     loaded: job.loaded || false,
     // Name of the template file this job was loaded from, when it
@@ -760,6 +1054,15 @@ function mergeJobEntries(entries) {
       status: rec.status || (rec.success ? 'completed' : 'failed'),
       success: rec.success,
       timestamp: rec.timestamp || new Date().toISOString(),
+      startedAt: rec.startedAt || null,
+      origin: rec.origin || null,
+      // Review 1b #4: a run's OWN source/destination — the storage
+      // fallback must show where THIS run actually wrote, not the
+      // job template's current destination (which may have been
+      // edited since the run). Empty for pre-fix records; the
+      // consumer falls back to the job's destination then.
+      source: jobPathValue(rec.source),
+      destination: jobPathValue(rec.destination),
       files: rec.files ?? 0,
       size: rec.size ?? 0,
       duration: rec.duration ?? 0,
@@ -810,12 +1113,18 @@ function mergeJobEntries(entries) {
       job.runs.push(run);
       job.runCount = job.runs.length;
       job.status = run.status;
+      job.success = run.success;
+      job.error = run.error;
       job.files = run.files;
       job.size = run.size;
       job.duration = run.duration;
       job.timestamp = run.timestamp;
       job.result = run.result;
       job.type = run.type === 'incremental' ? 'incremental' : 'full';
+      // Review 1b #1: the record carries the job's lastScheduledRun
+      // as saved by saveJobHistory — keep the NEWEST value across
+      // records, so a restart never rewinds it to an older run.
+      if (entry.lastScheduledRun && (!job.lastScheduledRun || entry.lastScheduledRun > job.lastScheduledRun)) job.lastScheduledRun = entry.lastScheduledRun;
     } else {
       // Template: keep the job's identity/paths, preserve any runs
       // already merged from history records.
@@ -839,7 +1148,10 @@ function mergeJobEntries(entries) {
       if (entry.destinationVolumeLabel) job.destinationVolumeLabel = entry.destinationVolumeLabel;
       if (entry.encryptionEnabled !== undefined) job.encryptionEnabled = entry.encryptionEnabled === true;
       if (entry.options) job.options = entry.options;
-      if (entry.lastScheduledRun) job.lastScheduledRun = entry.lastScheduledRun;
+      // Review 1b #1: keep the NEWEST lastScheduledRun — a template
+      // file whose value is older than the history records (e.g. its
+      // persist write failed once) must never rewind the job.
+      if (entry.lastScheduledRun && (!job.lastScheduledRun || entry.lastScheduledRun > job.lastScheduledRun)) job.lastScheduledRun = entry.lastScheduledRun;
       if (entry.templateFile) job.templateFile = entry.templateFile;
       if (!job.runs.length) {
         job.status = entry.status || 'pending';
@@ -978,6 +1290,18 @@ function recordRun(jobName, jobRecord) {
     status: jobRecord.status,
     success: jobRecord.success,
     timestamp: jobRecord.timestamp,
+    // Review 2026-11-29, item 6: when the engine run started (its
+    // end time is `timestamp`) and what started it. A record for a
+    // run that never started (drive-wait timeout, vault skip) has
+    // startedAt null — it never had an engine run.
+    startedAt: jobRecord.startedAt !== undefined ? jobRecord.startedAt : null,
+    origin: jobRecord.origin || 'manual',
+    // Review 1b #4: the run's ACTUAL source/destination (resolved
+    // paths for scheduled runs, the config paths for manual runs) —
+    // every recordRun caller passes them. Fall back to the job's
+    // current paths only if a caller ever omits them.
+    source: jobRecord.source ? jobPathValue(jobRecord.source) : jobPathValue(job.source),
+    destination: jobRecord.destination ? jobPathValue(jobRecord.destination) : jobPathValue(job.destination),
     files: jobRecord.files,
     size: jobRecord.size,
     duration: jobRecord.duration,
@@ -1082,8 +1406,17 @@ function saveJobHistory() {
       for (const r of (j.runs || [])) {
         recordsToSave.push({
           id: r.id, jobId: j.id || r.jobId || null, name: j.name, type: r.type, status: r.status,
-          success: r.success, source: j.source, destination: j.destination,
-          timestamp: r.timestamp, files: r.files, size: r.size,
+          success: r.success,
+          // Review 1b #4: the RUN's own paths, not the job template's
+          // current ones — the destination may have been edited since.
+          source: r.source || j.source, destination: r.destination || j.destination,
+          timestamp: r.timestamp, startedAt: r.startedAt || null, origin: r.origin || null,
+          // Review 1b #1: the job's lastScheduledRun rides on its run
+          // records too, so a job whose template file is ever missing
+          // still does not refire after a restart. Merge keeps the
+          // newest value across records (see mergeJobEntries).
+          lastScheduledRun: j.lastScheduledRun || null,
+          files: r.files, size: r.size,
           duration: r.duration, error: r.error || null, result: r.result || null
         });
       }
@@ -1146,6 +1479,42 @@ function loadWaitingState() {
     }
   } catch (e) {
     console.error('[Main] Failed to load drive-wait state:', e.message);
+  }
+}
+
+// Review 1b #1: lastScheduledRun must survive a restart. Its natural
+// home is the job's template file (<fileId>.json — the schedule lives
+// there, and loadStoredJobs + mergeJobEntries already restore it from
+// the template). This is a read-modify-write of that one field only:
+// every other field in the file is left exactly as it was, the write
+// is atomic (tmp + rename, like saveJobHistory), and a job with no
+// template file on disk is a silent no-op — its value still rides on
+// its history.json run records (see saveJobHistory), so nothing is
+// lost. Called at every site that sets job.lastScheduledRun.
+function persistLastScheduledRun(job) {
+  try {
+    if (!job || !job.lastScheduledRun) return;
+    const jobsDir = path.join(app.getPath('userData'), '.techvision', 'jobs');
+    const candidates = [];
+    if (job.templateFile) candidates.push(job.templateFile);
+    if (job.id) candidates.push(`${job.id}.json`);
+    if (job.name) candidates.push(`${job.name}.json`);
+    for (const file of candidates) {
+      const p = path.join(jobsDir, file);
+      if (!fs.existsSync(p)) continue;
+      let raw;
+      try { raw = JSON.parse(fs.readFileSync(p, 'utf-8')); } catch (e) { continue; }
+      if (!raw || typeof raw !== 'object') continue;
+      if (raw.lastScheduledRun === job.lastScheduledRun) return;
+      raw.lastScheduledRun = job.lastScheduledRun;
+      const tmpPath = p + '.tmp-' + process.pid;
+      fs.writeFileSync(tmpPath, JSON.stringify(raw, null, 2));
+      fs.renameSync(tmpPath, p);
+      console.log(`[Main] Persisted lastScheduledRun for job "${job.name}" to ${file}`);
+      return;
+    }
+  } catch (e) {
+    console.error('[Main] Failed to persist lastScheduledRun:', e.message);
   }
 }
 
@@ -1243,7 +1612,7 @@ function createMainWindow() {
   // The flag records that this hide locked the vault: a window
   // shown without it (first launch, a fresh window) shows the
   // startup prompt on its own and must not get a second modal.
-  // Skip when already locked (startup prompt skipped) or when no
+  // Skip when already locked (startup prompt showing) or when no
   // vault exists — there is nothing to lock, and no modal to show.
   mainWindow.on('hide', () => {
     if (isQuitting) return;
@@ -1277,6 +1646,16 @@ function createMainWindow() {
 // App lifecycle
 app.whenReady().then(() => {
   migrateLegacyUserData(); // Bring old settings/jobs into the pinned folder
+  // #3 startup sweep: delete stale .tvtmp files left behind by a
+  // crashed/interrupted restore. The sweep lives in tvb.js and runs
+  // once, here, before any service starts. Guarded: a sweep failure
+  // can never block startup. It covers the fixed default restore
+  // folder plus every restore dir recorded by recordRestoreDir
+  // (obs8b fix #1): settings.json is plaintext and readable before
+  // the entry gate, so the persisted list is knowable at startup.
+  try {
+    if (tvb && typeof tvb.sweepStaleTvtmpFiles === 'function') tvb.sweepStaleTvtmpFiles([path.join(app.getPath('documents'), 'TechVision Restores'), ...readPersistedRestoreDirs()]);
+  } catch (e) {}
   // Master-password model (2026-11-27): NO auto-unlock at startup.
   // The renderer asks for the master password on every launch. Any
   // remember-me blob left over from the old build is deleted here
@@ -1285,7 +1664,8 @@ app.whenReady().then(() => {
   // Entry gate (Problem 5): NOTHING saved is loaded here. Jobs,
   // history, settings, Cloud, WireGuard and VPN state load only in
   // openGate(), after the master password verifies. The window opens
-  // blank with the unlock / create prompt; Skip leaves it blank.
+  // blank with the unlock / create prompt; it stays blank until the
+  // correct master password is entered.
   try { app.setAppUserModelId('com.techvision.backup'); } catch (e) {}
   applyAutoStart(); // Start with Windows, installed or portable
   createMainWindow();
@@ -1457,11 +1837,13 @@ async function executeScheduledBackup(job, resolved) {
         id: `${job.name}-scheduled-skipped-${Date.now()}`, jobId: job.id || null, name: job.name,
         type: 'full', success: false, status: 'skipped',
         source: jobPathValue(job.source), destination: jobPathValue(job.destination),
-        timestamp: new Date().toISOString(), files: 0, size: 0, duration: 0,
+        timestamp: new Date().toISOString(), startedAt: null, origin: 'scheduled',
+        files: 0, size: 0, duration: 0,
         error: msg, result: null
       });
       job.lastScheduledRun = new Date().toISOString();
       saveJobHistory();
+      persistLastScheduledRun(job); // Review 1b #1: survive a restart
       notifyJobsUpdated();
       return;
     }
@@ -1480,11 +1862,13 @@ async function executeScheduledBackup(job, resolved) {
         id: `${job.name}-scheduled-skipped-${Date.now()}`, jobId: job.id || null, name: job.name,
         type: 'full', success: false, status: 'skipped',
         source: jobPathValue(job.source), destination: jobPathValue(job.destination),
-        timestamp: new Date().toISOString(), files: 0, size: 0, duration: 0,
+        timestamp: new Date().toISOString(), startedAt: null, origin: 'scheduled',
+        files: 0, size: 0, duration: 0,
         error: msg, result: null
       });
       job.lastScheduledRun = new Date().toISOString();
       saveJobHistory();
+      persistLastScheduledRun(job); // Review 1b #1: survive a restart
       notifyJobsUpdated();
       return;
     }
@@ -1492,6 +1876,9 @@ async function executeScheduledBackup(job, resolved) {
   }
   const useIncremental = job.allowIncremental && (job.runCount || 0) > 0;
   const jobId = `${job.name}-scheduled-${Date.now()}`;
+  // The engine run starts here: capture startedAt before the run so
+  // the record carries start time (timestamp is the end time).
+  const startedAt = new Date().toISOString();
   activeJobs.set(jobId, { name: job.name, jobId: job.id, status: 'running' });
   // The UI shows the job as RUNNING (with its Stop button) while the
   // run goes — it used to learn about the run only when it ended.
@@ -1501,18 +1888,25 @@ async function executeScheduledBackup(job, resolved) {
     const engine = new BackupEngine(jobConfig);
     activeEngines.set(jobId, engine);
     engine.logger = true;
+    // VSS (2026-11-29): a scheduled run must never pop a UAC prompt
+    // while the user is away, so interactive:false — the shadow copy
+    // is created only when the app itself already runs elevated;
+    // otherwise locked files are skipped, as before.
+    engine.vssProvider = createVssProvider({ interactive: false });
     const result = useIncremental ? await engine.run_incremental_backup() : await engine.run_full_backup();
     const jobRecord = {
       id: jobId, name: job.name, type: useIncremental ? 'incremental' : 'full',
       success: result.success, status: runStatusOf(result),
       source: jobPathValue(jobConfig.source), destination: jobPathValue(jobConfig.destination),
-      timestamp: new Date().toISOString(), files: result.files_backed_up,
+      timestamp: new Date().toISOString(), startedAt: startedAt, origin: 'scheduled',
+      files: result.files_backed_up,
       size: result.total_bytes, duration: result.duration_seconds, result,
       error: runErrorLine(result)
     };
     recordRun(job.name, jobRecord);
     job.lastScheduledRun = new Date().toISOString();
     saveJobHistory();
+    persistLastScheduledRun(job); // Review 1b #1: survive a restart
     // A stopped run sends no finished/failed email — the user asked
     // for the stop, it is not a failure.
     if (!result.cancelled) notifyEmail(jobRecord.success ? 'finished' : 'failed', jobRecord);
@@ -1525,17 +1919,21 @@ async function executeScheduledBackup(job, resolved) {
       id: jobId, jobId: job.id || null, name: job.name,
       type: useIncremental ? 'incremental' : 'full', success: false, status: 'failed',
       source: jobPathValue(job.source), destination: jobPathValue(job.destination),
-      timestamp: new Date().toISOString(), files: 0, size: 0, duration: 0,
+      timestamp: new Date().toISOString(), startedAt: startedAt, origin: 'scheduled',
+      files: 0, size: 0, duration: 0,
       error: errText, result: null
     });
     job.lastScheduledRun = new Date().toISOString();
     saveJobHistory();
+    persistLastScheduledRun(job); // Review 1b #1: survive a restart
     appendAppLog('error', `Job "${job.name}" FAILED (scheduled): ${errText}`);
     notifyEmail('failed', { name: job.name, type: useIncremental ? 'incremental' : 'full', files: 0, size: 0, duration: 0, error: errText });
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('jobs-updated');
   } finally {
     activeJobs.delete(jobId);
     activeEngines.delete(jobId);
+    // The run is over: let the next queued backup start.
+    pumpBackupQueue().catch(function (e) { console.error('[Scheduler] queue pump failed:', e && e.message ? e.message : e); });
   }
 }
 
@@ -1559,8 +1957,9 @@ async function checkSchedules() {
     const isWaiting = !!job.waitingForDrive;
     if (!isWaiting && !(next <= now && (!last || last < next))) continue;
     // A scheduled run can take longer than the 30s tick: never start
-    // the same job again while its scheduled run is still going.
-    if ([...activeJobs.values()].some(function (a) { return a.name === job.name; })) continue;
+    // the same job again while its scheduled run is still going, and
+    // never enqueue it twice while it waits in the queue.
+    if (isJobActiveOrQueued(job.name, job.id)) continue;
 
     // Removable drive? Resolve source + destination: the volume may
     // have come back on another letter, or be unplugged right now.
@@ -1571,7 +1970,8 @@ async function checkSchedules() {
     if (!jobHistory.includes(job)) continue;
     if (resolved.source.found && (resolved.destination.found || resolved.destination.drivePresent !== false)) {
       if (job.waitingForDrive) { delete job.waitingForDrive; saveWaitingState(); notifyJobsUpdated(); }
-      executeScheduledBackup(job, resolved);
+      // One backup at a time: start now, or queue behind the running one.
+      startOrQueueScheduled(job, resolved);
       continue;
     }
     const missing = !resolved.source.found ? 'source' : 'destination';
@@ -1600,11 +2000,13 @@ async function checkSchedules() {
         id: `${job.name}-scheduled-${Date.now()}`, jobId: job.id || null, name: job.name,
         type: 'full', success: false, status: 'failed',
         source: jobPathValue(job.source), destination: jobPathValue(job.destination),
-        timestamp: now.toISOString(), files: 0, size: 0, duration: 0,
+        timestamp: now.toISOString(), startedAt: null, origin: 'scheduled',
+        files: 0, size: 0, duration: 0,
         error: errText, result: null
       };
       recordRun(job.name, jobRecord);
       job.lastScheduledRun = now.toISOString();
+      persistLastScheduledRun(job); // Review 1b #1: survive a restart
       delete job.waitingForDrive;
       saveWaitingState();
       saveJobHistory();
@@ -1695,6 +2097,103 @@ function startScheduler() {
   console.log('[Scheduler] Started (checks every 30s while the app is open)');
 }
 
+// The actual manual run (full or incremental), shared by the
+// backup-run-full / backup-run-incremental handlers and by the FIFO
+// queue: the handler decides run-now vs queue, this runs the engine,
+// records the run and pumps the queue when it finishes (so a stop
+// lets the next queued backup start). Returns the job record, the
+// same shape the handlers always returned for an immediate run.
+async function runManualBackup(event, jobConfig, jobName, type) {
+  const isIncremental = type === 'incremental';
+  const engine = new BackupEngine(jobConfig);
+  // VSS (2026-11-29): a manual run may ask once for administrator
+  // rights (one UAC prompt) when a locked file is actually found;
+  // with no locked files VSS costs nothing — no snapshot, no prompt.
+  engine.vssProvider = createVssProvider({ interactive: true });
+
+  // Real progress for the window that started the run: the renderer
+  // used to fake the bar (raced to 92% and froze). The engine now
+  // reports real bytes; forward them as they arrive. The payload
+  // carries the job id/name so the Jobs details progress bar can
+  // match the event to the running job (dictation #2).
+  engine.onProgress = (p) => {
+    try { if (event.sender && !event.sender.isDestroyed()) event.sender.send('backup-progress', Object.assign({}, p, { jobId: jobConfig.id || null, jobName })); } catch (e) {}
+  };
+
+  const jobId = `${jobName}-${Date.now()}`;
+  activeJobs.set(jobId, { name: jobName, jobId: jobConfig.id || null, status: 'running' });
+  activeEngines.set(jobId, engine);
+  // The UI shows the job as RUNNING (with its Stop button) while the
+  // run goes — it used to learn about the run only when it ended.
+  notifyJobsUpdated();
+
+  notifyEmail('started', { name: jobName, type: type, source: jobPathValue(jobConfig.source), destination: jobPathValue(jobConfig.destination) });
+
+  engine.logger = true; // Enable logging
+
+  // The engine run starts here: capture startedAt before the run so
+  // the record carries start time (timestamp is the end time).
+  const startedAt = new Date().toISOString();
+  // The engine returns failed results instead of throwing, but a
+  // setup failure (bad destination, engine bug) must still be
+  // recorded as a failed run — not an unhandled IPC rejection with
+  // no history entry and no email.
+  let result;
+  try {
+    result = isIncremental ? await engine.run_incremental_backup() : await engine.run_full_backup();
+  } catch (e) {
+    result = { success: false, files_backed_up: 0, total_bytes: 0, duration_seconds: 0, error_messages: [e.message], backup_path: '' };
+    appendAppLog('error', `Manual ${isIncremental ? 'incremental ' : ''}backup "${jobName}" FAILED: ${e.message}`);
+  }
+
+  const jobRecord = {
+    id: jobId,
+    jobId: jobConfig.id || null,
+    name: jobName,
+    type: type,
+    success: result.success,
+    status: runStatusOf(result),
+    source: jobPathValue(jobConfig.source),
+    destination: jobPathValue(jobConfig.destination),
+    timestamp: new Date().toISOString(),
+    startedAt: startedAt,
+    origin: 'manual',
+    files: result.files_backed_up,
+    size: result.total_bytes,
+    duration: result.duration_seconds,
+    result: result,
+    error: runErrorLine(result)
+  };
+
+  recordRun(jobName, jobRecord);
+  saveJobHistory();
+  notifyJobsUpdated();
+  activeJobs.delete(jobId);
+  activeEngines.delete(jobId);
+  // The run is over: let the next queued backup start.
+  pumpBackupQueue().catch(function (e) { console.error('[Scheduler] queue pump failed:', e && e.message ? e.message : e); });
+
+  // The run used a password the user typed: if the vault is unlocked,
+  // save it there (encrypted) so scheduled runs of this job work too.
+  // A failed store used to be swallowed silently — the job looked
+  // encrypted while no password was stored, so scheduled runs were
+  // then skipped with no explanation.
+  if (jobRecord.success && jobConfig.encryptionEnabled && vaultKey && jobConfig.id && jobConfig.encryptionPassword) {
+    try { vault.storeJobPassword(app.getPath('userData'), vaultKey, jobConfig.id, jobConfig.encryptionPassword); } catch (e) { appendAppLog('error', `Could not store the password for job "${jobName}" in the vault: ${e.message}. Scheduled encrypted backups of this job will be skipped until the password is stored.`); }
+  }
+  // After a successful manual run, store a typed ZIP password in
+  // the vault (same rule as the backup password above) so scheduled
+  // runs of this job work too.
+  if (jobRecord.success && jobConfig.zipPasswordEnabled && vaultKey && jobConfig.id && jobConfig.zipPassword) {
+    try { vault.storeSecret(app.getPath('userData'), vaultKey, 'job-zip-password:' + jobConfig.id, jobConfig.zipPassword); } catch (e) { appendAppLog('error', `Could not store the ZIP password for job "${jobName}" in the vault: ${e.message}. Scheduled backups of this job will be skipped until the ZIP password is stored.`); }
+  }
+  // A stopped run sends no finished/failed email — the user asked
+  // for the stop, it is not a failure.
+  if (!result.cancelled) notifyEmail(jobRecord.success ? 'finished' : 'failed', jobRecord);
+  console.log(isIncremental ? `[Main] Incremental backup completed: ${jobName}` : `[Main] Backup completed: ${jobName}, saved to history`);
+  return jobRecord;
+}
+
 // IPC Handlers
 
 // Backup operations
@@ -1739,88 +2238,19 @@ ipcMain.handle('backup-run-full', async (event, jobConfig) => {
   }
   // Never run the same job twice at once (manual + scheduled, or a
   // double-click): two engines would write the same backup folder
-  // and the same state file.
-  for (const [, a] of activeJobs) {
-    if (a.name === jobName || (jobConfig.id && a.jobId === jobConfig.id)) {
-      return { success: false, error: 'ALREADY_RUNNING', message: `A backup of "${jobName}" is already running.`, name: jobName, status: 'failed', type: 'full' };
-    }
+  // and the same state file. Queued counts too — a job waiting in
+  // the queue is already going to run.
+  if (isJobActiveOrQueued(jobName, jobConfig.id)) {
+    return { success: false, error: 'ALREADY_RUNNING', message: `A backup of "${jobName}" is already running.`, name: jobName, status: 'failed', type: 'full' };
   }
-  const engine = new BackupEngine(jobConfig);
-
-  // Real progress for the window that started the run: the renderer
-  // used to fake the bar (raced to 92% and froze). The engine now
-  // reports real bytes; forward them as they arrive. The payload
-  // carries the job id/name so the Jobs details progress bar can
-  // match the event to the running job (dictation #2).
-  engine.onProgress = (p) => {
-    try { if (event.sender && !event.sender.isDestroyed()) event.sender.send('backup-progress', Object.assign({}, p, { jobId: jobConfig.id || null, jobName })); } catch (e) {}
-  };
-
-  const jobId = `${jobName}-${Date.now()}`;
-  activeJobs.set(jobId, { name: jobName, jobId: jobConfig.id || null, status: 'running' });
-  activeEngines.set(jobId, engine);
-  // The UI shows the job as RUNNING (with its Stop button) while the
-  // run goes — it used to learn about the run only when it ended.
-  notifyJobsUpdated();
-
-  notifyEmail('started', { name: jobName, type: 'full', source: jobPathValue(jobConfig.source), destination: jobPathValue(jobConfig.destination) });
-
-  engine.logger = true; // Enable logging
-
-  // The engine returns failed results instead of throwing, but a
-  // setup failure (bad destination, engine bug) must still be
-  // recorded as a failed run — not an unhandled IPC rejection with
-  // no history entry and no email.
-  let result;
-  try {
-    result = await engine.run_full_backup();
-  } catch (e) {
-    result = { success: false, files_backed_up: 0, total_bytes: 0, duration_seconds: 0, error_messages: [e.message], backup_path: '' };
-    appendAppLog('error', `Manual backup "${jobName}" FAILED: ${e.message}`);
+  // One backup at a time: run now, or join the FIFO queue behind
+  // the running backup and return immediately — the caller gets
+  // { queued: true } and the run starts when its turn comes.
+  if (isBackupRunning() || backupQueue.length) {
+    enqueueBackup({ kind: 'manual-full', jobConfig: jobConfig, event: event, jobName: jobName });
+    return { success: true, queued: true, name: jobName };
   }
-  
-  const jobRecord = {
-    id: jobId,
-    jobId: jobConfig.id || null,
-    name: jobName,
-    type: 'full',
-    success: result.success,
-    status: runStatusOf(result),
-    source: jobPathValue(jobConfig.source),
-    destination: jobPathValue(jobConfig.destination),
-    timestamp: new Date().toISOString(),
-    files: result.files_backed_up,
-    size: result.total_bytes,
-    duration: result.duration_seconds,
-    result: result,
-    error: runErrorLine(result)
-  };
-
-  recordRun(jobName, jobRecord);
-  saveJobHistory();
-  notifyJobsUpdated();
-  activeJobs.delete(jobId);
-  activeEngines.delete(jobId);
-
-  // The run used a password the user typed: if the vault is unlocked,
-  // save it there (encrypted) so scheduled runs of this job work too.
-  // A failed store used to be swallowed silently — the job looked
-  // encrypted while no password was stored, so scheduled runs were
-  // then skipped with no explanation.
-  if (jobRecord.success && jobConfig.encryptionEnabled && vaultKey && jobConfig.id && jobConfig.encryptionPassword) {
-    try { vault.storeJobPassword(app.getPath('userData'), vaultKey, jobConfig.id, jobConfig.encryptionPassword); } catch (e) { appendAppLog('error', `Could not store the password for job "${jobName}" in the vault: ${e.message}. Scheduled encrypted backups of this job will be skipped until the password is stored.`); }
-  }
-  // After a successful manual run, store a typed ZIP password in
-  // the vault (same rule as the backup password above) so scheduled
-  // runs of this job work too.
-  if (jobRecord.success && jobConfig.zipPasswordEnabled && vaultKey && jobConfig.id && jobConfig.zipPassword) {
-    try { vault.storeSecret(app.getPath('userData'), vaultKey, 'job-zip-password:' + jobConfig.id, jobConfig.zipPassword); } catch (e) { appendAppLog('error', `Could not store the ZIP password for job "${jobName}" in the vault: ${e.message}. Scheduled backups of this job will be skipped until the ZIP password is stored.`); }
-  }
-  // A stopped run sends no finished/failed email — the user asked
-  // for the stop, it is not a failure.
-  if (!result.cancelled) notifyEmail(jobRecord.success ? 'finished' : 'failed', jobRecord);
-  console.log(`[Main] Backup completed: ${jobName}, saved to history`);
-  return jobRecord;
+  return runManualBackup(event, jobConfig, jobName, 'full');
 });
 
 ipcMain.handle('backup-run-incremental', async (event, jobConfig) => {
@@ -1858,73 +2288,19 @@ ipcMain.handle('backup-run-incremental', async (event, jobConfig) => {
     jobConfig.zipPassword = zpw;
   }
   // Never run the same job twice at once (see the full backup).
-  for (const [, a] of activeJobs) {
-    if (a.name === jobName || (jobConfig.id && a.jobId === jobConfig.id)) {
-      return { success: false, error: 'ALREADY_RUNNING', message: `A backup of "${jobName}" is already running.`, name: jobName, status: 'failed', type: 'incremental' };
-    }
+  // Queued counts too — a job waiting in the queue is already
+  // going to run.
+  if (isJobActiveOrQueued(jobName, jobConfig.id)) {
+    return { success: false, error: 'ALREADY_RUNNING', message: `A backup of "${jobName}" is already running.`, name: jobName, status: 'failed', type: 'incremental' };
   }
-  const engine = new BackupEngine(jobConfig);
-
-  // Real progress for the window that started the run (see full backup).
-  engine.onProgress = (p) => {
-    try { if (event.sender && !event.sender.isDestroyed()) event.sender.send('backup-progress', Object.assign({}, p, { jobId: jobConfig.id || null, jobName })); } catch (e) {}
-  };
-
-  const jobId = `${jobName}-${Date.now()}`;
-  activeJobs.set(jobId, { name: jobName, jobId: jobConfig.id || null, status: 'running' });
-  activeEngines.set(jobId, engine);
-  // The UI shows the job as RUNNING (with its Stop button) while the
-  // run goes — it used to learn about the run only when it ended.
-  notifyJobsUpdated();
-  notifyEmail('started', { name: jobName, type: 'incremental', source: jobPathValue(jobConfig.source), destination: jobPathValue(jobConfig.destination) });
-
-  engine.logger = true;
-
-  let result;
-  try {
-    result = await engine.run_incremental_backup();
-  } catch (e) {
-    result = { success: false, files_backed_up: 0, total_bytes: 0, duration_seconds: 0, error_messages: [e.message], backup_path: '' };
-    appendAppLog('error', `Manual incremental backup "${jobName}" FAILED: ${e.message}`);
+  // One backup at a time: run now, or join the FIFO queue behind
+  // the running backup and return immediately — the caller gets
+  // { queued: true } and the run starts when its turn comes.
+  if (isBackupRunning() || backupQueue.length) {
+    enqueueBackup({ kind: 'manual-incremental', jobConfig: jobConfig, event: event, jobName: jobName });
+    return { success: true, queued: true, name: jobName };
   }
-  
-  const jobRecord = {
-    id: jobId,
-    jobId: jobConfig.id || null,
-    name: jobName,
-    type: 'incremental',
-    success: result.success,
-    status: runStatusOf(result),
-    source: jobPathValue(jobConfig.source),
-    destination: jobPathValue(jobConfig.destination),
-    timestamp: new Date().toISOString(),
-    files: result.files_backed_up,
-    size: result.total_bytes,
-    duration: result.duration_seconds,
-    result: result,
-    error: runErrorLine(result)
-  };
-  
-  recordRun(jobName, jobRecord);
-  saveJobHistory();
-  notifyJobsUpdated();
-  activeJobs.delete(jobId);
-  activeEngines.delete(jobId);
-
-  if (jobRecord.success && jobConfig.encryptionEnabled && vaultKey && jobConfig.id && jobConfig.encryptionPassword) {
-    try { vault.storeJobPassword(app.getPath('userData'), vaultKey, jobConfig.id, jobConfig.encryptionPassword); } catch (e) { appendAppLog('error', `Could not store the password for job "${jobName}" in the vault: ${e.message}. Scheduled encrypted backups of this job will be skipped until the password is stored.`); }
-  }
-  // After a successful manual run, store a typed ZIP password in
-  // the vault (same rule as the backup password above) so scheduled
-  // runs of this job work too.
-  if (jobRecord.success && jobConfig.zipPasswordEnabled && vaultKey && jobConfig.id && jobConfig.zipPassword) {
-    try { vault.storeSecret(app.getPath('userData'), vaultKey, 'job-zip-password:' + jobConfig.id, jobConfig.zipPassword); } catch (e) { appendAppLog('error', `Could not store the ZIP password for job "${jobName}" in the vault: ${e.message}. Scheduled backups of this job will be skipped until the ZIP password is stored.`); }
-  }
-  // A stopped run sends no finished/failed email — the user asked
-  // for the stop, it is not a failure.
-  if (!result.cancelled) notifyEmail(jobRecord.success ? 'finished' : 'failed', jobRecord);
-  console.log(`[Main] Incremental backup completed: ${jobName}`);
-  return jobRecord;
+  return runManualBackup(event, jobConfig, jobName, 'incremental');
 });
 
 // Restore operations
@@ -1950,6 +2326,9 @@ ipcMain.handle('restore-all', async (event, zipPath, restoreDir, password, optio
     if (result && result.success === false) {
       return { success: false, error: (result.errors && result.errors[0]) || 'Restore failed.', files_skipped: (result && result.files_skipped) || 0 };
     }
+    // obs8b fix #1: remember where this restore went, so the
+    // startup .tvtmp sweep can cover this folder on the next launch.
+    recordRestoreDir(restoreDir);
     return { success: true, files: (result && result.files_restored) || 0, size: (result && result.total_bytes) || 0, files_skipped: (result && result.files_skipped) || 0 };
   } catch (err) {
     return { success: false, error: err && err.message ? err.message : String(err) };
@@ -1962,6 +2341,9 @@ ipcMain.handle('restore-single', async (event, zipPath, entryName, destPath, pas
   try {
     const restoreEngine = new RestoreEngine();
     const result = await restoreEngine.restoreFile(zipPath, entryName, destPath, password || null, options || {});
+    // obs8b fix #1: remember the destination folder (its parent dir)
+    // so the startup .tvtmp sweep can cover it on the next launch.
+    try { if (typeof destPath === 'string' && destPath) recordRestoreDir(path.dirname(destPath)); } catch (e) {}
     return { success: true, files: result && result.files ? result.files : 0, skipped: result && result.skipped ? result.skipped : 0 };
   } catch (err) {
     return { success: false, error: err && err.message ? err.message : String(err) };
@@ -1982,6 +2364,8 @@ function dialogParentWindow(event) {
 }
 
 ipcMain.handle('dialog-showOpenDialog', async (event, options) => {
+  // Entry gate (Problem 5): no file picking before the master password.
+  if (!isGateOpen()) return { canceled: true, filePaths: [], error: 'GATE_LOCKED' };
   try {
     const result = await dialog.showOpenDialog(dialogParentWindow(event), options);
     return result;
@@ -1992,6 +2376,8 @@ ipcMain.handle('dialog-showOpenDialog', async (event, options) => {
 });
 
 ipcMain.handle('dialog-showSaveDialog', async (event, options) => {
+  // Entry gate (Problem 5): no file picking before the master password.
+  if (!isGateOpen()) return { canceled: true, filePath: '', error: 'GATE_LOCKED' };
   try {
     const result = await dialog.showSaveDialog(dialogParentWindow(event), options);
     return result;
@@ -2001,7 +2387,59 @@ ipcMain.handle('dialog-showSaveDialog', async (event, options) => {
   }
 });
 
+// #5 machine-secrets deny-list: once the gate is open the renderer
+// can fs-read/write/delete ANY user-accessible path — including the
+// plaintext TLS key in cloud.json and the WireGuard private keys in
+// wireguard.json. A full allowlist is not practical, so these files
+// are refused outright in every fs-* handler below. Legit-flow check
+// (2026-12-01): NO renderer flow reads those files via fs-* — the
+// configs are read via dedicated IPC (cloud/wireguard/vault), and the
+// renderer only ever calls getDriveUsage/openPath on backup
+// destination paths. The check resolves symlinks (realpath, falling
+// back to realpath of the nearest existing ancestor) so a symlink to
+// a secret file is refused too. Comparison is case-insensitive: on
+// Windows cloud.JSON is the same file as cloud.json.
+const MACHINE_SECRET_FILENAMES = ['cloud.json', 'wireguard.json', 'vault.json'];
+function isMachineSecretPath(p) {
+  try {
+    if (typeof p !== 'string' || !p) return false;
+    const dir = path.join(app.getPath('userData'), '.techvision').toLowerCase();
+    let resolved;
+    try {
+      resolved = fs.realpathSync(p);
+    } catch (e) {
+      // Path does not exist (yet): realpath the nearest existing
+      // ancestor and re-append the missing segments, so a
+      // not-yet-created symlink target is still caught by its parent.
+      let cur = path.resolve(p);
+      const missing = [];
+      let done = false;
+      while (!done) {
+        try {
+          const rp = fs.realpathSync(cur);
+          resolved = missing.reduceRight((acc, seg) => path.join(acc, seg), rp);
+          done = true;
+        } catch (e2) {
+          const parent = path.dirname(cur);
+          if (parent === cur) { resolved = path.resolve(p); done = true; }
+          else { missing.push(path.basename(cur)); cur = parent; }
+        }
+      }
+    }
+    resolved = path.resolve(resolved).toLowerCase();
+    for (const name of MACHINE_SECRET_FILENAMES) {
+      const secret = path.join(dir, name);
+      if (resolved === secret || resolved === secret + '.bak') return true;
+    }
+    return false;
+  } catch (e) { return false; }
+}
+const MACHINE_SECRET_DENIED = 'Access denied: protected system file';
+
 ipcMain.handle('fs-readdir', async (event, dirPath) => {
+  // Entry gate (Problem 5): list handlers return blank [] while locked.
+  if (!isGateOpen()) return [];
+  if (isMachineSecretPath(dirPath)) return { error: MACHINE_SECRET_DENIED };
   try {
     const items = fs.readdirSync(dirPath, { withFileTypes: true });
     return items.map(item => ({
@@ -2015,6 +2453,9 @@ ipcMain.handle('fs-readdir', async (event, dirPath) => {
 });
 
 ipcMain.handle('fs-stat', async (event, filePath) => {
+  // Entry gate (Problem 5): matches this handler's { error } failure shape.
+  if (!isGateOpen()) return { error: 'GATE_LOCKED' };
+  if (isMachineSecretPath(filePath)) return { error: MACHINE_SECRET_DENIED };
   try {
     const stats = fs.statSync(filePath);
     return {
@@ -2029,6 +2470,9 @@ ipcMain.handle('fs-stat', async (event, filePath) => {
 });
 
 ipcMain.handle('fs-mkdir', async (event, dirPath, recursive = true) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+  if (isMachineSecretPath(dirPath)) return { success: false, error: MACHINE_SECRET_DENIED };
   try {
     fs.mkdirSync(dirPath, { recursive });
     return { success: true };
@@ -2038,6 +2482,9 @@ ipcMain.handle('fs-mkdir', async (event, dirPath, recursive = true) => {
 });
 
 ipcMain.handle('fs-read-file', async (event, filePath) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+  if (isMachineSecretPath(filePath)) return { success: false, error: MACHINE_SECRET_DENIED };
   try {
     const content = fs.readFileSync(filePath, 'utf-8');
     return { success: true, content };
@@ -2047,6 +2494,9 @@ ipcMain.handle('fs-read-file', async (event, filePath) => {
 });
 
 ipcMain.handle('fs-write-file', async (event, filePath, content) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+  if (isMachineSecretPath(filePath)) return { success: false, error: MACHINE_SECRET_DENIED };
   try {
     const dir = path.dirname(filePath);
     if (!fs.existsSync(dir)) {
@@ -2060,6 +2510,9 @@ ipcMain.handle('fs-write-file', async (event, filePath, content) => {
 });
 
 ipcMain.handle('fs-delete', async (event, filePath) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+  if (isMachineSecretPath(filePath)) return { success: false, error: MACHINE_SECRET_DENIED };
   try {
     if (fs.existsSync(filePath)) {
       fs.unlinkSync(filePath);
@@ -2072,13 +2525,21 @@ ipcMain.handle('fs-delete', async (event, filePath) => {
 });
 
 ipcMain.handle('fs-exists', async (event, filePath) => {
+  // Entry gate (Problem 5): fail closed — a locked vault reports
+  // "does not exist" rather than leaking whether a path is real.
+  if (!isGateOpen()) return { exists: false };
+  // #5: fail closed — never confirm whether a protected file exists.
+  if (isMachineSecretPath(filePath)) return { exists: false };
   return { exists: fs.existsSync(filePath) };
 });
 
 // Drive usage + open a path in Explorer (Dashboard storage card)
 ipcMain.handle('fs-drive-usage', async (event, targetPath) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     if (typeof targetPath !== 'string' || !targetPath) return { success: false, error: 'No path' };
+    if (isMachineSecretPath(targetPath)) return { success: false, error: MACHINE_SECRET_DENIED };
     // Async on purpose (round 3): the sync statfs ran on the main
     // process, so a dead network share / removed USB / sleeping drive
     // blocked everything and the window went "Not Responding". The
@@ -2096,8 +2557,11 @@ ipcMain.handle('fs-drive-usage', async (event, targetPath) => {
 });
 
 ipcMain.handle('fs-open-path', async (event, targetPath) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     if (typeof targetPath !== 'string' || !targetPath) return { success: false, error: 'No path' };
+    if (isMachineSecretPath(targetPath)) return { success: false, error: MACHINE_SECRET_DENIED };
     var err = await require('electron').shell.openPath(targetPath);
     if (err) return { success: false, error: err };
     return { success: true };
@@ -2105,13 +2569,19 @@ ipcMain.handle('fs-open-path', async (event, targetPath) => {
 });
 
 // ZIP operations
-ipcMain.handle('zip-get-info', async (event, zipPath) => {
-  // This is handled by the restore engine's getZipInfo method
+ipcMain.handle('zip-get-info', async (event, zipPath, password) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+  // This is handled by the restore engine's getZipInfo method.
+  // `password` is optional: the Restore view passes it after the
+  // user types the backup password, so a v3 .tvb (encrypted index)
+  // can reveal its entry names. Without it a v3 file reports no
+  // names (indexEncrypted: true) — never the names themselves.
   const { RestoreEngine } = require('./restore.js');
   const engine = new RestoreEngine();
   try {
-    const entries = await engine.getZipInfo(zipPath);
-    return { success: true, entries, layered: !!(entries && entries.layered) };
+    const entries = await engine.getZipInfo(zipPath, password);
+    return { success: true, entries, layered: !!(entries && entries.layered), indexEncrypted: !!(entries && entries.indexEncrypted) };
   } catch (e) {
     return { success: false, error: e.message };
   }
@@ -2240,6 +2710,14 @@ ipcMain.handle('job-save-config', async (event, jobConfig) => {
   const fileId = jobConfig.id || ('job-' + jobConfig.name);
   jobConfig.id = fileId;
   const jobPath = path.join(jobsDir, `${fileId}.json`);
+  // Review 1b #1: a re-save (edit) must not wipe lastScheduledRun —
+  // the wizard config does not carry it, so without this an edit
+  // would reset the template and the job would refire after a
+  // restart. Carry over the in-memory value when the config has none.
+  if (!jobConfig.lastScheduledRun) {
+    const prev = jobHistory.find(j => j.id === fileId);
+    if (prev && prev.lastScheduledRun) jobConfig.lastScheduledRun = prev.lastScheduledRun;
+  }
   try {
     // Atomic write: a torn job file used to load as a corrupt template
     // (or fail to load at all) after a crash mid-save.
@@ -2379,14 +2857,39 @@ ipcMain.handle('settings-get', async () => {
     if (fs.existsSync(settingsPath)) {
       // Secrets never leave main: the renderer gets *InVault flags
       // instead of the passwords/tokens themselves.
-      return stripSecretsFromSettings(JSON.parse(fs.readFileSync(settingsPath, 'utf-8')));
+      const stripped = stripSecretsFromSettings(JSON.parse(fs.readFileSync(settingsPath, 'utf-8')));
+      // obs8b #7/#8: the VPN view needs the last unlock's migration
+      // failures (a torn settings.json, a token that could not move)
+      // — carried here, never persisted (settings-save deletes it).
+      stripped.migrationFailures = vaultMigrationFailures.map((f) => ({ section: f.section, reason: f.reason }));
+      return stripped;
     }
   } catch (e) {}
+  // obs8b #8: even when settings.json is torn (unparseable) the
+  // renderer must still learn about the recorded 'settings' failure
+  // — the defaults below carry it, so the VPN view can say the file
+  // could not be read instead of "No credentials saved yet".
   return {
     theme: 'dark',
     language: 'en',
-    defaultBackupLocation: app.getPath('documents')
+    defaultBackupLocation: app.getPath('documents'),
+    migrationFailures: vaultMigrationFailures.map((f) => ({ section: f.section, reason: f.reason }))
   };
+});
+
+// Vault-gate theme (2026-12-01): the unlock modal shows BEFORE the
+// gate opens, and settings-get above deliberately returns dark
+// defaults while locked — so a saved light theme never reached the
+// modal and it always rendered dark. This channel returns ONLY the
+// saved theme ('light'/'dark') from settings.json, so the modal can
+// be themed before the gate opens. Theme is a display preference,
+// not a secret: settings.json is plaintext on disk, and no password,
+// token or other saved value is read or returned here. The gate
+// itself is untouched: no saved state, no vault access, no unlock.
+ipcMain.handle('theme-get', async () => {
+  const s = readSettingsFile();
+  const t = s.theme || s.appearance;
+  return { theme: t === 'light' ? 'light' : 'dark' };
 });
 
 ipcMain.handle('settings-save', async (event, settings) => {
@@ -2411,19 +2914,38 @@ ipcMain.handle('settings-save', async (event, settings) => {
   const next = (settings && typeof settings === 'object') ? JSON.parse(JSON.stringify(settings)) : {};
   if (!next.email || typeof next.email !== 'object') next.email = {};
   if (!next.vpn || typeof next.vpn !== 'object') next.vpn = {};
-  // Carry the saved-secret flags from disk: a save while the vault
-  // is locked sends blank password fields ("keep what is saved"),
-  // and the flags must not be lost just because nothing was typed.
+  // migrationFailures rides along on the settings object the
+  // renderer got from settings-get (obs8b #7/#8) — it is main-side
+  // state, never a setting to persist.
+  delete next.migrationFailures;
+  // obs8b fix #6 (b): re-run migration before the save, so a secret
+  // whose move failed at unlock is re-attempted now instead of being
+  // silently dropped by this save. afterVaultUnlocked refreshes
+  // vaultMigrationFailures and moves anything that can move now.
+  if (vaultKey) { try { afterVaultUnlocked(); } catch (e) {} }
+  // obs8b fix #6 (a): the save MUST merge with the on-disk
+  // settings.json for secret fields. The renderer sends a STRIPPED
+  // copy — it never carries a stored secret back — so writing `next`
+  // as-is deletes any plaintext secret still on disk (e.g. after a
+  // failed migration) and the old code then wrote *InVault flags
+  // copied blindly from disk, claiming a vault copy that did not
+  // exist. From here on: a plaintext secret the save never received
+  // is preserved on disk unless the vault really holds it, and an
+  // *InVault flag is written true only when the vault was just
+  // verified to hold that secret (or it was just stored there).
   const prevSettings = readSettingsFile();
-  if (prevSettings.email && prevSettings.email.smtpPassInVault) next.email.smtpPassInVault = true;
-  if (prevSettings.vpn) {
-    if (prevSettings.vpn.apiTokenInVault) next.vpn.apiTokenInVault = true;
-    if (prevSettings.vpn.oauthClientSecretInVault) next.vpn.oauthClientSecretInVault = true;
-  }
+  // The recorded restore dirs (obs8b #1) also ride on the settings
+  // object: a renderer copy that predates them must not drop them.
+  if (!Array.isArray(next.restoreDirs) && Array.isArray(prevSettings.restoreDirs)) next.restoreDirs = prevSettings.restoreDirs;
   const vaultExists = vault.vaultExists(app.getPath('userData'));
   function takeSecret(obj, field, secretName, label) {
     const value = obj[field];
     delete obj[field];
+    // Never trust an incoming flag: recompute it from the vault
+    // below. A flag the renderer echoed (from a plaintext-counts-as-
+    // saved strip, or from a stale disk copy) must not survive a
+    // save when the vault does not hold the secret.
+    delete obj[field + 'InVault'];
     if (typeof value === 'string' && value) {
       if (vaultKey) {
         try {
@@ -2443,11 +2965,25 @@ ipcMain.handle('settings-save', async (event, settings) => {
   takeSecret(next.email, 'smtpPass', 'smtp', 'smtp');
   takeSecret(next.vpn, 'apiToken', 'tailscale-api-token', 'apiToken');
   takeSecret(next.vpn, 'oauthClientSecret', 'tailscale-oauth-secret', 'oauthSecret');
+  // Preserve a plaintext secret this save never received, unless
+  // the vault now holds it (migration above just moved it, or it
+  // was already there): the renderer never sends stored secrets
+  // back, so a blank field means "keep", never "delete". When the
+  // plaintext is preserved the *InVault flag stays off — the flag
+  // must never claim a vault copy that does not exist.
+  function preservePlaintext(obj, prevObj, field, secretName) {
+    if (!obj || !prevObj || typeof prevObj !== 'object') return;
+    if (obj[field + 'InVault']) return; // in the vault: plaintext stays deleted
+    if (typeof prevObj[field] === 'string' && prevObj[field]) obj[field] = prevObj[field];
+  }
+  preservePlaintext(next.email, prevSettings.email, 'smtpPass', 'smtp');
+  preservePlaintext(next.vpn, prevSettings.vpn, 'apiToken', 'tailscale-api-token');
+  preservePlaintext(next.vpn, prevSettings.vpn, 'oauthClientSecret', 'tailscale-oauth-secret');
   fs.writeFileSync(settingsPath, JSON.stringify(next, null, 2));
   // Apply Start-with-Windows right away: saving the setting must
   // register/unregister the app at login without needing a restart.
   applyAutoStart();
-  return { success: true, secretsNotSaved: notSaved, needsMasterKey, needsUnlock };
+  return { success: true, secretsNotSaved: notSaved, needsMasterKey, needsUnlock, migrationFailures: vaultMigrationFailures.map((f) => ({ section: f.section, reason: f.reason })) };
 });
 
 // Send a test notification with the saved email settings — the SMTP
@@ -2469,6 +3005,7 @@ ipcMain.handle('vault-status', async () => {
 ipcMain.handle('vault-setup', async (event, masterPassword) => {
   try {
     vaultKey = vault.setupVault(app.getPath('userData'), masterPassword);
+    resetVaultUnlockFails(); // new vault: no stale lockout from the old one
     afterVaultUnlocked();
     await openGate(); // first run: the gate opens on empty state
     return { success: true };
@@ -2505,6 +3042,7 @@ ipcMain.handle('vault-reset', async (event, masterPassword) => {
     // its config file is wiped, or it keeps serving the old users.
     try { if (cloudServer) await getCloudServer().stop(); } catch (e) {}
     vaultKey = vault.resetVault(app.getPath('userData'), masterPassword);
+    resetVaultUnlockFails(); // new vault: no stale lockout from the old one
     // Wipe the saved state (never the new vault.json). Best-effort
     // per file; failures are logged, never hidden.
     try {
@@ -2533,13 +3071,61 @@ ipcMain.handle('vault-reset', async (event, masterPassword) => {
   } catch (e) { return { success: false, error: e.message }; }
 });
 
+/* Vault-unlock lockout (F4, 2026-11-30): the master password used to
+   be guessable without limit from the unlock prompt. Mirrors the
+   Cloud login lockout (cloud-server.js: MAX_LOGIN_FAILS = 5,
+   LOCKOUT_MS = 10 min): 5 consecutive wrong unlocks lock the prompt
+   for 10 minutes, and while locked even the CORRECT password is
+   refused. In-memory only, like the Cloud _lockInfo map — a restart
+   resets it. A successful unlock (or a vault setup / reset / password
+   change, which all replace the key) clears the counter, so a stale
+   lockout can never block a new vault's first unlock.
+   TEST ONLY: TV_VAULT_UNLOCK_LOCKOUT_MS overrides the window (ms,
+   >= 1000) so the expiry path can be exercised without waiting
+   10 real minutes. Production never sets it: the window is 10 min. */
+const VAULT_UNLOCK_MAX_FAILS = 5;
+const VAULT_UNLOCK_LOCKOUT_MS = (() => {
+  const v = parseInt(process.env.TV_VAULT_UNLOCK_LOCKOUT_MS || '', 10);
+  return Number.isFinite(v) && v >= 1000 ? v : 10 * 60 * 1000;
+})();
+let vaultUnlockFails = 0;
+let vaultUnlockLockedUntil = 0;
+function vaultUnlockLockoutMessage() {
+  return 'Too many wrong attempts \u2014 try again in 10 minutes.';
+}
+function resetVaultUnlockFails() { vaultUnlockFails = 0; vaultUnlockLockedUntil = 0; }
+// Shared by vault-unlock and vault-change-password (F4 fix, 2026-11-30):
+// both paths guess the master password, so both count toward the same
+// counter and both refuse while locked. Exactly +1 per wrong-password
+// failure — the verify inside changeMasterPassword throws the same
+// 'Wrong master password.' the unlock path throws, so a shared helper
+// (not a second count in vault.js) is what keeps it at +1.
+function isVaultUnlockLocked() { return Date.now() < vaultUnlockLockedUntil; }
+function recordVaultUnlockFail() {
+  vaultUnlockFails += 1;
+  if (vaultUnlockFails >= VAULT_UNLOCK_MAX_FAILS) {
+    vaultUnlockLockedUntil = Date.now() + VAULT_UNLOCK_LOCKOUT_MS;
+    vaultUnlockFails = 0;
+  }
+}
+
 ipcMain.handle('vault-unlock', async (event, masterPassword) => {
+  // Vault-unlock lockout (F4): 5 wrong guesses lock the prompt for
+  // 10 minutes — even the correct password is refused while locked.
+  if (isVaultUnlockLocked()) return { success: false, error: vaultUnlockLockoutMessage() };
   try {
     vaultKey = vault.unlockVault(app.getPath('userData'), masterPassword);
+    resetVaultUnlockFails();
     afterVaultUnlocked();
     await openGate(); // correct key: everything saved loads and shows
     return { success: true };
-  } catch (e) { return { success: false, error: e.message }; }
+  } catch (e) {
+    // Only a wrong password counts toward the lockout — a missing or
+    // unreadable vault is not a guess, and the setup/reset/change
+    // paths clear the counter when the vault is replaced.
+    if (e && e.message === 'Wrong master password.') recordVaultUnlockFail();
+    return { success: false, error: e.message };
+  }
 });
 /* Lock the vault and drop everything derived from the key. Shared by
    the vault-lock IPC (tests / Settings) and the tray-hide lock below:
@@ -2616,8 +3202,10 @@ ipcMain.handle('cloud-server-save', async (event, opts) => {
   const wasRunning = getCloudServer().isRunning();
   const portChanged = cfg.server.port !== port;
   const accessMode = cloudAccessMode(opts && opts.accessMode);
+  const modeChanged = cloudAccessMode(cfg.server.accessMode) !== accessMode;
   // DDNS hostname (round 2 #9): recorded for clients — the server
-  // itself listens on 0.0.0.0 and never consumes it. Also feeds the
+  // itself listens on 0.0.0.0 in normal mode (the tunnel address in
+  // WireGuard mode) and never consumes it. Also feeds the
   // certificate SANs (round 2 #12).
   const ddnsHostname = String((opts && opts.ddnsHostname) || '').trim().slice(0, 253);
   // A DDNS change feeds the cert SANs, so a running server must
@@ -2634,7 +3222,7 @@ ipcMain.handle('cloud-server-save', async (event, opts) => {
   // certificate covers it — same as a DDNS change.
   const tsChanged = await refreshServerTailscaleHostname();
   try {
-    if (wasRunning && (portChanged || ddnsChanged || tsChanged)) {
+    if (wasRunning && (portChanged || ddnsChanged || tsChanged || modeChanged)) {
       await getCloudServer().stop();
       if (cfg.server.enabled) await getCloudServer().start();
     } else if (cfg.server.enabled && !wasRunning) {
@@ -2730,6 +3318,12 @@ ipcMain.handle('cloud-user-set-password', async (event, name, password) => {
 function localServerHosts(cfg) {
   const hosts = new Set(['localhost', '127.0.0.1']);
   try { for (const a of cloudServerMod.lanIPs()) hosts.add(String(a).toLowerCase()); } catch (e) {}
+  // The WireGuard tunnel address from the config, not only the live
+  // lanIPs() list: when the tunnel is down the address is not a live
+  // interface, so lanIPs() misses it — but a client record pointing
+  // at it is still this machine's server, and a rename must still
+  // match it. Strict (configured address only, no default).
+  try { const t = getWgTunnelAddressStrict(); if (t) hosts.add(t.toLowerCase()); } catch (e) {}
   try {
     const ddns = String((cfg.server && cfg.server.ddnsHostname) || '').trim().toLowerCase();
     if (ddns) hosts.add(ddns);
@@ -2805,6 +3399,13 @@ ipcMain.handle('cloud-client-save', async (event, s) => {
     // Same host + port + user is the same server: update it in place
     // instead of adding a duplicate row every time it is saved again.
     let i = cfg.clients.findIndex((c) => c.id === id);
+    // A match BY ID is an edit of a record the user already trusted
+    // (rename, password save, trust flow) — keeping its fingerprint
+    // is legitimate. A match only by host+port+user dedupe is a fresh
+    // add that happens to match: it must NOT inherit trust. NOTE: this
+    // flag is read BEFORE the dedupe fallback below reassigns `i` —
+    // after the fallback `i >= 0` is true for either kind of match.
+    const matchedById = i >= 0;
     if (i < 0) i = cfg.clients.findIndex((c) => c.host === host && c.port === port && c.user === String(s.user || ''));
     const existing = i >= 0 ? cfg.clients[i] : null;
     // Keep the saved access mode when the caller did not send one
@@ -2844,12 +3445,22 @@ ipcMain.handle('cloud-client-save', async (event, s) => {
         if (!vault.vaultExists(app.getPath('userData'))) needsMasterKey = true; else needsUnlock = true;
       }
     }
-    if (i >= 0) { if (!rec.fingerprint) rec.fingerprint = cfg.clients[i].fingerprint; if (!rec.certPem) rec.certPem = cfg.clients[i].certPem; cfg.clients[i] = rec; }
+    if (i >= 0) {
+      // Inherit the fingerprint / pinned cert only when the save
+      // matched BY ID (an edit of an already-trusted record). A
+      // fresh add that only deduped by host+port+user stays
+      // untrusted (fingerprint/certPem null) until the user
+      // explicitly trusts it through Trust & connect — silently
+      // reusing the old fingerprint would skip the first-trust
+      // ceremony the user never saw for this add.
+      if (matchedById) { if (!rec.fingerprint) rec.fingerprint = cfg.clients[i].fingerprint; if (!rec.certPem) rec.certPem = cfg.clients[i].certPem; }
+      cfg.clients[i] = rec;
+    }
     else cfg.clients.push(rec);
     saveCloudConfig();
     // Return the id the record is actually stored under: on an
     // update-in-place that is the pre-existing id, NOT the fresh
-    // 'srv-…' id generated above — callers (connect, join) look the
+    // 'srv-…' id generated above — callers (connect) look the
     // record up by the returned id, and a wrong one made reconnects
     // fail with "Password needed" on every re-save.
     return { success: true, id: rec.id, passwordNotSaved, needsMasterKey, needsUnlock };
@@ -2927,7 +3538,8 @@ ipcMain.handle('cloud-client-probe', async (event, host, port) => {
    the 15s probe timeout and fail with a network error. Server role:
    the record's host must be a live peer (a recent handshake);
    client role: the client must be online and the host must be the
-   server's tunnel address (.1 of the tunnel subnet). */
+   server's tunnel address — the configured server.address when one
+   is configured, else .1 of the tunnel subnet. */
 async function wgTunnelToPeerCheck(host) {
   try {
     const st = await wireguard.getStatus();
@@ -2943,7 +3555,14 @@ async function wgTunnelToPeerCheck(host) {
     }
     const liveClientPeer = (st.client && Array.isArray(st.client.peers) && st.client.peers[0]) || null;
     if (c.client && c.client.tunnelIp && liveClientPeer && liveClientPeer.latestHandshake) {
-      const serverIp = wireguard.serverTunnelIpFor(wireguard.tunnelSubnetFor(c.client.tunnelIp));
+      // The server's tunnel address: the configured server.address
+      // when one IS configured — the server need not sit at .1 of
+      // the tunnel subnet — else .1 of the client's subnet (the old
+      // behaviour). A record pointing at the real server address
+      // passes; anything else is refused with the address the gate
+      // expected, so the user can see what to pick.
+      const configuredServerIp = wgConfiguredServerIpForClient(c);
+      const serverIp = configuredServerIp || wireguard.serverTunnelIpFor(wireguard.tunnelSubnetFor(c.client.tunnelIp));
       if (host === serverIp) return { ok: true };
       return { ok: false, error: 'The WireGuard tunnel is up, but the server address ' + host + ' is not the tunnel server (' + serverIp + '). Pick the server from the WireGuard peer list.' };
     }
@@ -2951,6 +3570,29 @@ async function wgTunnelToPeerCheck(host) {
   } catch (e) {
     return { ok: false, error: 'Could not check the WireGuard tunnel: ' + (e && e.message ? e.message : String(e)) };
   }
+}
+
+// Is any of the app's Cloud drives currently mapped (live in this
+// logon session)? A mapping survives an app restart, so at connect
+// time — on a reconnect or a relaunch — a drive can already be live
+// BEFORE this connect runs, and a WebClient restart would drop it.
+// The connect handler passes the answer to
+// ensureAuthForwardServerList so it writes a new list entry without
+// restarting while a mapping is live. Best-effort: a status check
+// that errors is treated as "not mapped" for that letter (the old
+// behaviour), never as a reason to fail the connect.
+async function hasLiveCloudMapping() {
+  try {
+    const state = getMapdriveState();
+    for (const m of (state.mappings || [])) {
+      if (!m || !m.letter) continue;
+      try {
+        const st = await cloudMapDrive.getDriveStatus(m.letter);
+        if (st && st.success && st.mapped) return true;
+      } catch (e) {}
+    }
+  } catch (e) {}
+  return false;
 }
 
 ipcMain.handle('cloud-client-connect', async (event, opts) => {
@@ -2971,6 +3613,22 @@ ipcMain.handle('cloud-client-connect', async (event, opts) => {
     if (rec && cloudAccessMode(rec.accessMode) === 'wireguard') {
       const check = await wgTunnelToPeerCheck(String(opts.host || '').trim());
       if (!check.ok) return { success: false, error: check.error };
+    }
+    /* Defense in depth (checkServerIdentity audit): the renderer is
+       the trust gate, but a forged or buggy renderer call must not
+       log in to a different certificate than the one the user
+       trusted for this server. When a fingerprint is stored, the
+       certificate the caller passes must hash to it — otherwise
+       refuse before any password leaves this machine. A first trust
+       has no stored fingerprint yet (the trust flow saves it before
+       connecting), and a re-trust saves the new fingerprint first
+       too, so a legitimate connect always matches. */
+    if (rec && rec.fingerprint && opts.certPem) {
+      let presentedFp = null;
+      try { presentedFp = cloudServerMod.fingerprintOfCertPem(String(opts.certPem)); } catch (e) { presentedFp = null; }
+      if (!presentedFp || presentedFp !== rec.fingerprint) {
+        return { success: false, error: 'The server certificate does not match the trusted fingerprint. Remove the server and add it again.' };
+      }
     }
     const conn = await cloudClient.login(opts.host, parseInt(opts.port, 10), opts.certPem, opts.user, password);
     const info = await cloudClient.info(conn);
@@ -2997,14 +3655,25 @@ ipcMain.handle('cloud-client-connect', async (event, opts) => {
     // (WinHTTP) only forwards a stored credential for servers on
     // this list — without it, non-Office files opened from the
     // mapped drive prompt. One UAC prompt, only when an entry is
-    // actually missing, and the WebClient restart happens here at
-    // connect time, before any mapping exists. Best-effort: a
-    // failure never blocks the connect — the Intranet-zone fix
-    // (in seedCloudCredentialsForOpen) still covers Office.
+    // actually missing. Best-effort: a failure never blocks the
+    // connect — the Intranet-zone fix (in
+    // seedCloudCredentialsForOpen) still covers Office.
+    // WebClient restart (2026-11-30 fix): the restart that makes a
+    // new list entry take effect briefly drops live WebDAV
+    // connections, and this handler runs at connect time — on a
+    // reconnect or a relaunch a mapping from the earlier session
+    // can ALREADY be live here (mappings survive an app restart in
+    // the same logon session), so "before any mapping exists" was
+    // never true for reconnects. When a drive is live, the list is
+    // still written but the restart is deferred (the new entry
+    // takes effect on the next WebClient start; the live
+    // connection's host is already listed, so it keeps working).
     if (rec) {
       try {
-        const a = await cloudMapDrive.ensureAuthForwardServerList(cloudMapDrive.zoneHostsFor(rec));
-        if (a.success && a.added) console.log(`[Cloud] WebDAV server list updated for ${rec.host} (WebClient restarted).`);
+        const liveMappingExists = await hasLiveCloudMapping();
+        const a = await cloudMapDrive.ensureAuthForwardServerList(cloudMapDrive.zoneHostsFor(rec), { liveMappingExists });
+        if (a.success && a.added && a.restarted) console.log(`[Cloud] WebDAV server list updated for ${rec.host} (WebClient restarted).`);
+        else if (a.success && a.added && a.restartDeferred) appendAppLog('info', `[Cloud] WebDAV server list updated for ${rec.host} — WebClient restart deferred because a mapped drive is live; the new entry takes effect when WebClient next starts.`);
         else if (!a.success) appendAppLog('warn', `[Cloud] Could not add ${rec.host} to the WebDAV server list (${a.error || 'unknown error'}) — non-Office files from the mapped drive may still ask for the Cloud login.`);
       } catch (e) {}
     }
@@ -3088,7 +3757,8 @@ ipcMain.handle('cloud-client-list', async (event, serverId, relPath) => {
     // The auto-refresh poller needs to tell "server gone" from
     // "session dead" from "something else", without parsing toasts.
     const code = /Not signed in/i.test(msg) ? 'auth'
-      : /Cannot reach the server|did not answer in time|ECONNREFUSED|ENOTFOUND|socket hang up|certificate/i.test(msg) ? 'unreachable'
+      : /certificate/i.test(msg) ? 'cert'
+      : /Cannot reach the server|did not answer in time|ECONNREFUSED|ENOTFOUND|socket hang up/i.test(msg) ? 'unreachable'
       : 'other';
     return { success: false, error: msg, code };
   }
@@ -3479,6 +4149,19 @@ ipcMain.handle('cloud-mapdrive-open-mapped', async (event, serverId, relPath) =>
     if (!m) return { success: false, error: 'not-mapped' };
     const joined = cloudMapDrive.mappedPathFor(m.letter, relPath);
     if (!joined.success) return { success: false, error: joined.error };
+    // Six-decisions #2: a mapped-drive open skipped the open-time
+    // credential seed the direct (Office/media) opens do, so a stale
+    // stored login made the redirector answer 401/429 and the exists
+    // check below reported "File not found". Seed first, best-effort,
+    // before anything touches the drive — the same call as
+    // cloud-media-open / cloud-office-open, so a fresh password from
+    // the live session replaces the stale stored one and the open
+    // proceeds. A failure never blocks the open.
+    try {
+      const cfg = getCloudConfig();
+      const rec = (cfg.clients || []).find((c) => c.id === serverId);
+      if (rec) await seedCloudCredentialsForOpen(serverId, rec);
+    } catch (e) {}
     const st = await cloudMapDrive.getDriveStatus(m.letter);
     if (!st.success || !st.mapped) return { success: false, error: 'not-mapped' };
     if (st.remote && !cloudMapDrive.remoteMatchesDav(st.remote, m.host, m.port)) return { success: false, error: 'not-mapped' };
@@ -3575,21 +4258,64 @@ async function seedCloudCredentialsForOpen(serverId, rec) {
 function davProbeCredentials(host, port, certPem, user, password) {
   return new Promise((resolve) => {
     if (!certPem) return resolve({ error: 'No trusted certificate for this server.' });
+    // Exact SHA-256 fingerprint pinning (2026-12-01), same design as
+    // cloud-client.js: rejectUnauthorized:false skips chain
+    // verification (a self-signed leaf can never verify as its own
+    // trust anchor under Electron's Node); the peer fingerprint is
+    // verified at the TLS handshake (pin guard below, before any
+    // request bytes are sent) and again in the response handler.
+    // Hostname check stays off: access is by IP. Cert-agnostic:
+    // leaf and CA certs both pass when the fingerprint matches.
+    let expectedFp = null;
+    try {
+      const fp = cloudServerMod.fingerprintOfCertPem(certPem);
+      if (typeof fp === 'string' && /^[0-9a-f]{64}$/.test(fp)) expectedFp = fp;
+    } catch (e) { expectedFp = null; }
+    const peerMatches = (sock) => {
+      if (!expectedFp) return false;
+      let cert = null;
+      try { cert = sock && sock.getPeerCertificate ? sock.getPeerCertificate(true) : null; } catch (e) { return false; }
+      if (!cert || !cert.raw) return false;
+      try { return require('crypto').createHash('sha256').update(cert.raw).digest('hex') === expectedFp; } catch (e) { return false; }
+    };
     let req;
     try {
       req = https.request({
         host, port, path: '/dav/', method: 'PROPFIND',
-        ca: [certPem], checkServerIdentity: () => undefined,
+        rejectUnauthorized: false, checkServerIdentity: () => undefined,
         headers: {
           Authorization: 'Basic ' + Buffer.from(String(user) + ':' + String(password)).toString('base64'),
           Depth: '0',
         },
         timeout: 15000,
       }, (res) => {
+        // Pin layer two: never trust a status from an untrusted cert.
+        if (!peerMatches(res.socket)) {
+          try { req.destroy(new Error('The server certificate does not match the trusted one.')); } catch (e) {}
+          return resolve({ error: 'The server certificate could not be verified.' });
+        }
         res.resume();
         resolve({ status: res.statusCode });
       });
     } catch (e) { return resolve({ error: e && e.message ? e.message : String(e) }); }
+    // Pin layer one (handshake-time): destroy before Node flushes
+    // the request — the Authorization header must never reach an
+    // untrusted cert. (checkServerIdentity cannot do this job: with
+    // rejectUnauthorized:false Node never calls it.)
+    try {
+      const guard = (sock) => {
+        if (!sock) return;
+        const check = () => {
+          if (peerMatches(sock)) return;
+          try { req.destroy(new Error('The server certificate does not match the trusted one.')); } catch (e) {}
+          try { if (sock.destroy) sock.destroy(); } catch (e) {}
+        };
+        if (sock.connecting === false) check();
+        else if (typeof sock.once === 'function') sock.once('secureConnect', check);
+      };
+      if (req.socket) guard(req.socket);
+      else req.on('socket', guard);
+    } catch (e) {}
     req.on('timeout', () => { try { req.destroy(); } catch (e) {} resolve({ error: 'The server did not answer in time.' }); });
     req.on('error', (e) => {
       const msg = e && e.message ? e.message : String(e);
@@ -3994,19 +4720,48 @@ ipcMain.handle('vpn-key-expiry-state', async (event, auth) => {
 ipcMain.handle('vpn-verify-api', async (event, auth) => {
   // Entry gate (Problem 5): no saved state before the master password.
   if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+  // obs8b #7: the view needs the recorded migration failures even
+  // when the credential verifies, so a failed token can be warned
+  // about alongside "Connected".
+  const attachMig = (res) => {
+    try { res.migrationFailures = vaultMigrationFailures.map((f) => ({ section: f.section, reason: f.reason })); } catch (e) {}
+    return res;
+  };
   try {
     // A credential IS saved but the vault is locked: say so plainly
     // instead of "No API credential saved" — the token exists, the
-    // app just cannot read it until the vault is unlocked. (A legacy
-    // plaintext credential still verifies fine, so it is not blocked.)
+    // app just cannot read it until the vault is unlocked. (There is
+    // no plaintext fallback any more: a token that is only in
+    // settings.json is never used.)
     if (!vaultKey && vault.vaultExists(app.getPath('userData'))) {
       const s = readSettingsFile();
       if (s.vpn && (s.vpn.apiTokenInVault || s.vpn.oauthClientSecretInVault) && !s.vpn.apiToken && !s.vpn.oauthClientSecret) {
-        return { valid: false, error: 'The vault is locked — unlock it with your master password to use the saved credential.' };
+        return attachMig({ valid: false, error: 'The vault is locked — unlock it with your master password to use the saved credential.' });
       }
     }
-    return await vpn.verifyApiAuth(resolveVpnAuth(auth));
-  } catch (e) { return { valid: false, error: e && e.message ? e.message : 'Could not check the credentials.' }; }
+    const resolved = resolveVpnAuth(auth);
+    const r = await vpn.verifyApiAuth(resolved);
+    // Obs8 fix #6: a credential that exists in plain text but could
+    // not be moved to the vault is never used, so verifyApiAuth
+    // reports the bare "No API credentials saved." — true of the
+    // vault, false of the user's saved credential. When the last
+    // unlock's migration failed for a VPN secret that is still
+    // missing here, say so instead: the user must re-enter it. Only
+    // when the result is invalid AND the failed secret is still
+    // missing — a credential that verifies (e.g. via OAuth while only
+    // the token failed) is never overridden, and a fresh install (no
+    // failures recorded) still gets the plain message.
+    if (!r.valid && vaultMigrationFailures.length) {
+      const missing = vaultMigrationFailures.filter((f) => (f.section === 'apiToken' && !resolved.apiToken) || (f.section === 'oauthSecret' && !resolved.clientSecret));
+      if (missing.length) {
+        const detail = missing.every((f) => f.reason === missing[0].reason)
+          ? (missing[0].reason || 'unknown error')
+          : missing.map((f) => vaultMigrationSectionLabel(f.section) + ': ' + (f.reason || 'unknown error')).join('; ');
+        return attachMig({ valid: false, via: r.via || null, error: 'VPN credentials could not be moved to the vault (' + detail + ') — re-enter them below.', missingScopes: r.missingScopes || null });
+      }
+    }
+    return attachMig(r);
+  } catch (e) { return attachMig({ valid: false, error: e && e.message ? e.message : 'Could not check the credentials.' }); }
 });
 ipcMain.handle('vpn-install-connect', async (event, adminCreds) => {
   // Entry gate (Problem 5): no saved state before the master password.
@@ -4092,7 +4847,11 @@ ipcMain.handle('wg-get-status', async () => {
          bogus removable "Server" row in DEVICES. Null when this
          machine is not a client. */
       tunnelServer: c.client && c.client.tunnelIp ? {
-        tunnelIp: wireguard.serverTunnelIpFor(wireguard.tunnelSubnetFor(c.client.tunnelIp)),
+        // The server's tunnel address: the configured server.address
+        // when one IS configured — the server need not sit at .1 of
+        // the tunnel subnet — else .1 of the client's subnet (the old
+        // behaviour). Same pattern as wgTunnelToPeerCheck (#12).
+        tunnelIp: wgConfiguredServerIpForClient(c) || wireguard.serverTunnelIpFor(wireguard.tunnelSubnetFor(c.client.tunnelIp)),
         online: !!(liveClientPeer && liveClientPeer.latestHandshake),
       } : null,
       nat: natGateway.natService.status(),
@@ -4173,6 +4932,7 @@ async function wgApplyServerSettings(opts) {
     opts || {});
   if (!v.ok) return { success: false, error: v.error };
   const changed = v.address !== c.server.address || v.listenPort !== c.server.listenPort;
+  const addressChanged = v.address !== c.server.address;
   c.server.address = v.address;
   c.server.listenPort = v.listenPort;
   saveWgConfig();
@@ -4190,7 +4950,32 @@ async function wgApplyServerSettings(opts) {
   }
   if (restartError) return { success: false, error: 'Settings saved, but the running server could not be rebuilt: ' + restartError + ' Restart the server to apply them.', address: v.address, listenPort: v.listenPort };
   if (changed) refreshWgControl();
-  return { success: true, address: v.address, listenPort: v.listenPort, restarted };
+  /* The Cloud server in WireGuard mode binds the tunnel address and
+     only it — so when the tunnel address itself changes, a running
+     Cloud server must rebind to the new address, or it keeps serving
+     the old one until a manual restart. Same stop + start pattern as
+     cloud-server-save's port/mode restart, and only when Cloud is
+     actually running in WG mode: a stopped server is never started
+     by this, and normal/Tailscale modes keep their 0.0.0.0 binding
+     (a listen-port-only change rebinds nothing either). The new
+     address is already saved (saveWgConfig above), so the strict
+     tunnel-address getter hands the restart the new address. A
+     failed rebind leaves the Cloud server stopped and is reported
+     like the tunnel-rebuild failure above — the settings themselves
+     are saved. */
+  let cloudRebound = false, cloudRebindError = null;
+  if (addressChanged) {
+    try {
+      const cloudCfg = getCloudConfig();
+      if (getCloudServer().isRunning() && cloudAccessMode(cloudCfg.server.accessMode) === 'wireguard') {
+        await getCloudServer().stop();
+        await getCloudServer().start();
+        cloudRebound = true;
+      }
+    } catch (e) { cloudRebindError = e && e.message ? e.message : String(e); }
+  }
+  if (cloudRebindError) return { success: false, error: 'Settings saved, but the Cloud server could not be rebound to the new tunnel address (' + v.address + '): ' + cloudRebindError + ' Restart the Cloud server to apply it.', address: v.address, listenPort: v.listenPort, restarted, cloudRebound: false };
+  return { success: true, address: v.address, listenPort: v.listenPort, restarted, cloudRebound };
 }
 ipcMain.handle('wg-set-server-settings', async (event, opts) => {
   // Entry gate (Problem 5): no saved state before the master password.
@@ -4234,7 +5019,7 @@ ipcMain.handle('wg-server-import', async () => {
     getWgConfig().server.endpoint = v.endpoint;
     const r2 = await wgApplyServerSettings({ address: v.address, listenPort: v.listenPort });
     if (!r2.success) return r2;
-    return { success: true, endpoint: v.endpoint, address: v.address, listenPort: v.listenPort, restarted: r2.restarted };
+    return { success: true, endpoint: v.endpoint, address: v.address, listenPort: v.listenPort, restarted: r2.restarted, cloudRebound: !!r2.cloudRebound };
   } catch (e) { return { success: false, error: e && e.message ? e.message : 'Could not import the server.' }; }
 });
 ipcMain.handle('wg-nat-export', async () => {
@@ -4265,7 +5050,7 @@ ipcMain.handle('wg-nat-import', async () => {
     const peer = (c.server.peers || []).find((p) => p.tunnelIp === cfg.remoteTunnelIp);
     const serverIp = wgTunnelServerIp();
     const isClientServer = !peer && !!c.client && c.client.serverPublicKey && serverIp && serverIp === cfg.remoteTunnelIp;
-    if (!peer && !isClientServer) return { success: false, error: 'The remote gateway (' + cfg.remoteTunnelIp + ') is not a WireGuard peer here — add it first (with the add-peer form, or over Cloud join), then import.' };
+    if (!peer && !isClientServer) return { success: false, error: 'The remote gateway (' + cfg.remoteTunnelIp + ') is not a WireGuard peer here — add it first with the 3-field add-peer form in the WireGuard view, then import.' };
     const tunnelSubnet = wireguard.tunnelSubnetFor(c.server.address);
     const clash = natGateway.tunnelSubnetClashes(cfg, tunnelSubnet);
     if (clash.length > 0) return { success: false, error: clash[0], errors: clash };
@@ -4280,22 +5065,22 @@ ipcMain.handle('wg-nat-import', async () => {
 // the peer is applied live with `wg set`; otherwise it lands in the
 // config and applies at the next start.
 // Add one peer: the single code path for adding a peer — the
-// wg-add-peer handler below and the Cloud-join approve handler both
-// call this (the join module's contract: approve MUST use the same
-// path wg-add-peer uses). Validate, allocate the next free tunnel
-// address with nextTunnelIp, push, save, and apply live with `wg set`
-// when the server is running. The tunnel address is allocated here,
-// inside this function: the join approve computes the same next free
-// address from the same peer list, and between the two there is no
-// await, so the two agree.
+// wg-add-peer handler below calls this (Cloud join is not wired
+// up: the join module exists in src/cloud-join.js but no approve
+// handler calls this — if one ever does, it MUST use this same
+// path). Validate, allocate the next free tunnel address with
+// nextTunnelIp, push, save, and apply live with `wg set` when the
+// server is running. The tunnel address is allocated here, inside
+// this function.
 async function wgAddPeerInternal(name, publicKey, endpoint) {
   if (!name) return { success: false, error: 'Give the device a name first.' };
   if (!wireguard.isWgKey(publicKey)) return { success: false, error: 'That is not a valid WireGuard public key (44 characters, ending in =).' };
-  // The endpoint is optional here — the Cloud-join approval path
-  // has none (the client initiates, so the server needs no address
-  // for it). The manual form requires it (see the wg-add-peer
-  // handler below): without an endpoint the server can never start
-  // a handshake with this peer.
+  // The endpoint is optional here — a peer added without one can
+  // only ever be reached when IT connects first (the client
+  // initiates, so the server needs no address for it). The manual
+  // form requires it (see the wg-add-peer handler below): without
+  // an endpoint the server can never start a handshake with this
+  // peer.
   let ep = null;
   if (endpoint !== undefined && endpoint !== null && String(endpoint).trim() !== '') {
     ep = String(endpoint).trim();
@@ -4369,7 +5154,6 @@ ipcMain.handle('wg-open-download', async () => {
   try { await require('electron').shell.openExternal(wireguard.AMNEZIAWG_RELEASES_URL); return { success: true }; }
   catch (e) { return { success: false, error: e && e.message ? e.message : 'Could not open the download page.' }; }
 });
-// ---------- TechVision WireGuard VPN — Cloud join ----------
 // ---------- TechVision WireGuard VPN — gateway NAT service ----------
 // One TechVision PC per site is the gateway (see src/nat-gateway.js):
 // it forwards + NATs for its whole LAN, so printers/cameras/PCs need
@@ -4378,12 +5162,14 @@ ipcMain.handle('wg-open-download', async () => {
 // validated and saved; with no config, the stored one is used.
 // On non-Windows the service validates the config and then fails
 // cleanly with "Windows only" — it never pretends to run.
-/* ---------- WireGuard control channel (remote NAT start) ----------
+/* ---------- WireGuard control channel (remote NAT start/stop) ----------
    The two gateways talk over the tunnel (wg-control.js): when the
    user presses Start NAT on one gateway, the other gateway's NAT
-   service starts by itself. The listener binds to the local tunnel
-   address only and starts when the tunnel comes up, stops when it
-   goes down. Best-effort: a bind failure never breaks the tunnel. */
+   service starts by itself, and when the user presses Stop NAT,
+   the other gateway's NAT service stops too. The listener binds to
+   the local tunnel address only and starts when the tunnel comes
+   up, stops when it goes down. Best-effort: a bind failure never
+   breaks the tunnel. */
 const wgControlServer = wgControl.createControlServer({ logger: (m) => console.error('[Main] ' + m) });
 async function wgOwnTunnelIp() {
   try {
@@ -4395,13 +5181,15 @@ async function wgOwnTunnelIp() {
   const c = getWgConfig();
   return c.server.address || (c.client && c.client.tunnelIp) || null;
 }
-/* The server's tunnel address from this machine's client config
-   (the .1 of the tunnel subnet — the app's convention). Null when
-   this machine is not a client. */
+/* The server's tunnel address from this machine's client config:
+   the configured server.address when one IS configured — the server
+   need not sit at .1 of the tunnel subnet — else .1 of the tunnel
+   subnet (the app's convention). Same pattern as wgTunnelToPeerCheck
+   (#12). Null when this machine is not a client. */
 function wgTunnelServerIp() {
   const c = getWgConfig();
   if (!c.client || !c.client.tunnelIp) return null;
-  return wireguard.serverTunnelIpFor(wireguard.tunnelSubnetFor(c.client.tunnelIp));
+  return wgConfiguredServerIpForClient(c) || wireguard.serverTunnelIpFor(wireguard.tunnelSubnetFor(c.client.tunnelIp));
 }
 async function refreshWgControl() {
   try {
@@ -4413,6 +5201,7 @@ async function refreshWgControl() {
       tunnelSubnet: wireguard.tunnelSubnetFor(tunnelIp),
       peerTunnelIps: (c.server.peers || []).map((p) => p.tunnelIp).filter(Boolean),
       handleNatStart: handleRemoteNatStart,
+      handleNatStop: handleRemoteNatStop,
     });
     if (r && !r.success && !r.alreadyRunning) console.error('[Main] WireGuard control channel: ' + r.error);
   } catch (e) { /* best-effort: the tunnel still works without it */ }
@@ -4422,10 +5211,21 @@ async function refreshWgControl() {
    no configuration typed by anyone: the LAN address/subnet are
    auto-detected, the farVirtIp is verified/adjusted on this LAN,
    and the rest comes in the command. Idempotent: an already-running
-   service answers "already running" instead of restarting. */
-async function handleRemoteNatStart(command) {
+   service answers "already running" instead of restarting.
+   sourceTunnelIp is the verified socket source wg-control.js
+   passes in: the command is only honoured when the tunnel address
+   it claims to come from (initiatorTunnelIp) IS that source — a
+   listed peer claiming to be another peer is rejected (403) before
+   anything is touched. Residual risk: a peer replaying its OWN
+   genuine start command is not detected (no HMAC/nonce on the
+   channel, by design — the tunnel keys are the credential); a
+   replay only repeats a start that peer was already allowed to
+   ask for. */
+async function handleRemoteNatStart(command, sourceTunnelIp) {
   try {
     if (!command || command.type !== 'nat-start') return { ok: false, error: 'Unknown command.' };
+    const initiatorIp = command.initiatorTunnelIp;
+    if (!sourceTunnelIp || String(initiatorIp || '').trim() !== String(sourceTunnelIp).trim()) return { ok: false, rejected: true, error: 'Rejected: the initiating gateway (' + (initiatorIp || 'unknown') + ') does not match the tunnel address this command came from.' };
     const mode = command.mode === 'different-subnet' ? 'different-subnet' : 'same-subnet';
     const running = natGateway.natService.status();
     if (running.running) {
@@ -4439,7 +5239,6 @@ async function handleRemoteNatStart(command) {
     const tunnelSubnet = wireguard.tunnelSubnetFor(ownTunnelIp);
     const own = natGateway.detectLanAddress(undefined, [tunnelSubnet]);
     if (!own) return { ok: false, error: 'Could not detect this gateway\'s LAN address.' };
-    const initiatorIp = command.initiatorTunnelIp;
     let farVirtIp = '';
     if (mode === 'same-subnet') {
       const adj = await natGateway.adjustFarVirtIp(command.farVirtIp, own.subnet, (ip) => natGateway.isIpFreeOnLan(ip));
@@ -4489,6 +5288,32 @@ async function handleRemoteNatStart(command) {
     return { ok: true, farVirtIp, remoteLanSubnet: own.subnet, remoteLanIp: own.address, mode };
   } catch (e) { return { ok: false, error: e && e.message ? e.message : 'Remote NAT start failed.' }; }
 }
+/* The other gateway asked this machine to stop its NAT service
+   (the mirror of handleRemoteNatStart, over the same control
+   channel). Idempotent: an already-stopped service answers
+   "already stopped" instead of failing. No Windows gate here —
+   a service that is not running stops trivially on any platform,
+   and a running service only exists after a Windows start. The
+   same initiator binding check as the start: the stop must come
+   from the gateway that started the NAT — the command carries
+   that gateway's tunnel address as initiatorTunnelIp (wg-nat-stop
+   sends its own). A sender that carries none (an older peer) is
+   matched against the running/saved NAT config's remote gateway
+   instead. Anything else is rejected (403) before the service is
+   touched. */
+async function handleRemoteNatStop(command, sourceTunnelIp) {
+  try {
+    if (!command || command.type !== 'nat-stop') return { ok: false, error: 'Unknown command.' };
+    const claimed = command && typeof command.initiatorTunnelIp === 'string' ? command.initiatorTunnelIp.trim() : '';
+    const running = natGateway.natService.status();
+    const expected = claimed || (running && running.remoteTunnelIp) || (getWgConfig().nat && getWgConfig().nat.remoteTunnelIp) || '';
+    if (!sourceTunnelIp || !expected || String(sourceTunnelIp).trim() !== expected) return { ok: false, rejected: true, error: 'Rejected: the stop command did not come from the gateway that started the NAT service' + (claimed ? ' (' + claimed + ' is not ' + (sourceTunnelIp || 'unknown') + ')' : '') + '.' };
+    if (!running.running) return { ok: true, alreadyStopped: true };
+    const r = await natGateway.natService.stop();
+    if (!r.success) return { ok: false, error: r.error || 'Could not stop the NAT service.' };
+    return { ok: true };
+  } catch (e) { return { ok: false, error: e && e.message ? e.message : 'Remote NAT stop failed.' }; }
+}
 /* The peer-route wiring for the NAT service (AllowedIPs): the remote
    gateway peer's routes are extended while the service runs and put
    back on stop. Two roles: server (the remote gateway is one of our
@@ -4504,7 +5329,14 @@ function buildNatHooks() {
       let live = null;
       try { live = await wireguard.getStatus(); } catch (e) {}
       if (live && live.serverRunning) {
-        const r = await wireguard.setPeer(wireguard.SERVER_TUNNEL, p.publicKey, allowedIPs);
+        // setPeer throws on a bad AllowedIPs (fail-closed
+        // validation) — convert the throw into the failure result
+        // this hook's contract promises, so the NAT service's
+        // start still rolls the network setup back instead of
+        // leaving a half-started gateway.
+        let r;
+        try { r = await wireguard.setPeer(wireguard.SERVER_TUNNEL, p.publicKey, allowedIPs); }
+        catch (e) { return { success: false, error: 'Could not extend the remote gateway peer\'s routes live: ' + (e && e.message ? e.message : String(e)) }; }
         if (!r.success) return { success: false, error: 'Could not extend the remote gateway peer\'s routes live: ' + (r.error || 'wireguard set failed') };
       }
       p.allowedIPs = allowedIPs;
@@ -4516,7 +5348,11 @@ function buildNatHooks() {
       let live = null;
       try { live = await wireguard.getStatus(); } catch (e) {}
       if (live && live.clientRunning) {
-        const r = await wireguard.setPeer(wireguard.CLIENT_TUNNEL, cc.client.serverPublicKey, allowedIPs);
+        // Same throw-to-failure conversion as the server branch
+        // above (setPeer validates AllowedIPs fail-closed).
+        let r;
+        try { r = await wireguard.setPeer(wireguard.CLIENT_TUNNEL, cc.client.serverPublicKey, allowedIPs); }
+        catch (e) { return { success: false, error: 'Could not extend the server peer\'s routes live: ' + (e && e.message ? e.message : String(e)) }; }
         if (!r.success) return { success: false, error: 'Could not extend the server peer\'s routes live: ' + (r.error || 'wireguard set failed') };
       }
       cc.client.allowedIPs = allowedIPs;
@@ -4562,7 +5398,7 @@ ipcMain.handle('wg-nat-start', async (event, opts) => {
     const peer = (c.server.peers || []).find((p) => p.tunnelIp === peerTunnelIp);
     const serverIp = wgTunnelServerIp();
     const isClientServer = !peer && !!c.client && c.client.serverPublicKey && serverIp && serverIp === peerTunnelIp;
-    if (!peer && !isClientServer) return { success: false, error: 'The remote gateway (' + peerTunnelIp + ') is not a WireGuard peer yet — add it first (with the add-peer form, or over Cloud join), then start the NAT service.' };
+    if (!peer && !isClientServer) return { success: false, error: 'The remote gateway (' + peerTunnelIp + ') is not a WireGuard peer yet — add it first with the 3-field add-peer form in the WireGuard view, then start the NAT service.' };
     /* This gateway's own LAN, auto-detected (the tunnel subnet is
        excluded — the AmneziaWG adapter is not a LAN address). The
        form no longer asks for any of this: the user only adds
@@ -4662,7 +5498,43 @@ ipcMain.handle('wg-nat-start', async (event, opts) => {
 ipcMain.handle('wg-nat-stop', async () => {
   // Entry gate (Problem 5): no saved state before the master password.
   if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
-  try { return await natGateway.natService.stop(); }
+  try {
+    /* Stop the other gateway too — the mirror of wg-nat-start,
+       which starts it. The peer address comes from the running
+       service first (different-subnet configs are ephemeral and
+       never saved) and falls back to the saved config, so a
+       remote side left running by an earlier stop still gets
+       told even when this side is already stopped. Remote first,
+       like the start: if the other gateway cannot be reached the
+       failure is logged and the local stop still goes ahead —
+       a remote error must never fail, or delay past its
+       timeouts, the local stop. */
+    const c = getWgConfig();
+    const st = natGateway.natService.status();
+    const peerTunnelIp = (st && st.remoteTunnelIp) || (c.nat && c.nat.remoteTunnelIp) || null;
+    let remoteStopped = false;
+    let remoteNote = '';
+    let remoteError = '';
+    if (peerTunnelIp) {
+      let ack = null;
+      // The stop carries this gateway's tunnel address as the
+      // initiator, so the other side can check the stop really
+      // comes from the gateway that started its NAT service (the
+      // binding check in handleRemoteNatStop).
+      let ownTunnelIp = null;
+      try { ownTunnelIp = await wgOwnTunnelIp(); } catch (e) {}
+      try { ack = await wgControl.sendRemoteNatStop(peerTunnelIp, ownTunnelIp ? { initiatorTunnelIp: ownTunnelIp } : undefined); } catch (e) { ack = { ok: false, error: e && e.message ? e.message : 'Could not reach the other gateway.' }; }
+      if (ack && ack.ok) {
+        remoteStopped = true;
+        remoteNote = ack.alreadyStopped ? 'The other gateway was already stopped.' : 'The other gateway stopped its NAT service too.';
+      } else {
+        remoteError = (ack && ack.error) || 'no answer';
+        console.error('[Main] WireGuard control channel: could not stop the NAT service on the other gateway at ' + peerTunnelIp + ' (' + remoteError + ') — stopping the local NAT service anyway.');
+      }
+    }
+    const r = await natGateway.natService.stop();
+    return Object.assign({}, r, { remoteStopped, remoteNote, remoteError });
+  }
   catch (e) { return { success: false, error: e && e.message ? e.message : 'Could not stop the NAT service.' }; }
 });
 ipcMain.handle('wg-nat-status', async () => {
@@ -4691,7 +5563,7 @@ ipcMain.handle('wg-nat-save', async (event, input) => {
     const peer = (c.server.peers || []).find((p) => p.tunnelIp === peerTunnelIp);
     const serverIp = wgTunnelServerIp();
     const isClientServer = !peer && !!c.client && c.client.serverPublicKey && serverIp && serverIp === peerTunnelIp;
-    if (!peer && !isClientServer) return { success: false, error: 'The remote gateway (' + (peerTunnelIp || '—') + ') is not a WireGuard peer yet — add it first (with the add-peer form, or over Cloud join), then save the NAT configuration.', errors: ['The remote gateway (' + (peerTunnelIp || '—') + ') is not a WireGuard peer yet — add it first (with the add-peer form, or over Cloud join), then save the NAT configuration.'] };
+    if (!peer && !isClientServer) return { success: false, error: 'The remote gateway (' + (peerTunnelIp || '—') + ') is not a WireGuard peer yet — add it first with the 3-field add-peer form in the WireGuard view, then save the NAT configuration.', errors: ['The remote gateway (' + (peerTunnelIp || '—') + ') is not a WireGuard peer yet — add it first with the 3-field add-peer form in the WireGuard view, then save the NAT configuration.'] };
     const ownTunnelIp = await wgOwnTunnelIp();
     const tunnelSubnet = wireguard.tunnelSubnetFor(ownTunnelIp || c.server.address);
     const own = natGateway.detectLanAddress(undefined, [tunnelSubnet]);
@@ -4740,8 +5612,16 @@ ipcMain.handle('wg-install-amneziawg', async (event) => {
   } catch (e) { return { success: false, error: e && e.message ? e.message : 'Could not install AmneziaWG.' }; }
 });
 ipcMain.handle('vault-change-password', async (event, oldPassword, newPassword) => {
+  // F4 lockout (2026-11-30): change-password verifies the old master
+  // password, so it is a guessing path too — refuse while locked, and
+  // count a wrong old password toward the SAME counter as
+  // vault-unlock. A weak NEW password throws before the old one is
+  // verified and is not a guess, so it never counts (only
+  // 'Wrong master password.' counts, below).
+  if (isVaultUnlockLocked()) return { success: false, error: vaultUnlockLockoutMessage() };
   try {
     vaultKey = vault.changeMasterPassword(app.getPath('userData'), oldPassword, newPassword);
+    resetVaultUnlockFails(); // new key: failures against the old one no longer count
     // Change re-encrypts the vault with the new key: saved passwords
     // are KEPT (unlike the startup reset, which replaces the vault).
     // afterVaultUnlocked only migrates leftover plaintext now — there
@@ -4749,7 +5629,10 @@ ipcMain.handle('vault-change-password', async (event, oldPassword, newPassword) 
     // asks for the master password.
     afterVaultUnlocked();
     return { success: true };
-  } catch (e) { return { success: false, error: e.message }; }
+  } catch (e) {
+    if (e && e.message === 'Wrong master password.') recordVaultUnlockFail();
+    return { success: false, error: e.message };
+  }
 });
 ipcMain.handle('vault-has-job-password', async (event, jobId) => {
   if (!vaultKey || !jobId) return { has: false };
@@ -4794,6 +5677,77 @@ ipcMain.handle('job-open-edit', async (event, jobId) => {
   return { success: false, error: 'Job not found' };
 });
 
+// The actual job-run-backup run, shared by the job-run-backup
+// handler and by the FIFO queue: the handler decides run-now vs
+// queue, this runs the engine, records the run and pumps the queue
+// when it finishes (so a stop lets the next queued backup start).
+// Returns the handler's usual shape: { success, job, result }.
+async function runManualJobBackup(job, backupConfig, runType) {
+  const jobName = job.name || 'Unnamed Job';
+  const useIncremental = runType === 'incremental';
+  const runJobId = `${jobName}-${Date.now()}`;
+  activeJobs.set(runJobId, { name: jobName, jobId: job.id, status: 'running' });
+  // The UI shows the job as RUNNING (with its Stop button) while the
+  // run goes — it used to learn about the run only when it ended.
+  notifyJobsUpdated();
+  notifyEmail('started', { name: jobName, type: runType, source: jobPathValue(backupConfig.source), destination: jobPathValue(backupConfig.destination) });
+
+  let result;
+  // The engine run starts here: capture startedAt before the run so
+  // the record carries start time (timestamp is the end time).
+  const startedAt = new Date().toISOString();
+  try {
+    const engine = new BackupEngine(backupConfig);
+    activeEngines.set(runJobId, engine);
+    // VSS (2026-11-29): manual Run Now — one UAC prompt at most, and
+    // only when a locked file is actually found (see runManualBackup).
+    engine.vssProvider = createVssProvider({ interactive: true });
+    // Scheduled runs never reported progress to the window, so a
+    // running job showed no % anywhere. Broadcast the engine's
+    // progress with the job id (dictation #2) — the Jobs details
+    // progress bar matches it to the selected job. Same payload
+    // shape as the manual runs, plus the identity.
+    engine.onProgress = (p) => {
+      try { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('backup-progress', Object.assign({}, p, { jobId: job.id || null, jobName })); } catch (e) {}
+    };
+    engine.logger = true;
+    result = useIncremental ? await engine.run_incremental_backup() : await engine.run_full_backup();
+  } catch (e) {
+    result = { success: false, files_backed_up: 0, total_bytes: 0, duration_seconds: 0, error_messages: [e.message], backup_path: '' };
+    appendAppLog('error', `Manual backup "${jobName}" FAILED: ${e.message}`);
+  }
+
+  const jobRecord = {
+    id: runJobId,
+    jobId: job.id || null,
+    name: jobName,
+    type: runType,
+    success: result.success,
+    status: runStatusOf(result),
+    source: jobPathValue(backupConfig.source),
+    destination: jobPathValue(backupConfig.destination),
+    timestamp: new Date().toISOString(),
+    startedAt: startedAt,
+    origin: 'manual',
+    files: result.files_backed_up,
+    size: result.total_bytes,
+    duration: result.duration_seconds,
+    result: result,
+    error: runErrorLine(result)
+  };
+  recordRun(jobName, jobRecord);
+  saveJobHistory();
+  notifyJobsUpdated();
+  activeJobs.delete(runJobId);
+  activeEngines.delete(runJobId);
+  // The run is over: let the next queued backup start.
+  pumpBackupQueue().catch(function (e) { console.error('[Scheduler] queue pump failed:', e && e.message ? e.message : e); });
+  // A stopped run sends no finished/failed email — the user asked
+  // for the stop, it is not a failure.
+  if (!result.cancelled) notifyEmail(jobRecord.success ? 'finished' : 'failed', jobRecord);
+  return { success: result.success, job: job, result: result };
+}
+
 ipcMain.handle('job-run-backup', async (event, jobId) => {
   // Entry gate (Problem 5): no saved state before the master password.
   if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
@@ -4803,10 +5757,10 @@ ipcMain.handle('job-run-backup', async (event, jobId) => {
   }
   const jobName = job.name || 'Unnamed Job';
   // Never run the same job twice at once (see backup-run-full).
-  for (const [, a] of activeJobs) {
-    if (a.name === jobName || a.jobId === job.id) {
-      return { success: false, error: 'ALREADY_RUNNING', message: `A backup of "${jobName}" is already running.`, name: jobName };
-    }
+  // Queued counts too — a job waiting in the queue is already
+  // going to run.
+  if (isJobActiveOrQueued(jobName, job.id)) {
+    return { success: false, error: 'ALREADY_RUNNING', message: `A backup of "${jobName}" is already running.`, name: jobName };
   }
   // Resolve removable drives first (the old handler skipped this
   // entirely, so a job whose disk had moved letters failed inside
@@ -4856,57 +5810,21 @@ ipcMain.handle('job-run-backup', async (event, jobId) => {
 
   const useIncremental = backupConfig.allowIncremental === true && (job.runCount > 0 || (job.runs && job.runs.length > 0));
   const runType = useIncremental ? 'incremental' : 'full';
-  const runJobId = `${jobName}-${Date.now()}`;
-  activeJobs.set(runJobId, { name: jobName, jobId: job.id, status: 'running' });
-  // The UI shows the job as RUNNING (with its Stop button) while the
-  // run goes — it used to learn about the run only when it ended.
-  notifyJobsUpdated();
-  notifyEmail('started', { name: jobName, type: runType, source: jobPathValue(backupConfig.source), destination: jobPathValue(backupConfig.destination) });
-
-  let result;
-  try {
-    const engine = new BackupEngine(backupConfig);
-    activeEngines.set(runJobId, engine);
-    // Scheduled runs never reported progress to the window, so a
-    // running job showed no % anywhere. Broadcast the engine's
-    // progress with the job id (dictation #2) — the Jobs details
-    // progress bar matches it to the selected job. Same payload
-    // shape as the manual runs, plus the identity.
-    engine.onProgress = (p) => {
-      try { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('backup-progress', Object.assign({}, p, { jobId: job.id || null, jobName })); } catch (e) {}
-    };
-    engine.logger = true;
-    result = useIncremental ? await engine.run_incremental_backup() : await engine.run_full_backup();
-  } catch (e) {
-    result = { success: false, files_backed_up: 0, total_bytes: 0, duration_seconds: 0, error_messages: [e.message], backup_path: '' };
-    appendAppLog('error', `Manual backup "${jobName}" FAILED: ${e.message}`);
+  // Re-check after the awaits above: a second call for the same job
+  // can pass the first check while this one is still resolving
+  // drives, and the second must be ALREADY_RUNNING, not queued
+  // behind the first (it IS the same job).
+  if (isJobActiveOrQueued(jobName, job.id)) {
+    return { success: false, error: 'ALREADY_RUNNING', message: `A backup of "${jobName}" is already running.`, name: jobName };
   }
-
-  const jobRecord = {
-    id: runJobId,
-    jobId: job.id || null,
-    name: jobName,
-    type: runType,
-    success: result.success,
-    status: runStatusOf(result),
-    source: jobPathValue(backupConfig.source),
-    destination: jobPathValue(backupConfig.destination),
-    timestamp: new Date().toISOString(),
-    files: result.files_backed_up,
-    size: result.total_bytes,
-    duration: result.duration_seconds,
-    result: result,
-    error: runErrorLine(result)
-  };
-  recordRun(jobName, jobRecord);
-  saveJobHistory();
-  notifyJobsUpdated();
-  activeJobs.delete(runJobId);
-  activeEngines.delete(runJobId);
-  // A stopped run sends no finished/failed email — the user asked
-  // for the stop, it is not a failure.
-  if (!result.cancelled) notifyEmail(jobRecord.success ? 'finished' : 'failed', jobRecord);
-  return { success: result.success, job: job, result: result };
+  // One backup at a time: run now, or join the FIFO queue behind
+  // the running backup and return immediately — the caller gets
+  // { queued: true } and the run starts when its turn comes.
+  if (isBackupRunning() || backupQueue.length) {
+    enqueueBackup({ kind: 'manual-job', job: job, backupConfig: backupConfig, runType: runType });
+    return { success: true, queued: true, name: jobName };
+  }
+  return runManualJobBackup(job, backupConfig, runType);
 });
 
 // Stop a running backup. jobId is the job's id (job.id); the name is
@@ -4970,6 +5888,9 @@ ipcMain.handle('job-restore', async (event, jobId) => {
   }
   const restoreEngine = new RestoreEngine();
   const result = await restoreEngine.restore_all(job.result.backup_path, restoreDir, restorePassword, { zipPassword: restoreZipPassword });
+  // obs8b fix #1: remember the (default) restore dir used here, so
+  // the startup .tvtmp sweep can cover it on the next launch.
+  if (result && result.success !== false) recordRestoreDir(restoreDir);
 
   return { success: result.success, files_restored: result.files_restored || 0, errors: result.errors || [] };
 });

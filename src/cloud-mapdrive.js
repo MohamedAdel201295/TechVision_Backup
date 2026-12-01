@@ -361,21 +361,62 @@ async function openMediaInPlayer(url, ext) {
 // seed both kinds, under every target form WinINET and the WebClient
 // redirector may look up: the URL, the DAV root URL, and the bare
 // host forms, as generic and as domain credentials.
-function credentialTargetsFor(host, port) {
+//
+// Six-decisions #1 (per-user WinINET credentials): Credential
+// Manager holds ONE credential per target name — a second Cloud user
+// connecting to the same server used to overwrite the first user's
+// entry under every shared target above, so the first user's saved
+// login silently became the second user's. The targets are therefore
+// per-(host, username) whenever the user is known: the user is
+// embedded in each target name (userinfo position for the URL forms,
+// `user@host` for the bare-host / domain forms, `user@host@SSL@port`
+// for the UNC form), so each user's entries live under distinct
+// target names and no seed ever touches another user's entry. With
+// no user (the old 2-argument call) the legacy shared targets are
+// returned unchanged, so existing callers and tests that never knew
+// a user keep the old shape.
+function encodeCredentialUser(user) {
+  const u = String(user || '').trim();
+  if (!u) return '';
+  // Cloud user names are free-form (no charset rule on the server),
+  // so percent-encode anything that would blur the boundary between
+  // the user part and the host part of a target (`@`, `:`, `/`, `\`,
+  // spaces). Plain names pass through untouched: 'mohamed' stays
+  // 'mohamed', so the stored targets stay readable in Credential
+  // Manager. The `/user:` argument still carries the exact name.
+  return encodeURIComponent(u);
+}
+
+function credentialTargetsFor(host, port, user) {
   const h = String(host);
   const p = String(port);
   const base = 'https://' + h + ':' + p;
+  const eu = encodeCredentialUser(user);
+  if (!eu) {
+    return [
+      { kind: 'generic', name: base },
+      { kind: 'generic', name: base + '/dav' },
+      // The UNC form the redirector reports (\\host@SSL@port\DavWWWRoot\dav):
+      // Office/a redirector re-auth can look the login up under this
+      // target instead of the URL one, so seed it too (2026-11-28).
+      { kind: 'generic', name: '\\\\' + h + '@SSL@' + p + '\\DavWWWRoot\\dav' },
+      { kind: 'generic', name: h },
+      { kind: 'generic', name: h + ':' + p },
+      { kind: 'add', name: h },
+      { kind: 'add', name: h + ':' + p },
+    ];
+  }
+  const userBase = 'https://' + eu + '@' + h + ':' + p;
   return [
-    { kind: 'generic', name: base },
-    { kind: 'generic', name: base + '/dav' },
-    // The UNC form the redirector reports (\\host@SSL@port\DavWWWRoot\dav):
-    // Office/a redirector re-auth can look the login up under this
-    // target instead of the URL one, so seed it too (2026-11-28).
-    { kind: 'generic', name: '\\\\' + h + '@SSL@' + p + '\\DavWWWRoot\\dav' },
-    { kind: 'generic', name: h },
-    { kind: 'generic', name: h + ':' + p },
-    { kind: 'add', name: h },
-    { kind: 'add', name: h + ':' + p },
+    { kind: 'generic', name: userBase },
+    { kind: 'generic', name: userBase + '/dav' },
+    // Same UNC form, with the user in front of the host so a second
+    // user mapping the same server gets a distinct entry.
+    { kind: 'generic', name: '\\\\' + eu + '@' + h + '@SSL@' + p + '\\DavWWWRoot\\dav' },
+    { kind: 'generic', name: eu + '@' + h },
+    { kind: 'generic', name: eu + '@' + h + ':' + p },
+    { kind: 'add', name: eu + '@' + h },
+    { kind: 'add', name: eu + '@' + h + ':' + p },
   ];
 }
 
@@ -384,10 +425,17 @@ function credentialTargetsFor(host, port) {
 // open the WebDAV URL. Best-effort per target (a failure on one must
 // not block the rest); the caller logs the summary. Passwords are
 // passed as argv elements (never through a shell) and never logged.
+// Per-user targets (six-decisions #1): the targets are keyed by
+// (host, user), so seeding one user never overwrites another user's
+// entry for the same server. This is the ONLY writer of these
+// credentials — every seeding path in main.js (connect-time seed,
+// Map seed, reconnect seed, Office open, media open, and the
+// verify-password seed) funnels through here, so all of them are
+// per-user with no further change.
 async function seedCredentials(host, port, user, password) {
   if (!isWindows()) return { success: false, error: 'Windows only.' };
   if (!host || !port || !user || !password) return { success: false, error: 'Missing credentials.' };
-  const targets = credentialTargetsFor(host, port);
+  const targets = credentialTargetsFor(host, port, user);
   const failed = [];
   let ok = 0;
   for (const t of targets) {
@@ -518,6 +566,57 @@ async function regQueryMultiSz(key, valueName) {
   return String(raw).split(/\\0|\n/).map((s) => s.trim()).filter(Boolean);
 }
 
+// Raw `reg query <key> [/v <name>]` result, for failure
+// diagnosis: runCmd's { success, stdout, stderr }. The parse
+// helpers throw the text away, but the text is the only thing that
+// tells a missing key/value apart from an unreadable registry —
+// real reg.exe reports a missing key/value as "ERROR: The system
+// was unable to find the specified registry key or value.", while
+// a denied or failed read says something else (e.g. "ERROR:
+// Access is denied."). An exit code alone cannot tell them apart
+// (both exit 1), and the fake reg.exe prints the same not-found
+// text, so the distinction holds in the harness too.
+async function regQueryAttempt(key, valueName) {
+  const args = ['query', key];
+  if (valueName === '(Default)') args.push('/ve');
+  else if (valueName) args.push('/v', valueName);
+  return runCmd('reg.exe', args, 15000);
+}
+
+function regReadFailedNotFound(attempt) {
+  const text = ((attempt.stdout || '') + '\n' + (attempt.stderr || '')).toLowerCase();
+  return /unable to find the specified registry/i.test(text);
+}
+
+// Checked read of a REG_MULTI_SZ value: null when the current list
+// is UNKNOWN — the registry could not be read — [] when it is
+// genuinely empty. The two empty cases are the normal first run:
+// the KEY is absent (no list was ever written — the seed-creds
+// contract: an empty store appends + restarts) or the key exists
+// but the VALUE is absent. Both report "unable to find" and count
+// as empty. Anything else — denied, reg.exe itself failing — is
+// UNKNOWN and must never be treated as empty: the old code read
+// through regQueryMultiSz, which returns [] on ANY read failure,
+// so a failed read looked like "everything missing" and rewrote
+// the list + restarted WebClient on every connect.
+async function regQueryMultiSzChecked(key, valueName) {
+  const keyAttempt = await regQueryAttempt(key);
+  if (!keyAttempt.success) {
+    if (regReadFailedNotFound(keyAttempt)) return [];
+    return null;
+  }
+  const valAttempt = await regQueryAttempt(key, valueName);
+  if (!valAttempt.success) {
+    if (regReadFailedNotFound(valAttempt)) return [];
+    return null;
+  }
+  const sections = parseRegQueryOutput(valAttempt.stdout);
+  if (!sections.length) return [];
+  const v = sections[0].values[valueName];
+  if (!v || v.data === null || v.data === undefined) return [];
+  return String(v.data).split(/\\0|\n/).map((s) => s.trim()).filter(Boolean);
+}
+
 async function regAddValue(key, valueName, type, data) {
   const r = await runCmd('reg.exe', ['add', key, '/v', valueName, '/t', type, '/d', String(data), '/f'], 15000);
   return { success: !!r.success, error: r.success ? '' : (r.error || 'reg add failed') };
@@ -585,27 +684,52 @@ async function ensureIntranetZone(hosts) {
 // never forwards a stored credential for that server, so
 // non-Office files opened from the mapped drive prompt. Entries
 // are `https://<host>` — no port, no share. HKLM, so one UAC
-// prompt, and only when an entry is actually missing; the WebClient
-// service is restarted once in the same elevated call so the list
-// takes effect. Best-effort — a failure never blocks the connect;
-// the Intranet-zone fix above still covers Office.
-async function ensureAuthForwardServerList(hosts) {
+// prompt, and only when an entry is actually missing. Best-effort
+// — a failure never blocks the connect; the Intranet-zone fix
+// above still covers Office.
+//
+// The WebClient restart (2026-11-30 fix): restarting the service
+// briefly drops live WebDAV connections, so it must never fire
+// while a mapping is live. The old code restarted at connect time
+// on the claim that "no mapping exists yet" — false on a reconnect
+// or a relaunch, where the mapping survives in the logon session
+// and the connect runs BEFORE reconnectMapDrives. So the caller
+// passes opts.liveMappingExists (true when any of the app's drives
+// is currently mapped): the list is still written — the new entry
+// takes effect the next time WebClient starts, and the live
+// connection keeps working because its host is already listed —
+// but the restart is SKIPPED and the result reports
+// restartDeferred: true instead of restarted: true. A registry
+// read that fails for any reason other than "not found" is
+// likewise never treated as "empty": the list is left untouched
+// and the result reports readFailed: true, so a denied or failed
+// read cannot trigger a rewrite + restart on every connect (a
+// missing key/value is the normal first run and counts as empty —
+// see regQueryMultiSzChecked).
+async function ensureAuthForwardServerList(hosts, opts) {
   if (!isWindows()) return { success: false, error: 'Windows only.' };
   const list = (Array.isArray(hosts) ? hosts : [hosts]).map((h) => String(h || '').trim()).filter(Boolean);
   if (!list.length) return { success: false, error: 'No server address.' };
-  const current = await regQueryMultiSz(WEBCLIENT_PARAMS_KEY, 'AuthForwardServerList');
+  const current = await regQueryMultiSzChecked(WEBCLIENT_PARAMS_KEY, 'AuthForwardServerList');
+  if (current === null) return { success: false, readFailed: true, error: 'Could not read the current WebDAV server list — leaving it unchanged (no restart).' };
   const lower = new Set(current.map((c) => String(c).trim().toLowerCase()));
   const missing = list.filter((h) => !lower.has(('https://' + h).toLowerCase()));
   if (!missing.length) return { success: true, alreadyPresent: true, entries: current };
   const next = current.concat(missing.map((h) => 'https://' + h));
+  const liveMapping = !!(opts && opts.liveMappingExists);
   // One elevation for the whole step: write the list, then restart
-  // the WebClient service so it picks the list up. A restart
-  // briefly drops WebDAV connections — this runs at connect time,
-  // before any mapping exists, so nothing live is dropped.
+  // the WebClient service so it picks the list up — unless a
+  // mapping is live, in which case the restart is skipped (see
+  // above): the written entry takes effect on the next WebClient
+  // start, and nothing live is dropped.
   const dataArg = next.join('\\0');
-  const script = '$ErrorActionPreference = "Stop"; reg.exe add "' + WEBCLIENT_PARAMS_KEY + '" /v AuthForwardServerList /t REG_MULTI_SZ /d "' + dataArg + '" /f; if ($LASTEXITCODE -ne 0) { exit 1 }; Restart-Service -Name WebClient -Force';
+  const writeCmd = 'reg.exe add "' + WEBCLIENT_PARAMS_KEY + '" /v AuthForwardServerList /t REG_MULTI_SZ /d "' + dataArg + '" /f; if ($LASTEXITCODE -ne 0) { exit 1 }';
+  const script = liveMapping
+    ? '$ErrorActionPreference = "Stop"; ' + writeCmd
+    : '$ErrorActionPreference = "Stop"; ' + writeCmd + '; Restart-Service -Name WebClient -Force';
   const r = await runElevatedCommand('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script]);
   if (!r.success) return { success: false, declined: !!r.declined, error: r.error || 'Could not update the WebDAV server list.' };
+  if (liveMapping) return { success: true, added: missing, entries: next, restarted: false, restartDeferred: true };
   return { success: true, added: missing, entries: next, restarted: true };
 }
 

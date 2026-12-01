@@ -468,6 +468,11 @@ async function decryptEntryToFile(zipPath, entry, password, tmpPath) {
     throw new Error('Unsupported compression method ' + realMethod + ' in ' + entry.name);
   }
   const fd = fs.openSync(zipPath, 'r');
+  // Guard for the temp file: `ok` is set only once the HMAC and CRC
+  // have both verified; the finally below destroys the write stream
+  // and removes the temp file on every other exit path.
+  let ws = null;
+  let ok = false;
   try {
     const fileSize = fs.fstatSync(fd).size;
     // Local header: skip name + extra to reach the encrypted blob.
@@ -496,7 +501,7 @@ async function decryptEntryToFile(zipPath, entry, password, tmpPath) {
     const cipherStart = dataStart + saltLen + 2;
     const cipherEnd = dataStart + entry.compressedSize - 10; // exclusive
     const decrypt = createAesCtrDecryptStream(aesKey, (chunk) => hmac.update(chunk));
-    const ws = fs.createWriteStream(tmpPath);
+    ws = fs.createWriteStream(tmpPath);
     let crc = 0;
     let bytes = 0;
     const plainHash = crypto.createHash('sha256');
@@ -522,7 +527,7 @@ async function decryptEntryToFile(zipPath, entry, password, tmpPath) {
         await pipeline(src, decrypt, tee, ws);
       }
     } catch (e) {
-      try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch (e2) {}
+      unlinkWithRetry(tmpPath);
       throw e;
     }
     // The HMAC covers the ciphertext and can only be checked once
@@ -531,16 +536,30 @@ async function decryptEntryToFile(zipPath, entry, password, tmpPath) {
     // destination is never touched.
     const auth = hmac.digest().subarray(0, 10);
     if (!timingSafeEqual(auth, authCode)) {
-      try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch (e) {}
+      unlinkWithRetry(tmpPath);
       throw new Error('Backup is corrupt (authentication failed for ' + entry.name + ').');
     }
     // AE-1 stores a real CRC; AE-2 stores 0 and relies on the auth code.
     if (entry.aeVersion === 1 && entry.crc !== 0 && crc !== entry.crc) {
-      try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch (e) {}
+      unlinkWithRetry(tmpPath);
       throw new Error('Backup is corrupt (CRC mismatch for ' + entry.name + ').');
     }
+    ok = true;
     return { bytes: bytes, sha256: plainHash.digest('hex') };
   } finally {
+    // A failed decrypt must never leave the temp file behind: the
+    // per-check unlinks above cover the known failure points, but
+    // any other throw after the write stream was created (a stream
+    // setup failure, an error while hashing) would otherwise leak
+    // the file — it can hold decrypted plaintext. Destroy the
+    // stream first so the file is not still open when it is
+    // unlinked (on Windows an open file cannot be removed). On
+    // success `ok` is set and this is a no-op; the caller owns the
+    // file from here.
+    if (!ok) {
+      try { if (ws) ws.destroy(); } catch (e) {}
+      unlinkWithRetry(tmpPath);
+    }
     fs.closeSync(fd);
   }
 }
@@ -590,6 +609,41 @@ function decryptEntry(zipPath, entry, password, zipBuf) {
   return plain;
 }
 
+// Best-effort temp-file removal with a Windows close-race retry.
+// stream.destroy() closes the fd asynchronously, so an unlinkSync()
+// issued in the same tick can fail EPERM on Windows while the handle
+// is still open — and the temp file (decrypted plaintext) survives
+// until the startup sweep. Retry a few times with a short pause so
+// the file does not survive on that account; the startup .tvtmp
+// sweep stays the backstop. Never throws. Returns true when the file
+// is gone (or never existed), false when it is still there after all
+// tries. (Same helper in tvb.js / restore.js / zip-aes.js: each
+// module stays independently requireable, no new cross-dependency.)
+const UNLINK_RETRY_ATTEMPTS = 3;
+const UNLINK_RETRY_DELAY_MS = 50;
+function sleepSync(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch (e) {
+    const end = Date.now() + ms;
+    while (Date.now() < end) { /* spin: Atomics.wait unavailable */ }
+  }
+}
+function unlinkWithRetry(filePath) {
+  if (typeof filePath !== 'string' || !filePath) return true;
+  for (let attempt = 0; attempt < UNLINK_RETRY_ATTEMPTS; attempt++) {
+    try {
+      if (!fs.existsSync(filePath)) return true;
+      fs.unlinkSync(filePath);
+      return true;
+    } catch (e) {
+      if (attempt === UNLINK_RETRY_ATTEMPTS - 1) return false;
+      sleepSync(UNLINK_RETRY_DELAY_MS);
+    }
+  }
+  return false;
+}
+
 /** Restore every file from an encrypted ZIP into destDir. */
 async function extractEncrypted(zipPath, destDir, password, onFile, options) {
   // Overwrite OFF (default): an existing destination file is skipped,
@@ -623,6 +677,10 @@ async function extractEncrypted(zipPath, destDir, password, onFile, options) {
       settled(entry.name);
       continue;
     }
+    // The temp file for this entry, hoisted so the catch below can
+    // remove it on every failure path (a failed rename used to leak
+    // it — decrypted plaintext — next to the destination).
+    let tmpDest = null;
     try {
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       const realParent = fs.realpathSync(path.dirname(dest));
@@ -636,7 +694,7 @@ async function extractEncrypted(zipPath, destDir, password, onFile, options) {
       // good file already at the destination (the old code wrote
       // straight to it and deleted it on mismatch). The decrypt
       // streams straight into the temp file — no whole-entry buffer.
-      const tmpDest = realDest + '.tvtmp-' + process.pid + '-' + (++tmpCounter);
+      tmpDest = realDest + '.tvtmp-' + process.pid + '-' + (++tmpCounter);
       const out = await decryptEntryToFile(zipPath, entry, password, tmpDest);
       // Verify the write: stream-hash the temp file and compare with
       // the hash of the plaintext the decrypt stream produced
@@ -647,7 +705,7 @@ async function extractEncrypted(zipPath, destDir, password, onFile, options) {
         ok = (await hashFile(tmpDest)) === out.sha256;
       } catch (e) { ok = false; }
       if (!ok) {
-        try { fs.unlinkSync(tmpDest); } catch (e) {}
+        unlinkWithRetry(tmpDest);
         errors.push(entry.name + ': written file failed verification');
         settled(entry.name);
         continue;
@@ -662,18 +720,31 @@ async function extractEncrypted(zipPath, destDir, password, onFile, options) {
       if (!overwrite && destIsFile && !(chainWritten && chainWritten.has(path.resolve(realDest)))) {
         // Verified but the destination already exists: leave the
         // good file alone, drop the temp copy, count the skip.
-        try { fs.unlinkSync(tmpDest); } catch (e) {}
+        unlinkWithRetry(tmpDest);
         skipped++;
         skipped_files.push(entry.name);
         settled(entry.name);
         continue;
       }
-      fs.renameSync(tmpDest, realDest);
+      // A failed rename must not leave the temp file behind: remove
+      // it and report the error. (A directory at the destination
+      // path, a locked file, or a permission failure all land here.)
+      try { fs.renameSync(tmpDest, realDest); } catch (e) {
+        unlinkWithRetry(tmpDest);
+        throw e;
+      }
       if (chainWritten) chainWritten.add(path.resolve(realDest));
       files++; bytes += out.bytes;
       if (typeof onFile === 'function') onFile(entry.name, out.bytes);
       settled(entry.name);
     } catch (e) {
+      // Safety net for any other failure after the temp file was
+      // created (decrypt, hash, rename): the temp file holds
+      // decrypted plaintext and must never survive the entry. On
+      // the success path the rename already moved it, and on the
+      // handled paths it was already removed, so this is a no-op
+      // there; on a wrong password it was never created.
+      unlinkWithRetry(tmpDest);
       errors.push(entry.name + ': ' + e.message);
       settled(entry.name);
       if (e.message.indexOf('Wrong password') === 0) throw e; // one wrong password fails the whole restore
@@ -682,4 +753,4 @@ async function extractEncrypted(zipPath, destDir, password, onFile, options) {
   return { files: files, bytes: bytes, errors: errors, skipped: skipped, skipped_files: skipped_files };
 }
 
-module.exports = { inspectZip, decryptEntry, decryptEntryToFile, extractEncrypted, parseCentralDirectory, crc32 };
+module.exports = { inspectZip, decryptEntry, decryptEntryToFile, extractEncrypted, parseCentralDirectory, crc32, unlinkWithRetry };

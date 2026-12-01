@@ -39,20 +39,57 @@
      Standalone opens have none of it. The destination is always
      picked by hand — there is no "Original Location" any more. */
   var jobInfo = null;
+  // The entry filenames, shown ONLY after the names are known: for
+  // a plain ZIP / folder / legacy (.tvb v2) backup they are public
+  // and show on select; for a v3 .tvb (encrypted index) they show
+  // only after the backup password verifies (revealNames below).
+  // Never shown for a layered backup — its one entry is the inner
+  // ZIP, not a file. Wrong password → no names, ever.
+  function renderFileList(info) {
+    var ul = $('restoreFileList');
+    if (!ul) return;
+    var isLayered = !!(info && info.layered);
+    if (!info || !Array.isArray(info.entries) || !info.entries.length || isLayered) {
+      ul.style.display = 'none'; ul.innerHTML = ''; return;
+    }
+    var MAX_SHOWN = 8;
+    ul.innerHTML = '';
+    info.entries.slice(0, MAX_SHOWN).forEach(function (e) {
+      var li = document.createElement('li');
+      li.textContent = e.path || e.name || '';
+      li.title = li.textContent;
+      ul.appendChild(li);
+    });
+    if (info.entries.length > MAX_SHOWN) {
+      var more = document.createElement('li');
+      more.className = 'more';
+      more.textContent = '…and ' + (info.entries.length - MAX_SHOWN) + ' more';
+      ul.appendChild(more);
+    }
+    ul.style.display = '';
+  }
   function fillRestoreInfo(zipPath, info) {
     var empty = $('restoreInfoEmpty'), list = $('restoreInfoList');
     if (!empty || !list) return;
-    if (!info || !info.success || !Array.isArray(info.entries)) { empty.style.display = ''; list.style.display = 'none'; list.innerHTML = ''; return; }
+    if (!info || !info.success || !Array.isArray(info.entries)) { empty.style.display = ''; list.style.display = 'none'; list.innerHTML = ''; renderFileList(null); return; }
     var rows = [];
     if (jobInfo && jobInfo.type) rows.push(['Type', jobInfo.type === 'incremental' ? 'Incremental' : 'Full']);
     if (jobInfo && jobInfo.timestamp) rows.push(['Created', formatDate(jobInfo.timestamp)]);
-    var total = 0, encrypted = false;
+    var total = 0, encrypted = !!(info && info.indexEncrypted);
+    // A v3 .tvb reports no entries without a password, so the
+    // encrypted flag has to come from indexEncrypted too — the
+    // entry list alone would report "Encryption: Off" for an
+    // encrypted backup whose names are still hidden.
     info.entries.forEach(function (e) { total += Number(e.size) || 0; if (e.encrypted) encrypted = true; });
     // A layered .tvb's single entry is a whole ZIP, not a file —
     // report that instead of a misleading "1 file" + the ZIP's size.
     var isLayered = !!(info && info.layered);
-    rows.push(['Size', isLayered ? 'Inside the encrypted archive' : formatBytes(total)]);
-    rows.push(['Files', isLayered ? 'Inside the encrypted archive' : String(info.entries.length)]);
+    // A v3 .tvb's index is encrypted: until the password verifies
+    // there are no names, no sizes, no file count to show — say so
+    // instead of showing a misleading "0 files".
+    var namesHidden = !!(info && info.indexEncrypted) && !(info.entries && info.entries.length);
+    rows.push(['Size', isLayered ? 'Inside the encrypted archive' : (namesHidden ? 'Hidden — enter the backup password' : formatBytes(total))]);
+    rows.push(['Files', isLayered ? 'Inside the encrypted archive' : (namesHidden ? 'Hidden — enter the backup password' : String(info.entries.length))]);
     if (jobInfo && jobInfo.compression) {
       var c = String(jobInfo.compression).toLowerCase();
       rows.push(['Compression', c === 'none' ? 'No compression — plain files' : c === 'advanced' ? 'Advanced — Deflate level 9' : 'Standard — Deflate level 6']);
@@ -70,6 +107,7 @@
       div.appendChild(dt); div.appendChild(dd); list.appendChild(div);
     });
     empty.style.display = 'none'; list.style.display = '';
+    renderFileList(info);
   }
   function showValid(zipPath, ok) {
     var el = $('restoreValid'); if (!el) return;
@@ -119,18 +157,60 @@
   }
   // Encrypted backup? Ask for its password before restoring.
   var isEncryptedBackup = false;
+  // The no-password info for the current file (names hidden for a
+  // v3 .tvb) — the re-render target when a reveal fails or the
+  // password is cleared. Never overwritten with revealed names, so
+  // clearing the password always hides the names again.
+  var lastInfoNoPw = null;
+  // v3 .tvb (encrypted index): the names appear in the side panel
+  // only after the backup password verifies. Called when the
+  // password field changes (blur/Enter). A wrong password shows no
+  // names and leaves the hint saying so; the restore itself still
+  // refuses at Start Restore.
+  async function revealNames(zipPath) {
+    var pwEl = $('restorePassword');
+    var pw = pwEl ? pwEl.value : '';
+    var hint = $('restorePasswordHint');
+    if (!pw) { if (lastInfoNoPw) fillRestoreInfo(zipPath, lastInfoNoPw); return; }
+    try {
+      var info = await api.getZipInfo(zipPath, pw);
+      if (info && info.success && Array.isArray(info.entries)) {
+        fillRestoreInfo(zipPath, info);
+        if (hint) hint.textContent = info.entries.length ? 'Password verified — the file names below are from this backup.' : 'Password verified — this backup holds no files.';
+      } else {
+        if (lastInfoNoPw) fillRestoreInfo(zipPath, lastInfoNoPw);
+        if (hint) hint.textContent = 'Wrong password — enter the correct backup password to see the file names.';
+      }
+    } catch (e) {
+      if (lastInfoNoPw) fillRestoreInfo(zipPath, lastInfoNoPw);
+      if (hint) hint.textContent = 'Wrong password — enter the correct backup password to see the file names.';
+    }
+  }
+  function wireRevealNames(zipPath) {
+    var pwEl = $('restorePassword');
+    if (!pwEl) return;
+    // Property assignment (not addEventListener) so re-selecting a
+    // backup replaces the old closure instead of stacking handlers.
+    pwEl.onchange = function () { revealNames(zipPath); };
+    pwEl.oninput = function () { if (!pwEl.value && lastInfoNoPw) fillRestoreInfo(zipPath, lastInfoNoPw); };
+  }
   async function checkEncrypted(zipPath) {
     isEncryptedBackup = false;
+    lastInfoNoPw = null;
     $('restorePasswordField').style.display = 'none';
     var zf0 = $('restoreZipPasswordField'); if (zf0) zf0.style.display = 'none';
     var zp0 = $('restoreZipPassword'); if (zp0) zp0.value = '';
     if (!api || typeof api.getZipInfo !== 'function') { showValid(zipPath, null); return; }
     try {
       var info = await api.getZipInfo(zipPath);
+      lastInfoNoPw = info;
       if (info && info.success && Array.isArray(info.entries)) {
         showValid(zipPath, true);
         fillRestoreInfo(zipPath, info);
-        if (info.entries.some(function (e) { return e.encrypted; })) {
+        // A v3 .tvb reports no entries without a password, so the
+        // encrypted flag has to come from indexEncrypted — not from
+        // the (empty) entry list.
+        if (info.indexEncrypted || info.entries.some(function (e) { return e.encrypted; })) {
           isEncryptedBackup = true;
           // The first password field is the ZIP password for a .zip
           // and the backup (encryption) password for a .tvb — label
@@ -155,6 +235,11 @@
             var zf = $('restoreZipPasswordField');
             if (zf) zf.style.display = 'block';
           }
+          // Encrypted index (v3): reveal the entry names once the
+          // backup password verifies. For a layered backup the
+          // names stay "Inside the encrypted archive" — the inner
+          // ZIP's names are a different layer.
+          if (info.indexEncrypted) wireRevealNames(zipPath);
         }
       } else {
         showValid(zipPath, false);
@@ -318,7 +403,10 @@
      every open, so this is the in-place equivalent of that fresh
      start. Exposed for renderer.js. */
   function resetRestore() {
-    jobInfo = null; isEncryptedBackup = false;
+    jobInfo = null; isEncryptedBackup = false; lastInfoNoPw = null;
+    var pwEl = $('restorePassword');
+    if (pwEl) { pwEl.onchange = null; pwEl.oninput = null; }
+    renderFileList(null);
     $('backupFile').value = '';
     $('restoreTo').value = '';
     $('restorePassword').value = '';
@@ -360,7 +448,14 @@
       btn.textContent = open ? 'Advanced Options ▾' : 'Advanced Options ▸';
     });
     document.addEventListener('keydown', function (ev) { if (ev.key === 'Escape') { var v = $('view-restore'); if (v && v.style.display !== 'none') closeWizard(); } });
-    if (api && typeof api.getSettings === 'function') {
+    // Vault-gate theme (2026-12-01): the theme comes from the
+    // theme-only channel. settings-get returns dark defaults while
+    // the gate is locked, so applying its theme here repainted the
+    // whole page — and the unlock modal on it — dark after the gate
+    // had already themed it light.
+    if (api && typeof api.getTheme === 'function') {
+      api.getTheme().then(function (r) { if (r && r.theme) applyTheme(r.theme); }).catch(function () {});
+    } else if (api && typeof api.getSettings === 'function') {
       api.getSettings().then(function (s) { if (s && s.theme) applyTheme(s.theme); }).catch(function () {});
     }
     // Edit/restore from History: pre-fill the backup file from the job

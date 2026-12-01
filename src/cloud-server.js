@@ -13,6 +13,7 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const net = require('net');
 const crypto = require('crypto');
 const https = require('https');
 const stream = require('stream');
@@ -22,9 +23,19 @@ const stream = require('stream');
 let selfsigned = null;
 try { selfsigned = require('selfsigned'); } catch (e) { selfsigned = null; }
 
-// Same scrypt parameters as the vault (vault.js).
-const SCRYPT_OPTS = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+// Same scrypt parameters as the vault (vault.js). Cloud user
+// passwords created before this upgrade used N=16384; they still
+// verify (see verifyPassword) and are re-hashed at the new N on
+// first successful login (see _migrateUserHash). New users and
+// password changes always hash at the new N.
+const SCRYPT_OPTS = { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+const SCRYPT_OPTS_LEGACY = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
 const TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
+// Absolute session cap (fix #5, 2026-12-01): a token dies 7 days
+// after creation no matter how active it was — the 12h sliding
+// expiry alone let a token live forever while the client kept
+// using it.
+const TOKEN_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_LOGIN_FAILS = 5;
 const LOCKOUT_MS = 10 * 60 * 1000;
 // DAV auth cache: a correct Basic credential is re-verified with a
@@ -53,18 +64,36 @@ function hashPassword(password, saltB64) {
 
 // Async on purpose: scrypt blocks the event loop for ~50-100 ms, and
 // login is the one endpoint anyone on the network can hit repeatedly.
-function verifyPassword(password, saltB64, hashB64) {
+// Tries the current N first, then the legacy N=16384 (users created
+// before the N upgrade). A wrong password fails BOTH, so it still
+// fails exactly as before — the two Ns are never told apart.
+function _scryptCheck(password, salt, expected, opts) {
   return new Promise((resolve) => {
-    let salt, expected;
-    try {
-      salt = Buffer.from(saltB64, 'base64');
-      expected = Buffer.from(hashB64, 'base64');
-    } catch (e) { return resolve(false); }
-    crypto.scrypt(password, salt, 32, SCRYPT_OPTS, (err, actual) => {
+    crypto.scrypt(password, salt, 32, opts, (err, actual) => {
       if (err) return resolve(false);
       resolve(actual.length === expected.length && crypto.timingSafeEqual(actual, expected));
     });
   });
+}
+
+function verifyPassword(password, saltB64, hashB64) {
+  return verifyPasswordDetailed(password, saltB64, hashB64).then((r) => r.ok);
+}
+
+// Same as verifyPassword, but also reports whether the stored hash
+// verified at the legacy N — the caller re-hashes it at the current
+// N then (login-time migration; see _migrateUserHash). `legacy` is
+// only ever true together with `ok: true`: a wrong password never
+// triggers a migration.
+async function verifyPasswordDetailed(password, saltB64, hashB64) {
+  let salt, expected;
+  try {
+    salt = Buffer.from(saltB64, 'base64');
+    expected = Buffer.from(hashB64, 'base64');
+  } catch (e) { return { ok: false, legacy: false }; }
+  if (await _scryptCheck(password, salt, expected, SCRYPT_OPTS)) return { ok: true, legacy: false };
+  if (await _scryptCheck(password, salt, expected, SCRYPT_OPTS_LEGACY)) return { ok: true, legacy: true };
+  return { ok: false, legacy: false };
 }
 
 // Fixed dummy credentials, computed once at load: a login for a user
@@ -79,6 +108,16 @@ function fingerprintOfCertPem(certPem) {
 
 function defaultServerConfig() {
   return { enabled: false, port: 8443, cert: null, users: [], accessMode: 'normal', ddnsHostname: '', tailscaleHostname: '' };
+}
+
+// Is this PEM a CA certificate (basicConstraints cA:true)? Node's
+// X509Certificate exposes it as .ca. (Do NOT use .keyUsage here:
+// in this Node build it returns the extKeyUsage OIDs instead.)
+// Unparseable input is treated as "not a CA" — a missing/broken
+// cert is already handled by the !cfg.cert check in certNeedsRegen.
+function certIsCA(certPem) {
+  try { return new crypto.X509Certificate(certPem).ca === true; }
+  catch (e) { return false; }
 }
 
 function certSans(certPem) {
@@ -101,13 +140,21 @@ function certSans(certPem) {
 // which is exactly why `net use` failed with error 1244), or when
 // the DDNS hostname was added/changed and is not in the cert yet, or
 // when the DDNS hostname recorded on the cert at issuance no longer
-// matches the configured one (changed or removed since).
+// matches the configured one (changed or removed since). The same
+// rule applies to the WireGuard tunnel address (tunnelIp, WG mode
+// only — null elsewhere): see the WG block at the end of the function.
 // Nothing else regenerates it: LAN addresses come and go (a VPN
 // going up/down adds/removes interfaces), and churning the
 // fingerprint on every such change would force every client to
 // re-trust for no reason.
-function certNeedsRegen(cfg) {
+function certNeedsRegen(cfg, tunnelIp) {
   if (!cfg.cert || !cfg.cert.cert) return true;
+  // Leaf-only certs (fix #2, 2026-12-01): certs issued before this
+  // fix are CA certs (basicConstraints cA:true + keyCertSign).
+  // Regenerate exactly once: the replacement is a plain leaf, so
+  // this check no longer fires for it, and none of the checks
+  // below re-trigger on a leaf cert by themselves.
+  if (certIsCA(cfg.cert.cert)) return true;
   const sans = certSans(cfg.cert.cert);
   if (!sans.hasSans) return true;
   const ddns = String((cfg.ddnsHostname) || '').trim().toLowerCase();
@@ -133,6 +180,19 @@ function certNeedsRegen(cfg) {
     const dns = sans.dns.map(function (n) { return String(n).toLowerCase(); });
     if (dns.indexOf(tsName) < 0) return true;
   }
+  // WireGuard mode (fix #2, 2026-12-01): the tunnel address is the
+  // ONLY address a WG client connects by, so it must be an IP SAN —
+  // same one-regen rule as the DDNS/Tailscale names. tunnelIp is
+  // null outside WG mode, so this never fires there; a cert issued
+  // before this fix has no recorded tunnelAddress, so the SAN check
+  // below is what triggers its one regen. A tunnel address that
+  // changed (or was removed) since issuance regenerates once, and
+  // clients re-trust once, exactly as for a DDNS change.
+  const wgIp = String(tunnelIp || '').trim();
+  if (wgIp) {
+    if (typeof cfg.cert.tunnelAddress === 'string' && cfg.cert.tunnelAddress !== wgIp) return true;
+    if (sans.ips.indexOf(wgIp) < 0) return true;
+  }
   return false;
 }
 
@@ -157,7 +217,7 @@ function certCoversHost(certPem, host) {
   return sans.dns.map(function (n) { return String(n).toLowerCase(); }).indexOf(h) >= 0;
 }
 
-function certExtensions(cfg, publicIp) {
+function certExtensions(cfg, publicIp, tunnelIp) {
   const altNames = [];
   const seen = new Set();
   const addDns = (v) => { const k = 'd:' + v; if (v && !seen.has(k)) { seen.add(k); altNames.push({ type: 2, value: v }); } };
@@ -172,19 +232,31 @@ function certExtensions(cfg, publicIp) {
   // when a second user hits error 1219. Without the DNS SAN here,
   // `net use` under this name fails with System error 1244.
   addDns(String((cfg && cfg.tailscaleHostname) || '').trim());
+  // The WireGuard tunnel address (WG mode only — null elsewhere):
+  // a WG client connects by this address alone, so without the IP
+  // SAN here `net use` under it fails with System error 1244, the
+  // same hole the DDNS/Tailscale SANs above already close.
+  addIp(String(tunnelIp || '').trim());
   if (publicIp) addIp(publicIp);
-  // Same basicConstraints/keyUsage as the old default extensions —
-  // only the subjectAltName list is new, so pinning behaviour does
-  // not change: the cert stays its own trust anchor.
+  // Plain leaf certificate (fix #2, 2026-12-01): basicConstraints
+  // cA:false and keyUsage for a TLS server only (digitalSignature
+  // + keyEncipherment — RSA key exchange and signatures), with
+  // extKeyUsage serverAuth. The old cert was a CA cert (cA:true +
+  // keyCertSign), which a leaf never needs: with the pinned cert
+  // as the sole trust anchor, a compromised server key could
+  // otherwise mint subordinate certs. RSA-2048/SHA-256 and the
+  // SAN list are unchanged, so fingerprint pinning behaviour is
+  // the same apart from the one re-trust when the cert regenerates.
   return [
-    { name: 'basicConstraints', cA: true },
-    { name: 'keyUsage', keyCertSign: true, digitalSignature: true, nonRepudiation: true, keyEncipherment: true, dataEncipherment: true },
+    { name: 'basicConstraints', cA: false },
+    { name: 'keyUsage', digitalSignature: true, keyEncipherment: true },
+    { name: 'extKeyUsage', serverAuth: true },
     { name: 'subjectAltName', altNames },
   ];
 }
 
-async function ensureCert(cfg) {
-  if (cfg.cert && cfg.cert.cert && cfg.cert.key && cfg.cert.fingerprint && !certNeedsRegen(cfg)) return cfg.cert;
+async function ensureCert(cfg, tunnelIp) {
+  if (cfg.cert && cfg.cert.cert && cfg.cert.key && cfg.cert.fingerprint && !certNeedsRegen(cfg, tunnelIp)) return cfg.cert;
   if (!selfsigned) {
     throw new Error('The "selfsigned" package is not installed. Run "npm install" in the project folder, then start the server again.');
   }
@@ -194,13 +266,14 @@ async function ensureCert(cfg) {
   let publicIp = null;
   try { publicIp = await detectPublicIP(); } catch (e) { publicIp = null; }
   const attrs = [{ name: 'commonName', value: os.hostname() || 'TechVision-Cloud' }];
-  const pems = selfsigned.generate(attrs, { days: 3650, keySize: 2048, algorithm: 'sha256', extensions: certExtensions(cfg, publicIp) });
+  const pems = selfsigned.generate(attrs, { days: 3650, keySize: 2048, algorithm: 'sha256', extensions: certExtensions(cfg, publicIp, tunnelIp) });
   cfg.cert = {
     cert: pems.cert,
     key: pems.private,
     fingerprint: fingerprintOfCertPem(pems.cert),
     ddnsHostname: String(cfg.ddnsHostname || '').trim().toLowerCase(),
     tailscaleHostname: String(cfg.tailscaleHostname || '').trim().toLowerCase(),
+    tunnelAddress: String(tunnelIp || '').trim(),
   };
   return cfg.cert;
 }
@@ -241,19 +314,25 @@ function detectPublicIP() {
 }
 
 class CloudServer {
-  // opts: { config, onConfigChange, log }
+  // opts: { config, onConfigChange, log, tunnelAddress }
   //   config: the cloud.json object (server + clients); the server reads
   //   cfg.server at start and re-reads it on every request, so user
   //   edits apply without a restart (except port / cert changes).
   //   log(level, message): audit log, e.g. main.js appendAppLog.
+  //   tunnelAddress: the WireGuard server tunnel address (a bare IPv4
+  //   string, or a () => string getter evaluated at start time — main
+  //   passes one reading wireguard.json, the single source of truth).
+  //   Used ONLY when accessMode is 'wireguard'; see listenAddress().
   constructor(opts) {
     this.cfg = opts.config;
     this.onConfigChange = opts.onConfigChange || (() => {});
     this.log = opts.log || (() => {});
+    this.tunnelAddress = (opts && opts.tunnelAddress) || null;
+    this.bindAddress = null; // the address start() actually bound on
     this.httpsServer = null;
     this.port = 0;
-    this.sessions = new Map(); // token -> { user, root, canWrite, expiresAt }
-    this.loginFails = new Map(); // ip -> { fails, lockedUntil, lastFailAt }
+    this.sessions = new Map(); // token -> { user, root, canWrite, expiresAt, createdAt }
+    this.loginFails = new Map(); // '<endpoint>:<ip>' -> { fails, lockedUntil, lastFailAt } — login and DAV counted separately (fix #7), so a lockout on one endpoint never 429s the other
     this._davAuthCache = new Map(); // SHA-256 of Basic token -> { name, passHash, expiresAt } (in-memory only)
     this._davLocks = new Map(); // absolute path -> { token, expiresAt, owner } (WebDAV LOCK, in-memory only)
     this._uploadsInFlight = new Set(); // dest paths with an upload running
@@ -268,6 +347,7 @@ class CloudServer {
     return {
       running: this.isRunning(),
       port: this.port,
+      listenAddress: this.bindAddress,
       users: (this.cfg.server.users || []).length,
       fingerprint: this.cfg.server.cert ? this.cfg.server.cert.fingerprint : null,
       lanIPs: lanIPs(),
@@ -340,8 +420,42 @@ class CloudServer {
   // rel == '' is the virtual root itself (no single target).
   // Returns { target, root, displayName, isVirtualRoot, isRoot } or
   // null when it escapes / names no root.
+  // Decode a client-relative /api path until stable (at most 5
+  // passes) BEFORE the jail check — the same double-encoding fix
+  // _davRel applies to /dav (2026-12-01), extended to the /api
+  // layer (obs8b #3, 2026-12-01). /api paths arrive once-decoded
+  // (URLSearchParams on the ?path= query) or raw (JSON body), so a
+  // double-encoded traversal (%252e%252e%252f -> %2e%2e%2f -> ../)
+  // used to split into the single literal segment '%2e%2e%2f' and
+  // land as a literal file inside the root. Decoding until stable
+  // makes _jail see the real '../' and reject it. A decode that
+  // throws stops the loop and keeps the last good value, so a
+  // legit '%' in a name (e.g. '50%off.txt') still works — unlike
+  // _davRel, a first decode that throws is NOT an error here:
+  // /api names arrive raw and a bare '%' is a legal filename
+  // character. Tradeoff (same as the DAV fix): a name that decodes
+  // into a traversal within the cap is rejected even if it was
+  // meant literally, and a 6x-encoded traversal still lands as a
+  // literal file — cap limit, not an escape. _resolveUserPath is
+  // the single choke point for every /api and /dav path, so this
+  // covers list/download/upload/mkdir/delete/rename/copy and the
+  // DAV Destination too; re-running it over an already-decoded
+  // DAV rel is a no-op (stable strings decode to themselves, and
+  // a throwing decode keeps the value).
+  _decodeApiRel(rel) {
+    let cur = String(rel || '');
+    for (let i = 0; i < 5; i++) {
+      let next;
+      try { next = decodeURIComponent(cur); }
+      catch (e) { break; }
+      if (next === cur) break;
+      cur = next;
+    }
+    return cur;
+  }
+
   _resolveUserPath(roots, rel) {
-    const clean = String(rel || '').replace(/^[/\\]+/, '').split(/[\\/]+/).filter((p) => p && p !== '.');
+    const clean = this._decodeApiRel(rel).replace(/^[/\\]+/, '').split(/[\\/]+/).filter((p) => p && p !== '.');
     const names = this._rootDisplayNames(roots);
     if (roots.length === 1) {
       const root = roots[0];
@@ -458,6 +572,22 @@ class CloudServer {
     this.onConfigChange();
   }
 
+  // Login-time scrypt migration: a user whose stored hash still
+  // verifies at the legacy N=16384 is re-hashed at the current
+  // N=32768 (fresh salt, same password — it just verified) and the
+  // new hash is persisted at once via onConfigChange. Only ever
+  // called with a password that just verified at the legacy N, so
+  // a wrong password can never trigger it, and no user is ever
+  // locked out or needs a password reset. New users and password
+  // changes already hash at the new N (hashPassword), so they
+  // never need this.
+  _migrateUserHash(user, password) {
+    const { salt, hash } = hashPassword(password);
+    user.salt = salt;
+    user.passHash = hash;
+    this.onConfigChange();
+  }
+
   // A removed user (or a rotated password) must lose access at once —
   // their token must not keep working for the rest of its 12 hours.
   _revokeSessionsFor(name) {
@@ -475,11 +605,56 @@ class CloudServer {
     }
   }
 
+  // The WireGuard server tunnel address this machine holds, bare IPv4
+  // (no /24): the configured wireguard.json server.address ONLY, as
+  // returned by the strict getter main passes at construction (null
+  // when unset). There is deliberately NO fallback to the WireGuard
+  // module's own default server address (10.0.0.1) here: that default
+  // is a WireGuard-side value, and binding/listening on it when
+  // nothing configured it would advertise an address no tunnel
+  // holds. Null means "no tunnel address available" — in WG mode
+  // listenAddress() then refuses to start (fail-closed) instead of
+  // silently falling back to any default.
+  _tunnelAddress() {
+    let addr = null;
+    try { addr = typeof this.tunnelAddress === 'function' ? this.tunnelAddress() : this.tunnelAddress; } catch (e) { addr = null; }
+    addr = String(addr || '').trim().split('/')[0];
+    if (net.isIP(addr) === 4) return addr;
+    return null;
+  }
+
+  // Which local address the server listens on, by access mode.
+  // Normal / Tailscale mode: 0.0.0.0 (unchanged — LAN, DDNS and
+  // Tailscale clients all reach it the way they always did).
+  // WireGuard mode: the tunnel address ONLY, so the server is
+  // reachable through the tunnel and not from the LAN. This touches
+  // only this HTTPS server's listen socket (port 8443): the tunnel
+  // itself, the NAT rules and the routes are untouched, and LAN-to-
+  // LAN traffic never goes through this server. A WireGuard-mode
+  // client always connects by the tunnel address — the WG peer
+  // picker only offers tunnel IPs, and both pre-connect gates
+  // (renderer wgTunnelUpFor, main wgTunnelToPeerCheck) refuse any
+  // other host — so binding here cannot break Cloud access.
+  // Fail-closed: with no usable tunnel address the server refuses
+  // to start rather than silently falling back to 0.0.0.0.
+  listenAddress() {
+    if (String((this._serverCfg().accessMode) || 'normal') !== 'wireguard') return '0.0.0.0';
+    const addr = this._tunnelAddress();
+    if (!addr) throw new Error('WireGuard mode needs a tunnel address to listen on — set the WireGuard server address first.');
+    return addr;
+  }
+
   // --- lifecycle ---
   async start() {
     if (this.httpsServer) return this.status();
     const scfg = this._serverCfg();
-    await ensureCert(scfg);
+    const host = this.listenAddress();
+    // In WG mode the listen address IS the tunnel address (and
+    // listenAddress() just threw if there is none), so thread it
+    // into cert generation from this same strict source: the cert
+    // must carry it as an IP SAN (fix #2). Other modes pass null.
+    const tunnelIp = String((scfg.accessMode) || 'normal') === 'wireguard' ? host : null;
+    await ensureCert(scfg, tunnelIp);
     this.onConfigChange();
     const port = scfg.port || 8443;
     const server = https.createServer({ key: scfg.cert.key, cert: scfg.cert.cert }, (req, res) => {
@@ -487,13 +662,21 @@ class CloudServer {
         try { this._sendJson(res, 500, { error: 'Server error.' }); } catch (_) {}
       });
     });
-    await new Promise((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(port, '0.0.0.0', () => { server.removeListener('error', reject); resolve(); });
-    });
+    try {
+      await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(port, host, () => { server.removeListener('error', reject); resolve(); });
+      });
+    } catch (e) {
+      if (host !== '0.0.0.0') {
+        throw new Error('Could not listen on ' + host + ':' + port + ' (' + (e && e.message ? e.message : String(e)) + '). In WireGuard mode the Cloud server only listens on the tunnel address — start the WireGuard tunnel first.');
+      }
+      throw e;
+    }
     this.httpsServer = server;
     this.port = port;
-    this.log('info', `[Cloud] Server started on port ${port} (fingerprint ${scfg.cert.fingerprint.slice(0, 16)}…)`);
+    this.bindAddress = host;
+    this.log('info', `[Cloud] Server started on ${host}:${port} (fingerprint ${scfg.cert.fingerprint.slice(0, 16)}…)`);
     return this.status();
   }
 
@@ -502,6 +685,7 @@ class CloudServer {
     const s = this.httpsServer;
     this.httpsServer = null;
     this.port = 0;
+    this.bindAddress = null;
     this.sessions.clear();
     this._davAuthCache.clear();
     this._davLocks.clear();
@@ -543,7 +727,16 @@ class CloudServer {
     });
   }
 
-  _lockInfo(ip) {
+  // Per-endpoint lockout (fix #7, 2026-12-01): /api/login and DAV
+  // failures are counted separately ('login' vs 'dav'), so a login
+  // lockout no longer 429s DAV and vice versa — a locked-out API
+  // login used to block a mapped drive's playback auth from the
+  // same IP, and the reverse. Thresholds are unchanged (5 fails ->
+  // 10-minute lockout), and the audit lines are unchanged in format
+  // (IP + user, never the password). The map key is '<endpoint>:<ip>'.
+  _lockKey(ip, kind) { return (kind || 'login') + ':' + ip; }
+
+  _lockInfo(ip, kind) {
     // Prune stale entries so the map does not grow forever: expired
     // locks and fail counts older than an hour.
     const now = Date.now();
@@ -552,13 +745,14 @@ class CloudServer {
       const recent = rec.lastFailAt && (now - rec.lastFailAt) <= 60 * 60 * 1000;
       if (!locked && !recent) this.loginFails.delete(k);
     }
-    const rec = this.loginFails.get(ip);
+    const rec = this.loginFails.get(this._lockKey(ip, kind));
     if (rec && rec.lockedUntil && Date.now() < rec.lockedUntil) return rec;
     return null;
   }
 
-  _noteLoginFail(ip) {
-    const rec = this.loginFails.get(ip) || { fails: 0, lockedUntil: 0, lastFailAt: 0 };
+  _noteLoginFail(ip, kind) {
+    const key = this._lockKey(ip, kind);
+    const rec = this.loginFails.get(key) || { fails: 0, lockedUntil: 0, lastFailAt: 0 };
     rec.fails += 1;
     rec.lastFailAt = Date.now();
     if (rec.fails >= MAX_LOGIN_FAILS) {
@@ -566,7 +760,13 @@ class CloudServer {
       rec.fails = 0;
       this._audit(ip, null, 'login locked out', `too many failed attempts (${MAX_LOGIN_FAILS})`);
     }
-    this.loginFails.set(ip, rec);
+    this.loginFails.set(key, rec);
+  }
+
+  // A successful login clears only that endpoint's fail count for
+  // the IP — the other endpoint's count (if any) stands.
+  _clearLoginFails(ip, kind) {
+    this.loginFails.delete(this._lockKey(ip, kind));
   }
 
   _auth(req) {
@@ -576,6 +776,15 @@ class CloudServer {
     const s = this.sessions.get(m[1]);
     if (!s) return null;
     if (Date.now() > s.expiresAt) { this.sessions.delete(m[1]); return null; }
+    // Absolute cap: a session dies 7 days after creation no matter
+    // how active it was — the sliding expiry below must never keep
+    // a token alive past it. Sessions minted before the cap existed
+    // carry no createdAt; grandfather them with a fresh 7-day window
+    // from first use after the upgrade instead of killing them at
+    // once. The expired session is deleted, so the next request
+    // gets a clean 401 (same as an idle-expired token).
+    if (s.createdAt == null) s.createdAt = Date.now();
+    if (Date.now() > s.createdAt + TOKEN_MAX_AGE_MS) { this.sessions.delete(m[1]); return null; }
     // Sliding expiry: an actively used session stays alive; only an
     // idle one dies after 12 hours.
     s.expiresAt = Date.now() + TOKEN_TTL_MS;
@@ -613,12 +822,74 @@ class CloudServer {
     return target;
   }
 
+  // Re-resolve a jailed path immediately before opening it (TOCTOU
+  // fix, 2026-12-01). _jail checks the path, but a symlink in it
+  // could be swapped between the check and the open — by another
+  // request from an authenticated write user, or any other process
+  // on the machine — and the open would then follow the swapped
+  // link outside the root. This resolves the target (or, when it
+  // does not exist yet, its nearest existing ancestor) through any
+  // symlinks a second time, right at the open, and verifies the
+  // resolved path is still inside the real root. Callers open the
+  // RETURNED path, never the lexical one, so a swap after this
+  // call cannot redirect the open: the returned path no longer
+  // traverses the swappable link. The re-resolve and the open run
+  // in the same synchronous stretch (no await between them), so no
+  // other request can interleave there; and for the upload/PUT
+  // rename — which happens after a long await while the file
+  // streams — the destination is re-resolved AGAIN immediately
+  // before the rename. Returns the resolved absolute path, or
+  // null when it escapes.
+  _resolveAtOpen(root, target) {
+    let realRoot;
+    try { realRoot = fs.realpathSync(root); }
+    catch (e) { return null; }
+    const prefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
+    if (target !== realRoot && !target.startsWith(prefix)) return null;
+    let probe = target;
+    while (!fs.existsSync(probe)) {
+      const parent = path.dirname(probe);
+      if (parent === probe) break;
+      probe = parent;
+    }
+    let realProbe;
+    try { realProbe = fs.realpathSync(probe); }
+    catch (e) { return null; }
+    if (realProbe !== realRoot && !realProbe.startsWith(prefix)) return null;
+    const remainder = path.relative(probe, target);
+    const resolved = remainder ? path.join(realProbe, remainder) : realProbe;
+    if (resolved !== realRoot && !resolved.startsWith(prefix)) return null;
+    return resolved;
+  }
+
+  // Re-resolve the PARENT of a jailed path immediately before
+  // operating on it (TOCTOU fix #5, 2026-12-01): the final name
+  // stays lexical, so deleting / moving / copying a symlink itself
+  // touches the link, never follows it — the same reason the DAV
+  // PUT re-resolves only the parent (renaming onto an existing
+  // symlink replaces the link rather than following it). A parent
+  // swapped outside the root after _jail returns null here, so the
+  // operation refuses instead of landing outside. Returns
+  // { dir, base, full } or null when the parent escapes.
+  _resolveParentAtOpen(root, target) {
+    const dir = this._resolveAtOpen(root, path.dirname(target));
+    if (dir === null) return null;
+    const base = path.basename(target);
+    return { dir, base, full: path.join(dir, base) };
+  }
+
   async _handle(req, res) {
     const ip = this._clientIP(req);
     const u = new URL(req.url || '/', 'https://localhost');
     const pathname = u.pathname;
     if (req.method === 'POST' && pathname === '/api/login') {
-      if (this._lockInfo(ip)) { this._sendJson(res, 429, { error: 'Too many failed logins. Try again later.' }); return; }
+      // 2026-11-30: a 429 used to leave NO audit line, so lockout
+      // responses were invisible in the Full log — the lockout
+      // itself is logged once when created (_noteLoginFail), but
+      // every rejected attempt after that was silent. Audit each
+      // one (IP + lockout reason; no user is known yet — the body
+      // has not been read — and no password is ever logged).
+      if (this._lockInfo(ip, 'login')) { this._audit(ip, null, 'login locked out', `too many failed attempts (${MAX_LOGIN_FAILS})`); this._sendJson(res, 429, { error: 'Too many failed logins. Try again later.' }); return; }
       let body;
       try { body = await this._readJsonBody(req); }
       catch (e) { this._sendJson(res, 400, { error: e.message }); return; }
@@ -626,23 +897,29 @@ class CloudServer {
       const users = this._serverCfg().users || [];
       const user = users.find((x) => x.name === String(body.user || ''));
       let ok = false;
+      let legacy = false;
       if (user) {
-        ok = await verifyPassword(String(body.password || ''), user.salt, user.passHash);
+        const r = await verifyPasswordDetailed(String(body.password || ''), user.salt, user.passHash);
+        ok = r.ok;
+        legacy = r.legacy;
       } else {
         // Same scrypt cost as a real check, so the timing does not
         // reveal whether the user name exists.
         await verifyPassword(String(body.password || ''), DUMMY_CREDENTIALS.salt, DUMMY_CREDENTIALS.hash);
       }
       if (!ok) {
-        this._noteLoginFail(ip);
+        this._noteLoginFail(ip, 'login');
         this._audit(ip, String(body.user || ''), 'login failed', '');
         this._sendJson(res, 401, { error: 'Wrong user name or password.' });
         return;
       }
-      this.loginFails.delete(ip);
+      // Legacy-N hash verified: re-hash at the current N and persist
+      // before issuing the token, so the next login uses the new N.
+      if (legacy) this._migrateUserHash(user, String(body.password || ''));
+      this._clearLoginFails(ip, 'login');
       const token = crypto.randomBytes(32).toString('hex');
       const roots = this._userRoots(user);
-      this.sessions.set(token, { user: user.name, root: roots[0], roots, canWrite: !!user.canWrite, expiresAt: Date.now() + TOKEN_TTL_MS });
+      this.sessions.set(token, { user: user.name, root: roots[0], roots, canWrite: !!user.canWrite, expiresAt: Date.now() + TOKEN_TTL_MS, createdAt: Date.now() });
       this._audit(ip, user.name, 'login ok', '');
       this._sendJson(res, 200, { token });
       return;
@@ -683,7 +960,19 @@ class CloudServer {
       // at all. (The client re-orders with this name first and
       // also derives it locally when talking to an older server
       // that does not send it — see buildAltHosts.)
-      const addrs = lanIPs();
+      // WireGuard mode (fix #3, 2026-12-01): the server binds the
+      // tunnel address ONLY, so LAN IPs are unreachable by
+      // construction (LAN IP:8443 refuses) and must not be
+      // advertised — a client retrying under one would fail. The
+      // tunnel address goes FIRST: it is the only reachable
+      // alternate for the 1219 retry (buildAltHosts/mapDrive).
+      // DDNS / Tailscale name entries stay as-is.
+      const wgMode = String((this._serverCfg().accessMode) || 'normal') === 'wireguard';
+      const addrs = wgMode ? [] : lanIPs();
+      if (wgMode) {
+        const tun = this._tunnelAddress();
+        if (tun) addrs.push(tun);
+      }
       const ddns = this._serverCfg().ddnsHostname;
       if (ddns) addrs.push(ddns);
       const tsName = String(this._serverCfg().tailscaleHostname || '').trim();
@@ -711,15 +1000,21 @@ class CloudServer {
         return;
       }
       const target = resolved.target;
-      if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) {
+      // TOCTOU fix (obs8b #4): re-resolve at read time — a symlink
+      // in the path swapped after _jail must not make this listing
+      // read outside the root (names/metadata only, no write, but
+      // outside names still leak). The entries are then read and
+      // stat'ed under the RESOLVED directory, never the lexical one.
+      const openTarget = this._resolveAtOpen(resolved.root, target);
+      if (openTarget === null || !fs.existsSync(openTarget) || !fs.statSync(openTarget).isDirectory()) {
         this._sendJson(res, 404, { error: 'Folder not found.' });
         return;
       }
       let entries = [];
       try {
-        entries = fs.readdirSync(target, { withFileTypes: true }).map((e) => {
+        entries = fs.readdirSync(openTarget, { withFileTypes: true }).map((e) => {
           let size = 0, mtime = 0, isDir = e.isDirectory();
-          try { const st = fs.statSync(path.join(target, e.name)); size = st.size; mtime = st.mtimeMs; isDir = st.isDirectory(); }
+          try { const st = fs.statSync(path.join(openTarget, e.name)); size = st.size; mtime = st.mtimeMs; isDir = st.isDirectory(); }
           catch (_) {}
           return { name: e.name, isDir, size, mtime };
         });
@@ -736,21 +1031,29 @@ class CloudServer {
       const rel = u.searchParams.get('path') || '';
       const resolved = this._resolveUserPath(session.roots || [session.root], rel);
       const target = resolved && !resolved.isVirtualRoot ? resolved.target : null;
-      if (target === null || !fs.existsSync(target) || !fs.statSync(target).isFile()) {
+      if (target === null) {
         this._sendJson(res, 404, { error: 'File not found.' });
         return;
       }
-      const size = fs.statSync(target).size;
+      // TOCTOU fix (#4): open the re-resolved path, not the lexical
+      // one checked by _jail — a symlink swapped after the check
+      // must not redirect this read outside the root.
+      const openTarget = this._resolveAtOpen(resolved.root, target);
+      if (openTarget === null || !fs.existsSync(openTarget) || !fs.statSync(openTarget).isFile()) {
+        this._sendJson(res, 404, { error: 'File not found.' });
+        return;
+      }
+      const size = fs.statSync(openTarget).size;
       res.writeHead(200, {
         'Content-Type': 'application/octet-stream',
         'Content-Length': size,
-        'Content-Disposition': 'attachment; filename="' + path.basename(target).replace(/["\r\n]/g, '') + '"',
+        'Content-Disposition': 'attachment; filename="' + path.basename(openTarget).replace(/["\r\n]/g, '') + '"',
       });
-      this._audit(ip, session.user, 'download', rel || path.basename(target));
+      this._audit(ip, session.user, 'download', rel || path.basename(openTarget));
       // A read stream with no error listener throws as an uncaught
       // exception if the file vanishes mid-download — and that kills
       // the whole app (scheduler, tray and server included).
-      const rs = fs.createReadStream(target);
+      const rs = fs.createReadStream(openTarget);
       rs.on('error', () => { try { if (!res.headersSent) res.writeHead(410, { 'Content-Type': 'application/json' }); res.end(); } catch (_) {} });
       rs.pipe(res);
       return;
@@ -761,7 +1064,24 @@ class CloudServer {
       const rel = u.searchParams.get('path') || '';
       const resolved = this._resolveUserPath(session.roots || [session.root], rel);
       const dir = resolved && !resolved.isVirtualRoot ? resolved.target : null;
-      const fileName = String(req.headers['x-filename'] || '').split(/[\\/]/).pop();
+      // Obs8b #3: the upload NAME is a path too — an X-Filename of
+      // '%252e%252e%252fevil.txt' used to land as a literal file of
+      // that confusing name (headers are never URL-decoded, so
+      // _resolveUserPath never saw it). Decode it until stable with
+      // the same cap, then reject it when the decoded name still
+      // carries a separator or is '.' / '..' — a real client never
+      // sends a separator in a filename (it sends a basename), so
+      // this cannot break legit uploads, and a legit '%' name
+      // ('50%off.txt') survives because a throwing decode keeps
+      // the value. A decoded plain name is kept and saved as-is.
+      let fileName = String(req.headers['x-filename'] || '').split(/[\\/]/).pop();
+      if (fileName) {
+        fileName = this._decodeApiRel(fileName);
+        if (!fileName || fileName === '.' || fileName === '..' || fileName.indexOf('/') >= 0 || fileName.indexOf('\\') >= 0) {
+          this._sendJson(res, 400, { error: 'Bad upload destination.' });
+          return;
+        }
+      }
       if (dir === null || !fileName || !fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
         this._sendJson(res, 400, { error: 'Bad upload destination.' });
         return;
@@ -774,7 +1094,17 @@ class CloudServer {
       // a failed or aborted upload must never leave a truncated file
       // that looks complete, and two uploads to the same name must
       // never interleave into one file.
-      const tmp = dest + '.part-' + crypto.randomBytes(6).toString('hex');
+      // TOCTOU fix (#4): write the temp file inside the RESOLVED
+      // destination directory — a symlink in the path swapped
+      // after _jail must not redirect the temp file outside the
+      // root. The temp file keeps the same '<name>.part-<rand>'
+      // form as before, only under the resolved directory.
+      const openDir = this._resolveAtOpen(resolved.root, dir);
+      if (openDir === null || !fs.existsSync(openDir) || !fs.statSync(openDir).isDirectory()) {
+        this._sendJson(res, 400, { error: 'Bad upload destination.' });
+        return;
+      }
+      const tmp = path.join(openDir, fileName + '.part-' + crypto.randomBytes(6).toString('hex'));
       this._uploadsInFlight.add(dest);
       let received = 0;
       let tooBig = false;
@@ -796,7 +1126,21 @@ class CloudServer {
         return;
       }
       this._uploadsInFlight.delete(dest);
-      try { fs.renameSync(tmp, dest); }
+      // TOCTOU fix (#4): the upload streamed for a while (an await
+      // gap), during which a symlink in the path could have been
+      // swapped. Re-resolve the destination directory immediately
+      // before the rename and rename into the RESOLVED directory —
+      // a swapped-out parent refuses the upload instead of letting
+      // the file land outside the root. (On the old code the rename
+      // went through the lexical path, so a swap here failed the
+      // rename with a 500 and leaked the temp file.)
+      const finalDir = this._resolveAtOpen(resolved.root, dir);
+      if (finalDir === null) {
+        try { fs.unlinkSync(tmp); } catch (_) {}
+        this._sendJson(res, 400, { error: 'Bad upload destination.' });
+        return;
+      }
+      try { fs.renameSync(tmp, path.join(finalDir, fileName)); }
       catch (e) {
         try { fs.unlinkSync(tmp); } catch (_) {}
         this._sendJson(res, 500, { error: 'Could not save the uploaded file.' });
@@ -825,7 +1169,12 @@ class CloudServer {
         if (pathname === '/api/mkdir') {
           const r = resolve(body.path || '');
           if (r === null) throw new Error('Bad path.');
-          fs.mkdirSync(r.target, { recursive: true });
+          // TOCTOU fix (#5): mkdir under the re-resolved target —
+          // a symlink in the path swapped after _jail must not
+          // redirect the new folder outside the root.
+          const openTarget = this._resolveAtOpen(r.root, r.target);
+          if (openTarget === null) throw new Error('Bad path.');
+          fs.mkdirSync(openTarget, { recursive: true });
           this._audit(ip, session.user, 'mkdir', body.path || '');
           this._sendJson(res, 200, { ok: true });
           return;
@@ -844,8 +1193,15 @@ class CloudServer {
           if (!to) throw new Error('Bad path.');
           if (to.target === from.target || to.target.startsWith(from.target + path.sep)) throw new Error('Cannot copy a folder into itself.');
           if (fs.existsSync(to.target)) throw new Error('A file or folder with that name already exists.');
-          fs.mkdirSync(path.dirname(to.target), { recursive: true });
-          fs.cpSync(from.target, to.target, { recursive: true, force: false, errorOnExist: true });
+          // TOCTOU fix (#5): copy between re-resolved parents —
+          // the final names stay lexical, so a symlink source is
+          // copied as a link, never followed, and a swapped parent
+          // cannot redirect the copy outside the root.
+          const fromOpen = this._resolveParentAtOpen(from.root, from.target);
+          const toOpen = this._resolveParentAtOpen(to.root, to.target);
+          if (!fromOpen || !toOpen) throw new Error('Bad path.');
+          fs.mkdirSync(toOpen.dir, { recursive: true });
+          fs.cpSync(fromOpen.full, toOpen.full, { recursive: true, force: false, errorOnExist: true });
           this._audit(ip, session.user, 'copy', (body.from || '') + ' -> ' + (body.to || ''));
           this._sendJson(res, 200, { ok: true });
           return;
@@ -855,9 +1211,15 @@ class CloudServer {
           const r = resolve(body.path || '');
           if (r === null || !fs.existsSync(r.target)) throw new Error('Not found.');
           if (r.isRoot) throw new Error('Cannot delete the shared folder itself.');
-          const st = fs.statSync(r.target);
-          if (st.isDirectory()) fs.rmSync(r.target, { recursive: true, force: true });
-          else fs.unlinkSync(r.target);
+          // TOCTOU fix (#5): delete the re-resolved parent's
+          // lexical name — a swapped parent cannot redirect the
+          // delete outside the root, and a symlink itself is
+          // unlinked, never followed (lstat, not stat).
+          const open = this._resolveParentAtOpen(r.root, r.target);
+          if (open === null || !fs.existsSync(open.full)) throw new Error('Not found.');
+          const st = fs.lstatSync(open.full);
+          if (st.isDirectory()) fs.rmSync(open.full, { recursive: true, force: true });
+          else fs.unlinkSync(open.full);
           this._audit(ip, session.user, 'delete', body.path || '');
           this._sendJson(res, 200, { ok: true });
           return;
@@ -868,8 +1230,15 @@ class CloudServer {
         if (from.isRoot) throw new Error('Cannot move the shared folder itself.');
         const to = resolve(body.to || '');
         if (!to) throw new Error('Bad path.');
-        fs.mkdirSync(path.dirname(to.target), { recursive: true });
-        fs.renameSync(from.target, to.target);
+        // TOCTOU fix (#5): rename between re-resolved parents —
+        // the final names stay lexical, so moving a symlink moves
+        // the link, renaming onto a symlink replaces the link, and
+        // a swapped parent cannot redirect the move outside.
+        const fromOpen = this._resolveParentAtOpen(from.root, from.target);
+        const toOpen = this._resolveParentAtOpen(to.root, to.target);
+        if (!fromOpen || !toOpen) throw new Error('Bad path.');
+        fs.mkdirSync(toOpen.dir, { recursive: true });
+        fs.renameSync(fromOpen.full, toOpen.full);
         this._audit(ip, session.user, 'rename', (body.from || '') + ' -> ' + (body.to || ''));
         this._sendJson(res, 200, { ok: true });
         return;
@@ -939,10 +1308,12 @@ class CloudServer {
   // Basic auth for DAV. Returns { name, root, canWrite } or null
   // (the 401/429 response is already sent).
   async _davAuth(req, res, ip) {
-    if (this._lockInfo(ip)) {
-      this._sendJson(res, 429, { error: 'Too many failed logins. Try again later.' });
-      return null;
-    }
+    // The Basic credential is decoded FIRST (username only — the
+    // password is never logged) so the lockout audit below can name
+    // who was locked out, exactly like the 'dav login failed' audit
+    // further down. Decoding here changes nothing about the auth
+    // decision: verification still happens only after the lockout
+    // check, as before.
     const h = req.headers.authorization || '';
     const m = /^Basic\s+(\S+)$/.exec(h);
     let name = '', password = '';
@@ -952,6 +1323,19 @@ class CloudServer {
         const i = decoded.indexOf(':');
         if (i >= 0) { name = decoded.slice(0, i); password = decoded.slice(i + 1); }
       } catch (e) {}
+    }
+    // 2026-11-30: this 429 used to leave NO audit line, so lockout
+    // responses were invisible in the Full log — a player hitting a
+    // locked-out server reported every open as "file not found"
+    // with nothing in the log to explain it. Audit each 429 (client
+    // IP, user if one was presented, reason = lockout), the same
+    // fields as the other auth events. Lockout behaviour is
+    // unchanged: still 5 counted fails -> 10-minute lockout per
+    // socket IP, still 429 on further attempts.
+    if (this._lockInfo(ip, 'dav')) {
+      this._audit(ip, name || null, 'dav login locked out', `too many failed attempts (${MAX_LOGIN_FAILS})`);
+      this._sendJson(res, 429, { error: 'Too many failed logins. Try again later.' });
+      return null;
     }
     const users = this._serverCfg().users || [];
     const user = users.find((x) => x.name === name);
@@ -966,15 +1350,18 @@ class CloudServer {
       if (hit && hit.name === name && hit.passHash === user.passHash && hit.expiresAt > Date.now()) {
         // Sliding expiry: active playback keeps the entry alive.
         hit.expiresAt = Date.now() + DAV_AUTH_CACHE_TTL_MS;
-        this.loginFails.delete(ip);
+        this._clearLoginFails(ip, 'dav');
         const roots = this._userRoots(user);
         return { name: user.name, root: roots[0], roots, canWrite: !!user.canWrite };
       }
       if (hit) this._davAuthCache.delete(key);
     }
     let ok = false;
+    let legacy = false;
     if (user && name) {
-      ok = await verifyPassword(password, user.salt, user.passHash);
+      const r = await verifyPasswordDetailed(password, user.salt, user.passHash);
+      ok = r.ok;
+      legacy = r.legacy;
     } else {
       // Same scrypt cost as a real check, so the timing does not
       // reveal whether the user name exists.
@@ -991,12 +1378,15 @@ class CloudServer {
       // 5-wrong-passwords lockout itself is unchanged. The dummy
       // scrypt above still runs on this path, so timing reveals
       // nothing about whether the user exists.
-      if (m) this._noteLoginFail(ip);
+      if (m) this._noteLoginFail(ip, 'dav');
       this._audit(ip, name, 'dav login failed', '');
       res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="TechVision Cloud"', 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Wrong user name or password.' }));
       return null;
     }
+    // Legacy-N hash verified: re-hash at the current N and persist
+    // before caching, so the cached entry carries the new passHash.
+    if (legacy) this._migrateUserHash(user, password);
     // Remember this verified credential so repeat requests skip
     // scrypt. The key is a hash of the presented token, never the
     // password; the live passHash is re-checked on every hit.
@@ -1009,7 +1399,7 @@ class CloudServer {
       }
       this._davAuthCache.set(key, { name: user.name, passHash: user.passHash, expiresAt: Date.now() + DAV_AUTH_CACHE_TTL_MS });
     }
-    this.loginFails.delete(ip);
+    this._clearLoginFails(ip, 'dav');
     const roots = this._userRoots(user);
     return { name: user.name, root: roots[0], roots, canWrite: !!user.canWrite };
   }
@@ -1020,8 +1410,32 @@ class CloudServer {
     let rest = pathname === '/dav' ? '' : pathname.slice(4);
     if (rest.startsWith('/')) rest = rest.slice(1);
     if (!rest) return '';
-    try { return decodeURIComponent(rest); }
-    catch (e) { return null; }
+    // Decode until stable (at most 5 passes) BEFORE the jail /
+    // traversal check: a double-encoded traversal (%252e%252e%252f
+    // -> %2e%2e%2f -> ../) must be rejected by _jail instead of
+    // landing as a literal file named '%2e%2e%2f...'. A decode that
+    // throws stops the loop and keeps the last good value, so a
+    // legit '%' in a name (e.g. '50%off.txt', sent as 50%25off.txt)
+    // still works, and a name that decodes to no '%' at all is
+    // stable after one pass. Tradeoff: a name that decodes into a
+    // traversal within the cap is rejected even if it was meant
+    // literally — a doubly-encoded '../' and a literal '%2e%2e%2f'
+    // filename are indistinguishable, and rejecting is the safe
+    // choice. (Same for a literal '%20' inside a name: it decodes
+    // to a space.) A first decode that throws outright is still a
+    // malformed path (400), as before.
+    let cur = rest;
+    let decoded = false;
+    for (let i = 0; i < 5; i++) {
+      let next;
+      try { next = decodeURIComponent(cur); }
+      catch (e) { break; }
+      decoded = true;
+      if (next === cur) break;
+      cur = next;
+    }
+    if (!decoded) return null;
+    return cur;
   }
 
   // Destination header of a MOVE/COPY: an absolute URI. Returns the
@@ -1089,13 +1503,50 @@ class CloudServer {
     return lines.join('\n');
   }
 
+  // Parse a Range header into satisfiable byte ranges for a file of
+  // `size` bytes. Returns null when there is no usable Range header
+  // (absent, not a `bytes=` range, or a syntactically bad part) — the
+  // caller then serves the whole file, exactly as before. Returns
+  // { unsatisfiable: true } when the header parses but NO range is
+  // satisfiable — the caller answers 416, exactly as a single bad
+  // range did before. Otherwise returns { ranges: [{start,end}] }
+  // with unsatisfiable parts dropped and the rest clamped to the
+  // file, per RFC 7233 (overlapping ranges are allowed and returned
+  // as separate parts).
+  _parseByteRanges(header, size) {
+    if (!header) return null;
+    const m = /^bytes=(.+)$/.exec(String(header).trim());
+    if (!m) return null;
+    const ranges = [];
+    for (const rawPart of m[1].split(',')) {
+      const part = rawPart.trim();
+      const rm = /^(\d*)-(\d*)$/.exec(part);
+      if (!rm) return null;
+      let start, end;
+      if (rm[1] === '' && rm[2] !== '') {
+        const suffix = parseInt(rm[2], 10);
+        if (isNaN(suffix)) return null;
+        start = Math.max(0, size - suffix);
+        end = size - 1;
+      } else {
+        start = parseInt(rm[1] || '0', 10);
+        end = rm[2] !== '' ? Math.min(parseInt(rm[2], 10), size - 1) : size - 1;
+      }
+      if (isNaN(start) || isNaN(end)) return null;
+      if (start >= size || end < start) continue; // unsatisfiable part: drop it
+      ranges.push({ start, end });
+    }
+    if (!ranges.length) return { unsatisfiable: true };
+    return { ranges };
+  }
+
   async _handleDav(req, res, ip, pathname) {
     // OPTIONS needs no auth: the redirector sends it first, without
     // credentials, to discover the server.
     if (req.method === 'OPTIONS') {
       res.writeHead(200, {
         DAV: '1, 2',
-        Allow: 'OPTIONS, PROPFIND, GET, PUT, MKCOL, DELETE, MOVE, COPY, LOCK, UNLOCK',
+        Allow: 'OPTIONS, PROPFIND, GET, HEAD, PUT, MKCOL, DELETE, MOVE, COPY, LOCK, UNLOCK',
         'MS-Author-Via': 'DAV',
         'Content-Length': '0',
       });
@@ -1134,19 +1585,26 @@ class CloudServer {
         res.end(body);
         return;
       }
-      if (!fs.existsSync(target)) { this._sendJson(res, 404, { error: 'Not found.' }); return; }
+      // TOCTOU fix (obs8b #4): re-resolve at read time — a symlink
+      // in the path swapped after _jail must not make this listing
+      // read outside the root (names/metadata only, no write, but
+      // outside names still leak). The self entry, the readdir and
+      // every child stat below all use the RESOLVED directory,
+      // never the lexical one.
+      const openTarget = this._resolveAtOpen(resolved.root, target);
+      if (openTarget === null || !fs.existsSync(openTarget)) { this._sendJson(res, 404, { error: 'Not found.' }); return; }
       const depth = String(req.headers.depth || '1').toLowerCase();
       const deep = depth !== '0';
       let st;
-      try { st = fs.statSync(target); } catch (e) { this._sendJson(res, 404, { error: 'Not found.' }); return; }
+      try { st = fs.statSync(openTarget); } catch (e) { this._sendJson(res, 404, { error: 'Not found.' }); return; }
       const isDir = st.isDirectory();
       let xml = '<?xml version="1.0" encoding="utf-8" ?>\n<D:multistatus xmlns:D="DAV:">\n';
-      xml += this._davPropXml(target, rel, isDir) + '\n';
+      xml += this._davPropXml(openTarget, rel, isDir) + '\n';
       if (deep && isDir) {
         let names = [];
-        try { names = fs.readdirSync(target); } catch (e) { names = []; }
+        try { names = fs.readdirSync(openTarget); } catch (e) { names = []; }
         for (const name of names) {
-          const child = path.join(target, name);
+          const child = path.join(openTarget, name);
           let cisDir = false;
           try { cisDir = fs.statSync(child).isDirectory(); } catch (e) {}
           xml += this._davPropXml(child, (rel ? rel + '/' : '') + name, cisDir) + '\n';
@@ -1163,37 +1621,91 @@ class CloudServer {
     // to create, delete or move.
     if (resolved.isVirtualRoot) { this._sendJson(res, 404, { error: 'Not found.' }); return; }
 
-    if (req.method === 'GET') {
-      if (!fs.existsSync(target) || !fs.statSync(target).isFile()) { this._sendJson(res, 404, { error: 'File not found.' }); return; }
-      const stat = fs.statSync(target);
+    // GET and HEAD share the headers and the range logic; HEAD just
+    // never sends a body.
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      // TOCTOU fix (#4): open the re-resolved path, not the lexical
+      // one checked by _jail — a symlink swapped after the check
+      // must not redirect this read outside the root. Every stream
+      // below (whole file, single range, each multirange part) opens
+      // the resolved path.
+      const openTarget = this._resolveAtOpen(resolved.root, target);
+      if (openTarget === null || !fs.existsSync(openTarget) || !fs.statSync(openTarget).isFile()) { this._sendJson(res, 404, { error: 'File not found.' }); return; }
+      const stat = fs.statSync(openTarget);
       const size = stat.size;
-      const range = String(req.headers.range || '');
-      const rm = /^bytes=(\d*)-(\d*)$/.exec(range);
-      let start = 0, end = size - 1, partial = false;
-      if (rm) {
-        if (rm[1] === '' && rm[2] !== '') { start = Math.max(0, size - parseInt(rm[2], 10)); }
-        else {
-          start = parseInt(rm[1] || '0', 10);
-          if (rm[2] !== '') end = Math.min(parseInt(rm[2], 10), size - 1);
-        }
-        if (isNaN(start) || isNaN(end) || start < 0 || end < start || start >= size) {
-          res.writeHead(416, { 'Content-Range': 'bytes */' + size });
-          res.end();
-          return;
-        }
-        partial = true;
+      const mime = this._davMime(path.basename(openTarget));
+      const lastMod = new Date(stat.mtimeMs).toUTCString();
+      const isHead = req.method === 'HEAD';
+      const parsed = this._parseByteRanges(req.headers.range || '', size);
+      if (parsed && parsed.unsatisfiable) {
+        res.writeHead(416, { 'Content-Range': 'bytes */' + size });
+        res.end();
+        return;
       }
-      res.writeHead(partial ? 206 : 200, {
-        'Content-Type': this._davMime(path.basename(target)),
-        'Content-Length': end - start + 1,
+      if (!parsed) {
+        // No usable Range header: whole file, exactly as before.
+        res.writeHead(200, {
+          'Content-Type': mime,
+          'Content-Length': size,
+          'Accept-Ranges': 'bytes',
+          'Last-Modified': lastMod,
+        });
+        if (isHead || !size) { res.end(); return; }
+        const rs = fs.createReadStream(openTarget);
+        rs.on('error', () => { try { if (!res.headersSent) res.writeHead(410, { 'Content-Type': 'application/json' }); res.end(); } catch (_) {} });
+        rs.pipe(res);
+        return;
+      }
+      const ranges = parsed.ranges;
+      if (ranges.length === 1) {
+        // Single range: 206 with Content-Range, exactly as before.
+        const { start, end } = ranges[0];
+        res.writeHead(206, {
+          'Content-Type': mime,
+          'Content-Length': end - start + 1,
+          'Accept-Ranges': 'bytes',
+          'Last-Modified': lastMod,
+          'Content-Range': 'bytes ' + start + '-' + end + '/' + size,
+        });
+        if (isHead || !size) { res.end(); return; }
+        const rs = fs.createReadStream(openTarget, { start, end });
+        rs.on('error', () => { try { if (!res.headersSent) res.writeHead(410, { 'Content-Type': 'application/json' }); res.end(); } catch (_) {} });
+        rs.pipe(res);
+        return;
+      }
+      // Multiple ranges: 206 multipart/byteranges. Each part carries
+      // its own Content-Type and Content-Range; the body is streamed
+      // part by part so a big file is never buffered whole.
+      const boundary = 'TechVision-' + crypto.randomBytes(16).toString('hex');
+      const partHeaders = ranges.map(({ start, end }) =>
+        Buffer.from('--' + boundary + '\r\nContent-Type: ' + mime + '\r\nContent-Range: bytes ' + start + '-' + end + '/' + size + '\r\n\r\n', 'utf8'));
+      const closing = Buffer.from('--' + boundary + '--\r\n', 'utf8');
+      let total = closing.length;
+      for (let i = 0; i < ranges.length; i++) total += partHeaders[i].length + (ranges[i].end - ranges[i].start + 1) + 2; // +2: CRLF after each part
+      res.writeHead(206, {
+        'Content-Type': 'multipart/byteranges; boundary=' + boundary,
+        'Content-Length': total,
         'Accept-Ranges': 'bytes',
-        'Last-Modified': new Date(stat.mtimeMs).toUTCString(),
-        ...(partial ? { 'Content-Range': 'bytes ' + start + '-' + end + '/' + size } : {}),
+        'Last-Modified': lastMod,
       });
-      if (!size) { res.end(); return; }
-      const rs = fs.createReadStream(target, { start, end });
-      rs.on('error', () => { try { if (!res.headersSent) res.writeHead(410, { 'Content-Type': 'application/json' }); res.end(); } catch (_) {} });
-      rs.pipe(res);
+      if (isHead) { res.end(); return; }
+      try {
+        for (let i = 0; i < ranges.length; i++) {
+          res.write(partHeaders[i]);
+          await new Promise((resolve, reject) => {
+            const rs = fs.createReadStream(openTarget, { start: ranges[i].start, end: ranges[i].end });
+            rs.on('error', reject);
+            res.on('error', reject);
+            rs.on('end', resolve);
+            rs.pipe(res, { end: false });
+          });
+          res.write('\r\n');
+        }
+        res.write(closing);
+        res.end();
+      } catch (e) {
+        try { res.end(); } catch (_) {}
+      }
       return;
     }
 
@@ -1204,8 +1716,13 @@ class CloudServer {
       if (!fs.existsSync(parent) || !fs.statSync(parent).isDirectory()) { this._sendJson(res, 409, { error: 'Parent folder does not exist.' }); return; }
       const declared = parseInt(req.headers['content-length'] || '', 10);
       if (!isNaN(declared) && declared > this.maxUploadBytes) { this._sendJson(res, 413, { error: 'File is too large.' }); return; }
+      // TOCTOU fix (#4): write the temp file inside the RESOLVED
+      // parent directory — a symlink in the path swapped after
+      // _jail must not redirect the temp file outside the root.
+      const openParent = this._resolveAtOpen(resolved.root, parent);
+      if (openParent === null || !fs.existsSync(openParent) || !fs.statSync(openParent).isDirectory()) { this._sendJson(res, 409, { error: 'Parent folder does not exist.' }); return; }
       const existed = fs.existsSync(target);
-      const tmp = target + '.part-' + crypto.randomBytes(6).toString('hex');
+      const tmp = path.join(openParent, path.basename(target) + '.part-' + crypto.randomBytes(6).toString('hex'));
       let received = 0;
       let tooBig = false;
       const self = this;
@@ -1224,7 +1741,22 @@ class CloudServer {
         else if (!res.headersSent) { try { this._sendJson(res, 400, { error: 'Upload failed.' }); } catch (_) {} }
         return;
       }
-      try { fs.renameSync(tmp, target); }
+      // TOCTOU fix (#4): the PUT streamed for a while (an await
+      // gap), during which a symlink in the path could have been
+      // swapped. Re-resolve the parent immediately before the
+      // rename and rename into the RESOLVED parent — a swapped-out
+      // parent refuses the PUT instead of letting the file land
+      // outside the root. Only the parent is re-resolved: the final
+      // name itself stays lexical, so renaming onto an existing
+      // symlink still replaces the link (as before) rather than
+      // following it.
+      const finalParent = this._resolveAtOpen(resolved.root, parent);
+      if (finalParent === null) {
+        try { fs.unlinkSync(tmp); } catch (_) {}
+        this._sendJson(res, 409, { error: 'Parent folder does not exist.' });
+        return;
+      }
+      try { fs.renameSync(tmp, path.join(finalParent, path.basename(target))); }
       catch (e) {
         try { fs.unlinkSync(tmp); } catch (_) {}
         this._sendJson(res, 500, { error: 'Could not save the file.' });
@@ -1241,7 +1773,12 @@ class CloudServer {
       if (fs.existsSync(target)) { this._sendJson(res, 405, { error: 'A file or folder with that name already exists.' }); return; }
       const parent = path.dirname(target);
       if (!fs.existsSync(parent) || !fs.statSync(parent).isDirectory()) { this._sendJson(res, 409, { error: 'Parent folder does not exist.' }); return; }
-      try { fs.mkdirSync(target); } catch (e) { this._sendJson(res, 500, { error: 'Could not create the folder.' }); return; }
+      // TOCTOU fix (#5): create under the re-resolved target — a
+      // symlink in the path swapped after _jail must not redirect
+      // the new folder outside the root.
+      const openTarget = this._resolveAtOpen(resolved.root, target);
+      if (openTarget === null) { this._sendJson(res, 409, { error: 'Parent folder does not exist.' }); return; }
+      try { fs.mkdirSync(openTarget); } catch (e) { this._sendJson(res, 500, { error: 'Could not create the folder.' }); return; }
       this._audit(ip, user.name, 'dav mkdir', rel);
       this._sendJson(res, 201, { ok: true });
       return;
@@ -1251,10 +1788,16 @@ class CloudServer {
       if (isRoot) { this._sendJson(res, 403, { error: 'Cannot delete the shared folder itself.' }); return; }
       if (!fs.existsSync(target)) { this._sendJson(res, 404, { error: 'Not found.' }); return; }
       if (!this._davLockCheck(target, req)) { this._sendJson(res, 423, { error: 'File is locked.' }); return; }
+      // TOCTOU fix (#5): delete the re-resolved parent's lexical
+      // name — a swapped parent cannot redirect the delete outside
+      // the root, and a symlink itself is unlinked, never followed
+      // (lstat, not stat).
+      const open = this._resolveParentAtOpen(resolved.root, target);
+      if (open === null || !fs.existsSync(open.full)) { this._sendJson(res, 404, { error: 'Not found.' }); return; }
       try {
-        const st = fs.statSync(target);
-        if (st.isDirectory()) fs.rmSync(target, { recursive: true, force: true });
-        else fs.unlinkSync(target);
+        const st = fs.lstatSync(open.full);
+        if (st.isDirectory()) fs.rmSync(open.full, { recursive: true, force: true });
+        else fs.unlinkSync(open.full);
       } catch (e) { this._sendJson(res, 500, { error: 'Could not delete.' }); return; }
       this._audit(ip, user.name, 'dav delete', rel);
       res.writeHead(204);
@@ -1287,23 +1830,30 @@ class CloudServer {
         const dstIsDir = fs.statSync(dest).isDirectory();
         if (srcIsDir !== dstIsDir) { this._sendJson(res, 409, { error: 'Cannot replace a file with a folder (or the other way round).' }); return; }
       }
+      // TOCTOU fix (#5): move/copy between re-resolved parents —
+      // the final names stay lexical, so a symlink source is moved
+      // / copied as a link, never followed, and a swapped parent
+      // cannot redirect the operation outside the root.
+      const srcOpen = this._resolveParentAtOpen(resolved.root, target);
+      const dstOpen = this._resolveParentAtOpen(destResolved.root, dest);
+      if (!srcOpen || !dstOpen) { this._sendJson(res, 409, { error: 'Destination folder does not exist.' }); return; }
       try {
         if (destExists) {
-          const dst = fs.statSync(dest);
-          if (dst.isDirectory()) fs.rmSync(dest, { recursive: true, force: true });
-          else fs.unlinkSync(dest);
+          const dst = fs.lstatSync(dstOpen.full);
+          if (dst.isDirectory()) fs.rmSync(dstOpen.full, { recursive: true, force: true });
+          else fs.unlinkSync(dstOpen.full);
         }
         if (req.method === 'MOVE') {
-          try { fs.renameSync(target, dest); }
+          try { fs.renameSync(srcOpen.full, dstOpen.full); }
           catch (e) {
             if (e.code !== 'EXDEV') throw e;
-            fs.cpSync(target, dest, { recursive: true, force: false, errorOnExist: true });
-            const st = fs.statSync(target);
-            if (st.isDirectory()) fs.rmSync(target, { recursive: true, force: true });
-            else fs.unlinkSync(target);
+            fs.cpSync(srcOpen.full, dstOpen.full, { recursive: true, force: false, errorOnExist: true });
+            const st = fs.lstatSync(srcOpen.full);
+            if (st.isDirectory()) fs.rmSync(srcOpen.full, { recursive: true, force: true });
+            else fs.unlinkSync(srcOpen.full);
           }
         } else {
-          fs.cpSync(target, dest, { recursive: true, force: false, errorOnExist: true });
+          fs.cpSync(srcOpen.full, dstOpen.full, { recursive: true, force: false, errorOnExist: true });
         }
       } catch (e) {
         this._sendJson(res, 500, { error: 'Could not ' + (req.method === 'MOVE' ? 'move' : 'copy') + ' the file.' });
@@ -1369,4 +1919,4 @@ class CloudServer {
   }
 }
 
-module.exports = { CloudServer, defaultServerConfig, ensureCert, certSans, certCoversHost, certNeedsRegen, fingerprintOfCertPem, hashPassword, verifyPassword, lanIPs, detectPublicIP, MAX_UPLOAD_BYTES };
+module.exports = { CloudServer, defaultServerConfig, ensureCert, certSans, certCoversHost, certNeedsRegen, certIsCA, fingerprintOfCertPem, hashPassword, verifyPassword, verifyPasswordDetailed, lanIPs, detectPublicIP, MAX_UPLOAD_BYTES };

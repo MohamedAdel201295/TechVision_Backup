@@ -65,11 +65,6 @@
           <div id="restoreAdvanced" style="display:none; margin-top:10px;">
             <label class="check"><input type="checkbox" id="optOverwrite"> Overwrite existing files</label>
           </div>
-          <div class="note" style="margin-top:14px;">
-            <strong>Phase 2</strong><br>
-            Streaming restore with yauzl is implemented.<br>
-            VSS (Volume Shadow Copy) is NOT implemented. Locked files will be skipped during backup.
-          </div>
         </section>
       </div>
       <aside class="restore-side">
@@ -77,6 +72,7 @@
           <h3>Backup Information</h3>
           <div class="restore-empty" id="restoreInfoEmpty">No backup file selected yet.</div>
           <dl class="restore-info-list" id="restoreInfoList" style="display:none;"></dl>
+          <ul class="restore-file-list" id="restoreFileList" style="display:none;"></ul>
         </div>
         <div class="card">
           <h3>Restore Progress</h3>

@@ -90,6 +90,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
 const https = require('https');
+const net = require('net');
 const os = require('os');
 const path = require('path');
 
@@ -264,14 +265,136 @@ function withCidr(addr, fallbackPrefix) {
    verbatim "Key = value" lines for the [Interface] / [Peer] sections
    (e.g. AmneziaWG's Jc/Jmin/Jmax/S1/S2 fields, once the obfuscation
    method is chosen). One line per string, no CR/LF, must contain '=' —
-   anything else throws instead of writing a broken .conf. */
+   anything else throws instead of writing a broken .conf. A line
+   whose key restates a structural key the builders already write
+   (PrivateKey, PublicKey, Address, ListenPort, AllowedIPs, Endpoint,
+   PersistentKeepalive, DNS, PresharedKey, MTU) is rejected too: the
+   builders write those lines themselves, so a restated one would
+   land twice in the .conf and the second value would silently win
+   (or break the parse) — the value belongs in the normal field. */
+const STRUCTURAL_EXTRA_KEYS = new Set(['privatekey', 'publickey', 'address', 'listenport', 'allowedips', 'endpoint', 'persistentkeepalive', 'dns', 'presharedkey', 'mtu']);
 function extraLines(v) {
   if (v == null) return [];
   if (!Array.isArray(v)) throw new Error('Extra config lines must be an array of "Key = value" strings.');
   for (const l of v) {
     if (typeof l !== 'string' || /[\r\n]/.test(l) || l.indexOf('=') < 1 || !l.trim()) throw new Error('Invalid extra config line: "' + String(l).slice(0, 60) + '"');
+    const key = l.slice(0, l.indexOf('=')).trim().toLowerCase();
+    if (STRUCTURAL_EXTRA_KEYS.has(key)) throw new Error('Extra config line "' + l.trim().slice(0, 60) + '" restates ' + l.slice(0, l.indexOf('=')).trim() + ' — set it through the normal field instead of an extra line.');
   }
   return v.map((l) => l.trim());
+}
+
+/* ---------- AllowedIPs / CIDR validation (F1/F2 fix, 2026-11-30) ----------
+ * A .conf value is one line: anything with a newline in it can smuggle
+ * a whole extra [Peer] section into the file (the F1/F2 holes). So
+ * every AllowedIPs value written by a config builder goes through
+ * validateAllowedIPs() first, and every server Address through
+ * validateSingleCidr(). Both fail closed (throw) on anything that is
+ * not exactly a comma-separated list of CIDR entries. The same rule
+ * covers the other verbatim values (item 1, 2026-11-30): the client
+ * Address goes through validateSingleCidr() too, and ListenPort /
+ * PersistentKeepalive through validateListenPort() /
+ * validatePersistentKeepalive() — strict integers, no free text.
+ *
+ * One entry is an IPv4 or IPv6 address with an optional /prefix
+ * (bare IPv4 = /32, bare IPv6 = /128). The existing full-tunnel
+ * client config writes '0.0.0.0/0, ::/0', so IPv6 entries are
+ * accepted too — but only as strict CIDRs, never as free text.
+ * Allowed: digits, hex letters, '.' ':' '/' and ',' separators, plus
+ * one optional space after a comma. Anything else — newline, CR, tab,
+ * space inside an entry, '[', '=', ';', '%zone', a second '/', an
+ * empty entry, an out-of-range octet/prefix, a leading-zero octet —
+ * is rejected. net.isIP() is the address judge (it already rejects
+ * leading-zero IPv4 octets and out-of-range octets); the prefix is
+ * checked by hand because isIP knows nothing about '/'. */
+function isValidCidrEntry(entry) {
+  if (typeof entry !== 'string' || !entry) return false;
+  // Only the characters a CIDR can contain. This alone kills
+  // newlines, '[Peer]', 'Key = value', ';', '%eth0' zone ids and
+  // every other injection character before any parsing happens.
+  if (!/^[0-9A-Fa-f.:/]+$/.test(entry)) return false;
+  const slash = entry.indexOf('/');
+  if (slash !== entry.lastIndexOf('/')) return false;
+  const addr = slash < 0 ? entry : entry.slice(0, slash);
+  const prefix = slash < 0 ? null : entry.slice(slash + 1);
+  if (!addr) return false;
+  const family = net.isIP(addr);
+  if (family !== 4 && family !== 6) return false;
+  if (prefix === null) return true;
+  if (!/^\d{1,3}$/.test(prefix)) return false;
+  if (prefix.length > 1 && prefix[0] === '0') return false;
+  const n = parseInt(prefix, 10);
+  return family === 4 ? n >= 0 && n <= 32 : n >= 0 && n <= 128;
+}
+
+/* Strict AllowedIPs list: comma-separated CIDR entries, one optional
+ * space after each comma, nothing else. Returns the (outer-trimmed)
+ * value unchanged on success so legitimate configs stay
+ * byte-identical; throws a plain Error otherwise. */
+function validateAllowedIPs(value) {
+  if (typeof value !== 'string' || !value.trim()) throw new Error('AllowedIPs must be a comma-separated list of IP addresses or CIDR ranges, e.g. 10.0.0.0/24.');
+  if (/[\x00-\x1f\x7f]/.test(value)) throw new Error('AllowedIPs contains characters that are not allowed.');
+  const trimmed = value.trim();
+  const parts = trimmed.split(',');
+  for (let i = 0; i < parts.length; i++) {
+    let entry = parts[i];
+    // Exactly one optional space after the comma — a second space,
+    // or a space before the comma, leaves a space in the entry and
+    // fails isValidCidrEntry below.
+    if (i > 0 && entry.charAt(0) === ' ') entry = entry.slice(1);
+    if (!isValidCidrEntry(entry)) throw new Error('AllowedIPs contains an invalid address or CIDR range: "' + entry.slice(0, 60) + '".');
+  }
+  return trimmed;
+}
+
+/* One CIDR entry WITH a prefix (for the server Address line, which
+ * is a single address/prefix, never a list). Returns the entry
+ * unchanged on success; throws otherwise. */
+function validateSingleCidr(value) {
+  if (typeof value !== 'string' || !value.trim()) throw new Error('Address must be a single IPv4 address with a prefix, e.g. 10.0.0.1/24.');
+  const v = value.trim();
+  if (v.indexOf(',') >= 0 || v.indexOf('/') < 0 || !isValidCidrEntry(v)) throw new Error('Address must be a single IPv4 address with a prefix, e.g. 10.0.0.1/24.');
+  if (net.isIP(v.slice(0, v.indexOf('/'))) !== 4) throw new Error('Address must be a single IPv4 address with a prefix, e.g. 10.0.0.1/24.');
+  return v;
+}
+
+/* Strict integer for the one-number .conf values (item 1 fix,
+ * 2026-11-30): ListenPort and PersistentKeepalive were written
+ * verbatim, so a string with a newline could smuggle a whole extra
+ * [Peer] into the file — the same class as the F1/F2 holes. A
+ * number must be an integer in range; a string must be digits only
+ * (no trim — a space or newline is junk, not a number) and in
+ * range; everything else throws. Returns the value as a number, so
+ * a digit-string normalises to the same bytes a number writes.
+ * Long digit strings are rejected on length (after stripping
+ * leading zeros) before parseInt, so no huge value can round its
+ * way into range. */
+function validateStrictInt(value, min, max, label) {
+  let n;
+  if (typeof value === 'number') {
+    if (!Number.isInteger(value)) throw new Error(label + ' must be a whole number between ' + min + ' and ' + max + '.');
+    n = value;
+  } else if (typeof value === 'string') {
+    if (!/^\d+$/.test(value)) throw new Error(label + ' must be a whole number between ' + min + ' and ' + max + '.');
+    const digits = value.replace(/^0+/, '') || '0';
+    if (digits.length > String(max).length) throw new Error(label + ' must be a whole number between ' + min + ' and ' + max + '.');
+    n = parseInt(digits, 10);
+  } else {
+    throw new Error(label + ' must be a whole number between ' + min + ' and ' + max + '.');
+  }
+  if (n < min || n > max) throw new Error(label + ' must be a whole number between ' + min + ' and ' + max + '.');
+  return n;
+}
+
+/* ListenPort: 1–65535. */
+function validateListenPort(value) {
+  return validateStrictInt(value, 1, 65535, 'ListenPort');
+}
+
+/* PersistentKeepalive: 0–65535 (0 = disabled, the WireGuard
+ * default — it MUST be accepted, so this is NOT 1–65535). */
+function validatePersistentKeepalive(value) {
+  return validateStrictInt(value, 0, 65535, 'PersistentKeepalive');
 }
 
 function buildServerConf(opts) {
@@ -279,13 +402,16 @@ function buildServerConf(opts) {
   if (!isWgKey(o.privateKey)) throw new Error('Server private key is not a valid WireGuard key.');
   const extraIface = extraLines(o.extraInterfaceLines);
   const extraPeer = extraLines(o.extraPeerLines);
-  const lines = ['[Interface]', 'PrivateKey = ' + o.privateKey, 'Address = ' + (withCidr(o.address || SERVER_ADDRESS, '/24')), 'ListenPort = ' + (o.listenPort || LISTEN_PORT)];
+  const lines = ['[Interface]', 'PrivateKey = ' + o.privateKey, 'Address = ' + validateSingleCidr(withCidr(o.address || SERVER_ADDRESS, '/24')), 'ListenPort = ' + (o.listenPort == null ? LISTEN_PORT : validateListenPort(o.listenPort))];
   lines.push.apply(lines, extraIface);
   lines.push('');
   for (const p of o.peers || []) {
     if (!isWgKey(p.publicKey)) throw new Error('Peer public key is not a valid WireGuard key.');
-    const ips = p.allowedIPs || (p.tunnelIp ? tunnelIpOf(p.tunnelIp) + '/32' : null);
-    if (!ips) throw new Error('Peer "' + (p.name || p.publicKey.slice(0, 8)) + '" has no tunnel address.');
+    const ipsRaw = p.allowedIPs || (p.tunnelIp ? tunnelIpOf(p.tunnelIp) + '/32' : null);
+    if (!ipsRaw) throw new Error('Peer "' + (p.name || p.publicKey.slice(0, 8)) + '" has no tunnel address.');
+    // F2: a peer AllowedIPs with a newline could smuggle a second
+    // [Peer] into the file — validate before writing, same as F1.
+    const ips = validateAllowedIPs(ipsRaw);
     if (p.name) lines.push('# ' + String(p.name).replace(/[\r\n]/g, ' '));
     lines.push('[Peer]', 'PublicKey = ' + p.publicKey);
     // The peer's reachable address, when the operator typed one
@@ -314,13 +440,13 @@ function buildClientConf(opts) {
   const o = opts || {};
   if (!isWgKey(o.privateKey)) throw new Error('Client private key is not a valid WireGuard key.');
   if (!isWgKey(o.serverPublicKey)) throw new Error('Server public key is not a valid WireGuard key.');
-  if (!o.endpoint || typeof o.endpoint !== 'string' || !/^[A-Za-z0-9.-]+:\d{1,5}$/.test(o.endpoint.trim())) throw new Error('Endpoint must be host:port, e.g. 203.0.113.10:51820.');
+  if (!o.endpoint || typeof o.endpoint !== 'string' || !isValidEndpoint(o.endpoint)) throw new Error('Endpoint must be host:port, e.g. 203.0.113.10:51820.');
   const extraIface = extraLines(o.extraInterfaceLines);
   const extraPeer = extraLines(o.extraPeerLines);
   const lines = [
     '[Interface]',
     'PrivateKey = ' + o.privateKey,
-    'Address = ' + (withCidr(o.address || o.tunnelIp || '10.0.0.2/32', '/32')),
+    'Address = ' + validateSingleCidr(withCidr(o.address || o.tunnelIp || '10.0.0.2/32', '/32')),
   ];
   lines.push.apply(lines, extraIface);
   lines.push(
@@ -328,8 +454,8 @@ function buildClientConf(opts) {
     '[Peer]',
     'PublicKey = ' + o.serverPublicKey,
     'Endpoint = ' + o.endpoint.trim(),
-    'AllowedIPs = ' + (o.allowedIPs || TUNNEL_SUBNET),
-    'PersistentKeepalive = ' + (o.persistentKeepalive || DEFAULT_KEEPALIVE),
+    'AllowedIPs = ' + validateAllowedIPs(o.allowedIPs || TUNNEL_SUBNET),
+    'PersistentKeepalive = ' + (o.persistentKeepalive == null ? DEFAULT_KEEPALIVE : validatePersistentKeepalive(o.persistentKeepalive)),
   );
   lines.push.apply(lines, extraPeer);
   lines.push('');
@@ -546,6 +672,12 @@ async function uninstallTunnelService(name) {
 async function setPeer(iface, publicKey, allowedIPs, endpoint) {
   if (!isWgKey(publicKey)) return { success: false, error: 'Not a valid WireGuard public key.' };
   if (!allowedIPs || typeof allowedIPs !== 'string') return { success: false, error: 'No address for this peer.' };
+  // Defense in depth: validate before the value reaches the `wg`
+  // CLI — a garbage AllowedIPs must fail closed here with a clean
+  // validation error, never be passed to the CLI. Callers that
+  // cannot afford a throw (the NAT peer-route hooks) convert it
+  // back into a { success: false } result.
+  validateAllowedIPs(allowedIPs);
   const args = ['set', iface, 'peer', publicKey];
   if (endpoint) {
     if (!isValidEndpoint(endpoint)) return { success: false, error: 'Not a valid endpoint (host:port).' };
@@ -1050,7 +1182,8 @@ async function downloadAndInstallAmnezia(progress) {
 }
 
 module.exports = {
-  getStatus, genkey, pubkey, genkeypair, isWgKey,
+  getStatus, genkey, pubkey, genkeypair, isWgKey, validateAllowedIPs, validateSingleCidr,
+  validateListenPort, validatePersistentKeepalive,
   buildServerConf, buildClientConf, parseConf,
   parseWgShowDump, parseWgShowInterfaces,
   installTunnelService, uninstallTunnelService,
