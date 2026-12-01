@@ -3757,9 +3757,9 @@
   // tray, which locked the vault — showing it again asks for the
   // master password, the same unlock modal as at startup. The
   // "I forgot it" reset button stays hidden (showVaultUnlockModal
-  // hides it): the key is locked, not lost. "Skip for now" still
-  // works — the app keeps running with a locked vault, exactly
-  // like skipping the startup prompt.
+  // hides it): the key is locked, not lost. The modal cannot be
+  // dismissed without unlocking — the app stays locked until the
+  // correct master password is entered.
   async function showVaultModalOnTrayRestore() {
     if (!api || typeof api.vaultStatus !== 'function') return;
     try {
@@ -3780,8 +3780,9 @@
   /* ---------- Master Password as the ENTRY GATE (Problem 5) ----------
      Without the correct master password the program is BLANK: the
      gate overlay covers the main area, no jobs / history / settings /
-     Cloud / WireGuard / VPN state is loaded, and Skip leaves it that
-     way (nothing is deleted — a later correct password brings back
+     Cloud / WireGuard / VPN state is loaded, and the unlock modal
+     cannot be dismissed without unlocking — there is no Skip
+     (nothing is deleted — a later correct password brings back
      exactly what was there). The overlay sits BELOW the modals, so
      the unlock modal always appears on top of it. */
   var gateClosed = true; // true until main says the gate opened
@@ -3883,8 +3884,9 @@
   // Unlock on demand: when the vault is locked and an action needs a
   // secret, the unlock modal itself appears — the old toasts pointed
   // at "Settings → Security", where no Unlock button ever existed.
-  // The retry runs once, after a successful unlock; Skip clears it
-  // so a later unrelated unlock never re-runs a stale action.
+  // The retry runs once, after a successful unlock; the modal
+  // cannot be dismissed, so the pending retry is never cleared
+  // without running.
   var vaultUnlockPending = null;
   function showVaultUnlockModal(retry, text) {
     var modal = $('vaultModal'), back = $('vaultBackdrop');
@@ -5164,11 +5166,6 @@
         else { var ue = $('vaultUnlockError'); if (ue) { ue.textContent = (r && r.error) || 'Wrong master password.'; ue.classList.add('show'); } }
       } catch (e) { var ue2 = $('vaultUnlockError'); if (ue2) { ue2.textContent = 'Wrong master password.'; ue2.classList.add('show'); } }
     });
-    var vus = $('vaultUnlockSkip');
-    // Entry gate: Skip leaves the program BLANK (nothing loaded,
-    // nothing deleted) — the overlay stays until the correct master
-    // password is entered. A later unlock brings everything back.
-    if (vus) vus.addEventListener('click', function () { vaultUnlockPending = null; hideVaultModal(); gateClosed = true; blankUI(); showGateOverlay(); });
     var vrb = $('vaultResetBtn');
     if (vrb) vrb.addEventListener('click', function () { startVaultReset(); });
     var mkg = $('masterKeyGoBtn');

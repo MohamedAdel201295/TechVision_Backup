@@ -68,7 +68,7 @@ let vaultKey = null;
 //                 tell the renderer to load its views.
 //   closeGate() — on lock (tray hide / vault-lock): drop the
 //                 in-memory state and tell the renderer to blank.
-//                 Disk is untouched: Skip must never delete anything.
+//                 Disk is untouched: locking must never delete anything.
 let gateLoaded = false;
 let deferredServicesStarted = false;
 function isGateOpen() { return vaultKey !== null; }
@@ -1612,7 +1612,7 @@ function createMainWindow() {
   // The flag records that this hide locked the vault: a window
   // shown without it (first launch, a fresh window) shows the
   // startup prompt on its own and must not get a second modal.
-  // Skip when already locked (startup prompt skipped) or when no
+  // Skip when already locked (startup prompt showing) or when no
   // vault exists — there is nothing to lock, and no modal to show.
   mainWindow.on('hide', () => {
     if (isQuitting) return;
@@ -1664,7 +1664,8 @@ app.whenReady().then(() => {
   // Entry gate (Problem 5): NOTHING saved is loaded here. Jobs,
   // history, settings, Cloud, WireGuard and VPN state load only in
   // openGate(), after the master password verifies. The window opens
-  // blank with the unlock / create prompt; Skip leaves it blank.
+  // blank with the unlock / create prompt; it stays blank until the
+  // correct master password is entered.
   try { app.setAppUserModelId('com.techvision.backup'); } catch (e) {}
   applyAutoStart(); // Start with Windows, installed or portable
   createMainWindow();
