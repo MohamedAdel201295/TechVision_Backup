@@ -109,6 +109,63 @@ function contentDispositionFor(relPath) {
   return 'inline; filename="' + ascii + '"; filename*=UTF-8\'\'' + encoded;
 }
 
+// Exact SHA-256 fingerprint pinning for upstream DAV fetches
+// (2026-12-01) — same design as cloud-client.js. rejectUnauthorized:
+// false skips chain verification entirely (a self-signed leaf can
+// never verify as its own trust anchor under Electron's Node); the
+// peer cert is verified by exact fingerprint at the TLS handshake
+// (attachPinGuard, before any request bytes are sent) and again in
+// the response handler. checkServerIdentity stays on the shared
+// upstream agent — NOT per-request (a fresh function per request
+// breaks agent pooling) — and only skips the hostname check; it does
+// not verify the fingerprint. Cert-agnostic: leaf and CA certs both
+// pass when the fingerprint matches.
+function fingerprintOfPem(certPem) {
+  if (typeof certPem !== 'string') return null;
+  const b64 = certPem.replace(/-----[^-]+-----/g, '').replace(/\s+/g, '');
+  if (!b64) return null;
+  try { return crypto.createHash('sha256').update(Buffer.from(b64, 'base64')).digest('hex'); }
+  catch (e) { return null; }
+}
+
+function expectedFingerprint(creds) {
+  const fp = fingerprintOfPem(creds && creds.certPem);
+  return fp && /^[0-9a-f]{64}$/.test(fp) ? fp : null;
+}
+
+function peerFingerprintMatches(sock, expectedFp) {
+  if (!expectedFp || typeof expectedFp !== 'string') return false;
+  let cert = null;
+  try { cert = sock && sock.getPeerCertificate ? sock.getPeerCertificate(true) : null; } catch (e) { return false; }
+  if (!cert || !cert.raw) return false;
+  let fp;
+  try { fp = crypto.createHash('sha256').update(cert.raw).digest('hex'); } catch (e) { return false; }
+  return fp === expectedFp;
+}
+
+// Handshake-time pin guard: verify the peer fingerprint at
+// 'secureConnect', BEFORE Node flushes the buffered request.
+// (checkServerIdentity cannot do this job: with
+// rejectUnauthorized:false Node never calls it.) A reused keep-alive
+// socket already finished its handshake before we saw it, so it is
+// checked immediately instead.
+function attachPinGuard(req, expectedFp) {
+  const checkSocket = (sock) => {
+    if (peerFingerprintMatches(sock, expectedFp)) return;
+    try { req.destroy(new Error('Server certificate does not match the trusted one.')); } catch (e) {}
+    try { if (sock && sock.destroy) sock.destroy(); } catch (e) {}
+  };
+  const guard = (sock) => {
+    if (!sock) return;
+    if (sock.connecting === false) checkSocket(sock);
+    else if (typeof sock.once === 'function') sock.once('secureConnect', () => checkSocket(sock));
+  };
+  try {
+    if (req.socket) guard(req.socket);
+    else req.on('socket', guard);
+  } catch (e) {}
+}
+
 function createMediaProxy(resolveCredentials, opts) {
   opts = opts || {};
   const tokenTtlMs = opts.tokenTtlMs || DEFAULT_TOKEN_TTL_MS;
@@ -132,10 +189,12 @@ function createMediaProxy(resolveCredentials, opts) {
   // request — a fresh arrow function per request makes the agent
   // treat every request as a different pool (measured: 48 TLS
   // connections for 48 chunks) and reuse never happens. The check
-  // itself is unchanged (hostname verification off; the pinned
-  // cert in `ca` is the trust anchor, exactly as before) — only
-  // where the option sits moved. `ca` stays per-request because it
-  // varies per server record, and that does not break reuse.
+  // itself is unchanged (hostname verification off; the peer cert is
+  // verified by exact SHA-256 fingerprint instead — attachPinGuard
+  // at the handshake plus the response handler — exactly as in
+  // cloud-client.js) — only where the option sits moved.
+  // `rejectUnauthorized: false` stays per-request because the pin is
+  // per server record, and that does not break reuse.
   const upstreamAgent = new https.Agent({ keepAlive: true, maxSockets: 8, checkServerIdentity: () => undefined });
   const warmupHeadBytes = opts.warmupHeadBytes || DEFAULT_WARMUP_HEAD_BYTES;
   const warmupTailBytes = opts.warmupTailBytes || DEFAULT_WARMUP_TAIL_BYTES;
@@ -186,17 +245,25 @@ function createMediaProxy(resolveCredentials, opts) {
       let req;
       let done = false;
       const finish = (v) => { if (!done) { done = true; resolve(v); } };
+      const expectedFp = expectedFingerprint(creds);
       try {
         req = https.request({
           host: String(creds.host), port: parseInt(creds.port, 10),
           path: davPathFor(rec.relPath), method: 'GET',
-          ca: [creds.certPem],
+          // Fingerprint pinning (2026-12-01): no chain verification;
+          // the peer fingerprint is verified at the handshake
+          // (attachPinGuard) and again in the response handler below.
+          rejectUnauthorized: false,
           agent: upstreamAgent,
           headers: {
             Authorization: 'Basic ' + Buffer.from(String(creds.user) + ':' + String(creds.password)).toString('base64'),
             Range: range,
           },
         }, (res) => {
+          // Pin layer two: a response from an untrusted cert is
+          // dropped — the warm-up is best-effort, so this just
+          // leaves the token uncached (playback falls through).
+          if (!peerFingerprintMatches(res.socket, expectedFp)) { try { req.destroy(); } catch (e) {} return finish(null); }
           const chunks = [];
           let total = 0;
           let over = false;
@@ -210,6 +277,7 @@ function createMediaProxy(resolveCredentials, opts) {
           res.on('error', () => finish(null));
         });
       } catch (e) { return finish(null); }
+      attachPinGuard(req, expectedFp);
       req.setTimeout(UPSTREAM_TIMEOUT_MS, () => { try { req.destroy(new Error('upstream timeout')); } catch (e) {} });
       req.on('error', () => finish(null));
       req.end();
@@ -482,14 +550,22 @@ function createMediaProxy(resolveCredentials, opts) {
     // request on a PREMATURE close — destroying it after a normal
     // finish would kill the keep-alive socket and lose reuse.
     let upFinished = false;
+    const expectedFp = expectedFingerprint(creds);
     try {
       upReq = https.request({
         host: String(creds.host), port: parseInt(creds.port, 10),
         path: davPathFor(rec.relPath), method: 'GET',
-        ca: [creds.certPem],
+        // Fingerprint pinning (2026-12-01): no chain verification;
+        // the peer fingerprint is verified at the handshake
+        // (attachPinGuard) and again in the response handler below.
+        rejectUnauthorized: false,
         agent: upstreamAgent,
         headers,
       }, (upRes) => {
+        // Pin layer two: never serve bytes from an untrusted cert to
+        // the player — a 502, exactly like any other upstream
+        // failure, so no login dialog can pop in the player.
+        if (!peerFingerprintMatches(upRes.socket, expectedFp)) { try { upReq.destroy(); } catch (e) {} return send502(res); }
         // Never let an auth challenge reach the player: a 401 here
         // would pop a login dialog in some players.
         if (upRes.statusCode === 401 || upRes.statusCode === 429) {
@@ -550,6 +626,7 @@ function createMediaProxy(resolveCredentials, opts) {
         upRes.on('error', () => { try { res.destroy(); } catch (e) {} });
         upRes.pipe(res);
       });
+      attachPinGuard(upReq, expectedFp);
     } catch (e) { return send502(res); }
     upReq.setTimeout(UPSTREAM_TIMEOUT_MS, () => { try { upReq.destroy(new Error('upstream timeout')); } catch (e) {} });
     upReq.on('timeout', () => { try { upReq.destroy(new Error('upstream timeout')); } catch (e) {} });

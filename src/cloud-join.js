@@ -32,10 +32,11 @@
  *   the same public key twice.
  * - cloud-client.js does NOT export its internal doJson helper, so
  *   the client side here has a small pinned-HTTPS JSON helper
- *   (requestJson) that follows doJson's exact pattern (ca: [certPem],
- *   hostname check skipped, Bearer token, 15 s timeout, same TLS
- *   error wording). If doJson is ever exported, requestJson can be
- *   deleted and the calls below pointed at it.
+ *   (requestJson) that follows doJson's exact pattern (exact SHA-256
+ *   fingerprint pinning, hostname check skipped, Bearer token,
+ *   15 s timeout, same TLS error wording). If doJson is ever
+ *   exported, requestJson can be deleted and the calls below pointed
+ *   at it.
  *
  * Security, stated plainly:
  * - A join request carries ONLY the client's public key + device
@@ -78,6 +79,63 @@ const JOIN_REQUEST_TTL_MS = 60 * 60 * 1000; // 1 hour
 const MAX_DEVICE_NAME_LENGTH = 64;
 const API_TIMEOUT_MS = 15000;
 const REQUEST_ID_RE = /^[0-9a-f]{32}$/;
+
+// Exact SHA-256 fingerprint pinning (2026-12-01) — same design as
+// cloud-client.js, kept local (requestJson deliberately mirrors
+// doJson rather than importing it). rejectUnauthorized:false skips
+// chain verification entirely (a self-signed leaf can never verify
+// as its own trust anchor under Electron's Node); the peer cert is
+// verified by exact fingerprint at the TLS handshake (attachPinGuard,
+// before any request bytes are sent) and again in the response
+// handler. Hostname check stays off: access is by IP. Cert-agnostic:
+// leaf and CA certs both pass when the fingerprint matches.
+const CERT_MISMATCH_MESSAGE = 'The server certificate does not match the trusted one. If the server was reinstalled, remove it and add it again to trust the new certificate.';
+
+function fingerprintOfPem(certPem) {
+  if (typeof certPem !== 'string') return null;
+  const b64 = certPem.replace(/-----[^-]+-----/g, '').replace(/\s+/g, '');
+  if (!b64) return null;
+  try { return crypto.createHash('sha256').update(Buffer.from(b64, 'base64')).digest('hex'); }
+  catch (e) { return null; }
+}
+
+function expectedFingerprint(conn) {
+  const fp = fingerprintOfPem(conn && conn.certPem);
+  return fp && /^[0-9a-f]{64}$/.test(fp) ? fp : null;
+}
+
+function peerFingerprintMatches(sock, expectedFp) {
+  if (!expectedFp || typeof expectedFp !== 'string') return false;
+  let cert = null;
+  try { cert = sock && sock.getPeerCertificate ? sock.getPeerCertificate(true) : null; } catch (e) { return false; }
+  if (!cert || !cert.raw) return false;
+  let fp;
+  try { fp = crypto.createHash('sha256').update(cert.raw).digest('hex'); } catch (e) { return false; }
+  return fp === expectedFp;
+}
+
+// Handshake-time pin guard: verify the peer fingerprint at
+// 'secureConnect', BEFORE Node flushes the buffered request.
+// (checkServerIdentity cannot do this job: with
+// rejectUnauthorized:false Node never calls it.) A reused keep-alive
+// socket already finished its handshake before we saw it, so it is
+// checked immediately instead.
+function attachPinGuard(req, expectedFp) {
+  const checkSocket = (sock) => {
+    if (peerFingerprintMatches(sock, expectedFp)) return;
+    try { req.destroy(new Error(CERT_MISMATCH_MESSAGE)); } catch (e) {}
+    try { if (sock && sock.destroy) sock.destroy(); } catch (e) {}
+  };
+  const guard = (sock) => {
+    if (!sock) return;
+    if (sock.connecting === false) checkSocket(sock);
+    else if (typeof sock.once === 'function') sock.once('secureConnect', () => checkSocket(sock));
+  };
+  try {
+    if (req.socket) guard(req.socket);
+    else req.on('socket', guard);
+  } catch (e) {}
+}
 const TUNNEL_IP_RE = /^10\.0\.0\.(\d{1,3})$/;
 
 /* ---------- validation ---------- */
@@ -478,17 +536,28 @@ function requestJson(conn, method, apiPath, body) {
       const err = new Error(e && e.message ? e.message : 'Connection failed.');
       err.status = 0;
       if (e && (e.code === 'ECONNREFUSED' || e.code === 'ENOTFOUND' || e.code === 'ECONNRESET' || /socket hang up/i.test(err.message))) err.code = 'unreachable';
-      else if (e && (e.code === 'CERT_HAS_EXPIRED' || e.code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' || e.code === 'DEPTH_ZERO_SELF_SIGNED_CERT' || e.code === 'SELF_SIGNED_CERT_IN_CHAIN')) { err.code = 'cert'; err.message = 'The server certificate does not match the trusted one. If the server was reinstalled, remove it and add it again to trust the new certificate.'; }
+      else if (e && (e.code === 'CERT_HAS_EXPIRED' || e.code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' || e.code === 'DEPTH_ZERO_SELF_SIGNED_CERT' || e.code === 'SELF_SIGNED_CERT_IN_CHAIN' || /does not match the trusted one/i.test(err.message))) { err.code = 'cert'; err.message = CERT_MISMATCH_MESSAGE; }
       else if (e && /did not answer in time/i.test(err.message)) err.code = 'timeout';
       else err.code = 'server';
       reject(err);
     };
     let req;
+    const expectedFp = expectedFingerprint(conn);
     try {
       req = https.request({
         host: conn.host, port: conn.port, path: apiPath, method,
-        ca: [conn.certPem], checkServerIdentity: () => undefined, headers,
+        // Fingerprint pinning (2026-12-01): rejectUnauthorized:false
+        // skips chain verification (a self-signed leaf can never
+        // verify as its own trust anchor under Electron's Node);
+        // the peer fingerprint is verified at the handshake
+        // (attachPinGuard) and again in the response handler below.
+        rejectUnauthorized: false, checkServerIdentity: () => undefined, headers,
       }, (res) => {
+        // Pin layer two: never process a response from an untrusted cert.
+        if (!peerFingerprintMatches(res.socket, expectedFp)) {
+          try { req.destroy(new Error(CERT_MISMATCH_MESSAGE)); } catch (e) {}
+          return fail(new Error(CERT_MISMATCH_MESSAGE));
+        }
         const chunks = [];
         let size = 0;
         let tooBig = false;
@@ -511,6 +580,7 @@ function requestJson(conn, method, apiPath, body) {
         });
       });
     } catch (e) { return fail(e); }
+    attachPinGuard(req, expectedFp);
     req.setTimeout(API_TIMEOUT_MS, () => req.destroy(new Error('Server did not answer in time.')));
     req.on('error', fail);
     if (data) req.write(data);

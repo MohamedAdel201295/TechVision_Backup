@@ -110,6 +110,16 @@ function defaultServerConfig() {
   return { enabled: false, port: 8443, cert: null, users: [], accessMode: 'normal', ddnsHostname: '', tailscaleHostname: '' };
 }
 
+// Is this PEM a CA certificate (basicConstraints cA:true)? Node's
+// X509Certificate exposes it as .ca. (Do NOT use .keyUsage here:
+// in this Node build it returns the extKeyUsage OIDs instead.)
+// Unparseable input is treated as "not a CA" — a missing/broken
+// cert is already handled by the !cfg.cert check in certNeedsRegen.
+function certIsCA(certPem) {
+  try { return new crypto.X509Certificate(certPem).ca === true; }
+  catch (e) { return false; }
+}
+
 function certSans(certPem) {
   try {
     const x = new crypto.X509Certificate(certPem);
@@ -139,6 +149,12 @@ function certSans(certPem) {
 // re-trust for no reason.
 function certNeedsRegen(cfg, tunnelIp) {
   if (!cfg.cert || !cfg.cert.cert) return true;
+  // Leaf-only certs (fix #2, 2026-12-01): certs issued before this
+  // fix are CA certs (basicConstraints cA:true + keyCertSign).
+  // Regenerate exactly once: the replacement is a plain leaf, so
+  // this check no longer fires for it, and none of the checks
+  // below re-trigger on a leaf cert by themselves.
+  if (certIsCA(cfg.cert.cert)) return true;
   const sans = certSans(cfg.cert.cert);
   if (!sans.hasSans) return true;
   const ddns = String((cfg.ddnsHostname) || '').trim().toLowerCase();
@@ -222,12 +238,19 @@ function certExtensions(cfg, publicIp, tunnelIp) {
   // same hole the DDNS/Tailscale SANs above already close.
   addIp(String(tunnelIp || '').trim());
   if (publicIp) addIp(publicIp);
-  // Same basicConstraints/keyUsage as the old default extensions —
-  // only the subjectAltName list is new, so pinning behaviour does
-  // not change: the cert stays its own trust anchor.
+  // Plain leaf certificate (fix #2, 2026-12-01): basicConstraints
+  // cA:false and keyUsage for a TLS server only (digitalSignature
+  // + keyEncipherment — RSA key exchange and signatures), with
+  // extKeyUsage serverAuth. The old cert was a CA cert (cA:true +
+  // keyCertSign), which a leaf never needs: with the pinned cert
+  // as the sole trust anchor, a compromised server key could
+  // otherwise mint subordinate certs. RSA-2048/SHA-256 and the
+  // SAN list are unchanged, so fingerprint pinning behaviour is
+  // the same apart from the one re-trust when the cert regenerates.
   return [
-    { name: 'basicConstraints', cA: true },
-    { name: 'keyUsage', keyCertSign: true, digitalSignature: true, nonRepudiation: true, keyEncipherment: true, dataEncipherment: true },
+    { name: 'basicConstraints', cA: false },
+    { name: 'keyUsage', digitalSignature: true, keyEncipherment: true },
+    { name: 'extKeyUsage', serverAuth: true },
     { name: 'subjectAltName', altNames },
   ];
 }
@@ -765,6 +788,46 @@ class CloudServer {
     return target;
   }
 
+  // Re-resolve a jailed path immediately before opening it (TOCTOU
+  // fix, 2026-12-01). _jail checks the path, but a symlink in it
+  // could be swapped between the check and the open — by another
+  // request from an authenticated write user, or any other process
+  // on the machine — and the open would then follow the swapped
+  // link outside the root. This resolves the target (or, when it
+  // does not exist yet, its nearest existing ancestor) through any
+  // symlinks a second time, right at the open, and verifies the
+  // resolved path is still inside the real root. Callers open the
+  // RETURNED path, never the lexical one, so a swap after this
+  // call cannot redirect the open: the returned path no longer
+  // traverses the swappable link. The re-resolve and the open run
+  // in the same synchronous stretch (no await between them), so no
+  // other request can interleave there; and for the upload/PUT
+  // rename — which happens after a long await while the file
+  // streams — the destination is re-resolved AGAIN immediately
+  // before the rename. Returns the resolved absolute path, or
+  // null when it escapes.
+  _resolveAtOpen(root, target) {
+    let realRoot;
+    try { realRoot = fs.realpathSync(root); }
+    catch (e) { return null; }
+    const prefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
+    if (target !== realRoot && !target.startsWith(prefix)) return null;
+    let probe = target;
+    while (!fs.existsSync(probe)) {
+      const parent = path.dirname(probe);
+      if (parent === probe) break;
+      probe = parent;
+    }
+    let realProbe;
+    try { realProbe = fs.realpathSync(probe); }
+    catch (e) { return null; }
+    if (realProbe !== realRoot && !realProbe.startsWith(prefix)) return null;
+    const remainder = path.relative(probe, target);
+    const resolved = remainder ? path.join(realProbe, remainder) : realProbe;
+    if (resolved !== realRoot && !resolved.startsWith(prefix)) return null;
+    return resolved;
+  }
+
   async _handle(req, res) {
     const ip = this._clientIP(req);
     const u = new URL(req.url || '/', 'https://localhost');
@@ -912,21 +975,29 @@ class CloudServer {
       const rel = u.searchParams.get('path') || '';
       const resolved = this._resolveUserPath(session.roots || [session.root], rel);
       const target = resolved && !resolved.isVirtualRoot ? resolved.target : null;
-      if (target === null || !fs.existsSync(target) || !fs.statSync(target).isFile()) {
+      if (target === null) {
         this._sendJson(res, 404, { error: 'File not found.' });
         return;
       }
-      const size = fs.statSync(target).size;
+      // TOCTOU fix (#4): open the re-resolved path, not the lexical
+      // one checked by _jail — a symlink swapped after the check
+      // must not redirect this read outside the root.
+      const openTarget = this._resolveAtOpen(resolved.root, target);
+      if (openTarget === null || !fs.existsSync(openTarget) || !fs.statSync(openTarget).isFile()) {
+        this._sendJson(res, 404, { error: 'File not found.' });
+        return;
+      }
+      const size = fs.statSync(openTarget).size;
       res.writeHead(200, {
         'Content-Type': 'application/octet-stream',
         'Content-Length': size,
-        'Content-Disposition': 'attachment; filename="' + path.basename(target).replace(/["\r\n]/g, '') + '"',
+        'Content-Disposition': 'attachment; filename="' + path.basename(openTarget).replace(/["\r\n]/g, '') + '"',
       });
-      this._audit(ip, session.user, 'download', rel || path.basename(target));
+      this._audit(ip, session.user, 'download', rel || path.basename(openTarget));
       // A read stream with no error listener throws as an uncaught
       // exception if the file vanishes mid-download — and that kills
       // the whole app (scheduler, tray and server included).
-      const rs = fs.createReadStream(target);
+      const rs = fs.createReadStream(openTarget);
       rs.on('error', () => { try { if (!res.headersSent) res.writeHead(410, { 'Content-Type': 'application/json' }); res.end(); } catch (_) {} });
       rs.pipe(res);
       return;
@@ -950,7 +1021,17 @@ class CloudServer {
       // a failed or aborted upload must never leave a truncated file
       // that looks complete, and two uploads to the same name must
       // never interleave into one file.
-      const tmp = dest + '.part-' + crypto.randomBytes(6).toString('hex');
+      // TOCTOU fix (#4): write the temp file inside the RESOLVED
+      // destination directory — a symlink in the path swapped
+      // after _jail must not redirect the temp file outside the
+      // root. The temp file keeps the same '<name>.part-<rand>'
+      // form as before, only under the resolved directory.
+      const openDir = this._resolveAtOpen(resolved.root, dir);
+      if (openDir === null || !fs.existsSync(openDir) || !fs.statSync(openDir).isDirectory()) {
+        this._sendJson(res, 400, { error: 'Bad upload destination.' });
+        return;
+      }
+      const tmp = path.join(openDir, fileName + '.part-' + crypto.randomBytes(6).toString('hex'));
       this._uploadsInFlight.add(dest);
       let received = 0;
       let tooBig = false;
@@ -972,7 +1053,21 @@ class CloudServer {
         return;
       }
       this._uploadsInFlight.delete(dest);
-      try { fs.renameSync(tmp, dest); }
+      // TOCTOU fix (#4): the upload streamed for a while (an await
+      // gap), during which a symlink in the path could have been
+      // swapped. Re-resolve the destination directory immediately
+      // before the rename and rename into the RESOLVED directory —
+      // a swapped-out parent refuses the upload instead of letting
+      // the file land outside the root. (On the old code the rename
+      // went through the lexical path, so a swap here failed the
+      // rename with a 500 and leaked the temp file.)
+      const finalDir = this._resolveAtOpen(resolved.root, dir);
+      if (finalDir === null) {
+        try { fs.unlinkSync(tmp); } catch (_) {}
+        this._sendJson(res, 400, { error: 'Bad upload destination.' });
+        return;
+      }
+      try { fs.renameSync(tmp, path.join(finalDir, fileName)); }
       catch (e) {
         try { fs.unlinkSync(tmp); } catch (_) {}
         this._sendJson(res, 500, { error: 'Could not save the uploaded file.' });
@@ -1400,10 +1495,16 @@ class CloudServer {
     // GET and HEAD share the headers and the range logic; HEAD just
     // never sends a body.
     if (req.method === 'GET' || req.method === 'HEAD') {
-      if (!fs.existsSync(target) || !fs.statSync(target).isFile()) { this._sendJson(res, 404, { error: 'File not found.' }); return; }
-      const stat = fs.statSync(target);
+      // TOCTOU fix (#4): open the re-resolved path, not the lexical
+      // one checked by _jail — a symlink swapped after the check
+      // must not redirect this read outside the root. Every stream
+      // below (whole file, single range, each multirange part) opens
+      // the resolved path.
+      const openTarget = this._resolveAtOpen(resolved.root, target);
+      if (openTarget === null || !fs.existsSync(openTarget) || !fs.statSync(openTarget).isFile()) { this._sendJson(res, 404, { error: 'File not found.' }); return; }
+      const stat = fs.statSync(openTarget);
       const size = stat.size;
-      const mime = this._davMime(path.basename(target));
+      const mime = this._davMime(path.basename(openTarget));
       const lastMod = new Date(stat.mtimeMs).toUTCString();
       const isHead = req.method === 'HEAD';
       const parsed = this._parseByteRanges(req.headers.range || '', size);
@@ -1421,7 +1522,7 @@ class CloudServer {
           'Last-Modified': lastMod,
         });
         if (isHead || !size) { res.end(); return; }
-        const rs = fs.createReadStream(target);
+        const rs = fs.createReadStream(openTarget);
         rs.on('error', () => { try { if (!res.headersSent) res.writeHead(410, { 'Content-Type': 'application/json' }); res.end(); } catch (_) {} });
         rs.pipe(res);
         return;
@@ -1438,7 +1539,7 @@ class CloudServer {
           'Content-Range': 'bytes ' + start + '-' + end + '/' + size,
         });
         if (isHead || !size) { res.end(); return; }
-        const rs = fs.createReadStream(target, { start, end });
+        const rs = fs.createReadStream(openTarget, { start, end });
         rs.on('error', () => { try { if (!res.headersSent) res.writeHead(410, { 'Content-Type': 'application/json' }); res.end(); } catch (_) {} });
         rs.pipe(res);
         return;
@@ -1463,7 +1564,7 @@ class CloudServer {
         for (let i = 0; i < ranges.length; i++) {
           res.write(partHeaders[i]);
           await new Promise((resolve, reject) => {
-            const rs = fs.createReadStream(target, { start: ranges[i].start, end: ranges[i].end });
+            const rs = fs.createReadStream(openTarget, { start: ranges[i].start, end: ranges[i].end });
             rs.on('error', reject);
             res.on('error', reject);
             rs.on('end', resolve);
@@ -1486,8 +1587,13 @@ class CloudServer {
       if (!fs.existsSync(parent) || !fs.statSync(parent).isDirectory()) { this._sendJson(res, 409, { error: 'Parent folder does not exist.' }); return; }
       const declared = parseInt(req.headers['content-length'] || '', 10);
       if (!isNaN(declared) && declared > this.maxUploadBytes) { this._sendJson(res, 413, { error: 'File is too large.' }); return; }
+      // TOCTOU fix (#4): write the temp file inside the RESOLVED
+      // parent directory — a symlink in the path swapped after
+      // _jail must not redirect the temp file outside the root.
+      const openParent = this._resolveAtOpen(resolved.root, parent);
+      if (openParent === null || !fs.existsSync(openParent) || !fs.statSync(openParent).isDirectory()) { this._sendJson(res, 409, { error: 'Parent folder does not exist.' }); return; }
       const existed = fs.existsSync(target);
-      const tmp = target + '.part-' + crypto.randomBytes(6).toString('hex');
+      const tmp = path.join(openParent, path.basename(target) + '.part-' + crypto.randomBytes(6).toString('hex'));
       let received = 0;
       let tooBig = false;
       const self = this;
@@ -1506,7 +1612,22 @@ class CloudServer {
         else if (!res.headersSent) { try { this._sendJson(res, 400, { error: 'Upload failed.' }); } catch (_) {} }
         return;
       }
-      try { fs.renameSync(tmp, target); }
+      // TOCTOU fix (#4): the PUT streamed for a while (an await
+      // gap), during which a symlink in the path could have been
+      // swapped. Re-resolve the parent immediately before the
+      // rename and rename into the RESOLVED parent — a swapped-out
+      // parent refuses the PUT instead of letting the file land
+      // outside the root. Only the parent is re-resolved: the final
+      // name itself stays lexical, so renaming onto an existing
+      // symlink still replaces the link (as before) rather than
+      // following it.
+      const finalParent = this._resolveAtOpen(resolved.root, parent);
+      if (finalParent === null) {
+        try { fs.unlinkSync(tmp); } catch (_) {}
+        this._sendJson(res, 409, { error: 'Parent folder does not exist.' });
+        return;
+      }
+      try { fs.renameSync(tmp, path.join(finalParent, path.basename(target))); }
       catch (e) {
         try { fs.unlinkSync(tmp); } catch (_) {}
         this._sendJson(res, 500, { error: 'Could not save the file.' });
@@ -1651,4 +1772,4 @@ class CloudServer {
   }
 }
 
-module.exports = { CloudServer, defaultServerConfig, ensureCert, certSans, certCoversHost, certNeedsRegen, fingerprintOfCertPem, hashPassword, verifyPassword, verifyPasswordDetailed, lanIPs, detectPublicIP, MAX_UPLOAD_BYTES };
+module.exports = { CloudServer, defaultServerConfig, ensureCert, certSans, certCoversHost, certNeedsRegen, certIsCA, fingerprintOfCertPem, hashPassword, verifyPassword, verifyPasswordDetailed, lanIPs, detectPublicIP, MAX_UPLOAD_BYTES };

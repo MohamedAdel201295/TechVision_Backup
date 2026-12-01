@@ -93,6 +93,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const os = require('os');
 const zlib = require('zlib');
 const { pipeline } = require('stream/promises');
 const { Transform } = require('stream');
@@ -779,14 +780,26 @@ async function decryptEntryToFile(tvbPath, entry, password, tmpPath) {
   const key = info.key;
   const fd = fs.openSync(tvbPath, 'r');
   const ws = fs.createWriteStream(tmpPath);
+  let ok = false;
   try {
     await decryptEntryStream(fd, entry, key, ws);
+    ok = true;
   } catch (e) {
     if (e && e.code === 'TVB_AUTH_FAILED') throw authError('Wrong password or the backup file is damaged.');
     if (e && /unable to authenticate|Unsupported state/i.test(e.message)) throw authError('Wrong password or the backup file is damaged.');
     throw e;
   } finally {
     try { fs.closeSync(fd); } catch (e) {}
+    // A failed decrypt must never leave unauthenticated plaintext
+    // behind: the temp file holds decrypted bytes whose GCM tag
+    // never verified, so remove it on every failure path. On
+    // success the caller owns the file (rename or skip), so it is
+    // only removed when the decrypt did not complete. Callers also
+    // unlink on failure; the second attempt is a harmless no-op.
+    if (!ok) {
+      try { ws.destroy(); } catch (e) {}
+      try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch (e) {}
+    }
   }
 }
 
@@ -848,16 +861,30 @@ async function extractTvb(tvbPath, restoreDir, password, callbacks) {
         errors.push('Failed to create folder for ' + rel + ': ' + e.message);
         continue;
       }
-      const tmp = realDest + '.tvtmp-' + process.pid + '-' + (++extractCounter);
-      const ws = fs.createWriteStream(tmp);
+      let tmp = null;
+      let ws = null;
       attempted++;
       try {
+        tmp = realDest + '.tvtmp-' + process.pid + '-' + (++extractCounter);
+        ws = fs.createWriteStream(tmp);
         await decryptEntryStream(fd, entry, key, ws);
         let committed = true;
         if (commit) committed = commit(rel, tmp, realDest);
+        else {
+          // No committer was supplied, so nobody will rename this
+          // temp file: remove it here instead of leaving
+          // unauthenticated plaintext behind.
+          try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (e2) {}
+          committed = false;
+        }
         if (committed) onFile(rel, entry.size);
       } catch (e) {
-        try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (e2) {}
+        // Destroy the stream first so the file is not still open
+        // when it is unlinked (on Windows an open file cannot be
+        // removed); the decrypt pipeline has usually destroyed it
+        // already, in which case this is a no-op.
+        try { if (ws) ws.destroy(); } catch (e2) {}
+        try { if (tmp && fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (e2) {}
         if (e && e.code === 'TVB_AUTH_FAILED') {
           // Wrong password fails on the FIRST entry (every entry
           // would fail the same way); a later entry failing means
@@ -876,11 +903,67 @@ async function extractTvb(tvbPath, restoreDir, password, callbacks) {
   return { errors: errors };
 }
 
+/**
+ * Startup sweep for stale .tvtmp files (observation #3).
+ *
+ * Streaming TVB decrypt writes plaintext to `<dest>.tvtmp-<pid>-<n>`
+ * next to the destination file and only deletes it once the GCM tag
+ * verifies; a crash or power loss mid-restore can therefore leave a
+ * `.tvtmp-<pid>-<n>` file holding unauthenticated plaintext. The
+ * per-entry cleanup in extractTvb / decryptEntryToFile removes the
+ * temp file on every in-process failure path, but nothing can remove
+ * one left behind by a dead process — so this sweep deletes any
+ * leftover at startup. It is called from main.js at startup (NOT
+ * from tvb.js/restore.js themselves).
+ *
+ * No arguments: the creation sites put the temp file next to the
+ * destination file, so a leftover can sit in ANY restore folder and
+ * no fixed list of directories can enumerate them all. What this
+ * sweep can determine on its own is the one shared temp location —
+ * the OS temp dir (os.tmpdir()), where a restore destination can
+ * itself live — including its immediate subdirectories — and it
+ * sweeps exactly that, top level plus one level down. It never
+ * throws: every step is guarded and a failure to read or remove one
+ * entry is skipped, never fatal. Only regular files whose name
+ * contains '.tvtmp-' are removed; directories and symlinks are
+ * never followed or deleted.
+ */
+function sweepStaleTvtmpFiles() {
+  try {
+    let tmpDir = null;
+    try { tmpDir = os.tmpdir(); } catch (e) { return; }
+    if (!tmpDir) return;
+    let root = null;
+    try { root = fs.realpathSync(tmpDir); } catch (e) { return; }
+    const sweepDir = function (dir, depth) {
+      let names = null;
+      try { names = fs.readdirSync(dir); } catch (e) { return; }
+      for (const name of names) {
+        if (typeof name !== 'string') continue;
+        const full = path.join(dir, name);
+        let st = null;
+        try { st = fs.lstatSync(full); } catch (e) { continue; }
+        if (st.isDirectory()) {
+          // A restore destination can be a folder inside the temp
+          // dir — descend one level, no deeper.
+          if (depth === 0) sweepDir(full, 1);
+          continue;
+        }
+        if (!st.isFile()) continue;
+        if (name.indexOf('.tvtmp-') < 0) continue;
+        try { fs.unlinkSync(full); } catch (e) {}
+      }
+    };
+    sweepDir(root, 0);
+  } catch (e) {}
+}
+
 module.exports = {
   TvbWriter,
   inspectTvb,
   extractTvb,
   decryptEntryToFile,
+  sweepStaleTvtmpFiles,
   deriveTvbKey,
   TVB_MAGIC,
   TVB_TRAILER_MAGIC,

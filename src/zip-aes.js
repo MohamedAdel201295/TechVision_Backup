@@ -468,6 +468,11 @@ async function decryptEntryToFile(zipPath, entry, password, tmpPath) {
     throw new Error('Unsupported compression method ' + realMethod + ' in ' + entry.name);
   }
   const fd = fs.openSync(zipPath, 'r');
+  // Guard for the temp file: `ok` is set only once the HMAC and CRC
+  // have both verified; the finally below destroys the write stream
+  // and removes the temp file on every other exit path.
+  let ws = null;
+  let ok = false;
   try {
     const fileSize = fs.fstatSync(fd).size;
     // Local header: skip name + extra to reach the encrypted blob.
@@ -496,7 +501,7 @@ async function decryptEntryToFile(zipPath, entry, password, tmpPath) {
     const cipherStart = dataStart + saltLen + 2;
     const cipherEnd = dataStart + entry.compressedSize - 10; // exclusive
     const decrypt = createAesCtrDecryptStream(aesKey, (chunk) => hmac.update(chunk));
-    const ws = fs.createWriteStream(tmpPath);
+    ws = fs.createWriteStream(tmpPath);
     let crc = 0;
     let bytes = 0;
     const plainHash = crypto.createHash('sha256');
@@ -539,8 +544,22 @@ async function decryptEntryToFile(zipPath, entry, password, tmpPath) {
       try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch (e) {}
       throw new Error('Backup is corrupt (CRC mismatch for ' + entry.name + ').');
     }
+    ok = true;
     return { bytes: bytes, sha256: plainHash.digest('hex') };
   } finally {
+    // A failed decrypt must never leave the temp file behind: the
+    // per-check unlinks above cover the known failure points, but
+    // any other throw after the write stream was created (a stream
+    // setup failure, an error while hashing) would otherwise leak
+    // the file — it can hold decrypted plaintext. Destroy the
+    // stream first so the file is not still open when it is
+    // unlinked (on Windows an open file cannot be removed). On
+    // success `ok` is set and this is a no-op; the caller owns the
+    // file from here.
+    if (!ok) {
+      try { if (ws) ws.destroy(); } catch (e) {}
+      try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch (e) {}
+    }
     fs.closeSync(fd);
   }
 }
@@ -623,6 +642,10 @@ async function extractEncrypted(zipPath, destDir, password, onFile, options) {
       settled(entry.name);
       continue;
     }
+    // The temp file for this entry, hoisted so the catch below can
+    // remove it on every failure path (a failed rename used to leak
+    // it — decrypted plaintext — next to the destination).
+    let tmpDest = null;
     try {
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       const realParent = fs.realpathSync(path.dirname(dest));
@@ -636,7 +659,7 @@ async function extractEncrypted(zipPath, destDir, password, onFile, options) {
       // good file already at the destination (the old code wrote
       // straight to it and deleted it on mismatch). The decrypt
       // streams straight into the temp file — no whole-entry buffer.
-      const tmpDest = realDest + '.tvtmp-' + process.pid + '-' + (++tmpCounter);
+      tmpDest = realDest + '.tvtmp-' + process.pid + '-' + (++tmpCounter);
       const out = await decryptEntryToFile(zipPath, entry, password, tmpDest);
       // Verify the write: stream-hash the temp file and compare with
       // the hash of the plaintext the decrypt stream produced
@@ -668,12 +691,25 @@ async function extractEncrypted(zipPath, destDir, password, onFile, options) {
         settled(entry.name);
         continue;
       }
-      fs.renameSync(tmpDest, realDest);
+      // A failed rename must not leave the temp file behind: remove
+      // it and report the error. (A directory at the destination
+      // path, a locked file, or a permission failure all land here.)
+      try { fs.renameSync(tmpDest, realDest); } catch (e) {
+        try { if (fs.existsSync(tmpDest)) fs.unlinkSync(tmpDest); } catch (e2) {}
+        throw e;
+      }
       if (chainWritten) chainWritten.add(path.resolve(realDest));
       files++; bytes += out.bytes;
       if (typeof onFile === 'function') onFile(entry.name, out.bytes);
       settled(entry.name);
     } catch (e) {
+      // Safety net for any other failure after the temp file was
+      // created (decrypt, hash, rename): the temp file holds
+      // decrypted plaintext and must never survive the entry. On
+      // the success path the rename already moved it, and on the
+      // handled paths it was already removed, so this is a no-op
+      // there; on a wrong password it was never created.
+      try { if (tmpDest && fs.existsSync(tmpDest)) fs.unlinkSync(tmpDest); } catch (e2) {}
       errors.push(entry.name + ': ' + e.message);
       settled(entry.name);
       if (e.message.indexOf('Wrong password') === 0) throw e; // one wrong password fails the whole restore

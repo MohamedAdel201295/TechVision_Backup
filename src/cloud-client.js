@@ -5,7 +5,12 @@
  * (probe) reads the presented certificate and returns its SHA-256
  * fingerprint + PEM; the user trusts that fingerprint once, and every
  * later call verifies the server against that exact certificate
- * (ca: [certPem], hostname check skipped — access is by IP).
+ * (exact SHA-256 fingerprint pinning — NOT chain verification:
+ * rejectUnauthorized:false skips the chain check, which a
+ * self-signed leaf can never pass as its own trust anchor under
+ * Electron's Node; the peer fingerprint is checked at the TLS
+ * handshake, before any request bytes are sent, and again in the
+ * response handler. Hostname check skipped — access is by IP).
  * No request carrying a password or token is ever sent before the
  * certificate has been verified by the TLS layer.
  */
@@ -22,6 +27,65 @@ const MAX_JSON_RESPONSE_BYTES = 10 * 1024 * 1024;
 
 function fingerprintOfDer(derBuffer) {
   return crypto.createHash('sha256').update(derBuffer).digest('hex');
+}
+
+// SHA-256 fingerprint of a PEM certificate (same logic as
+// fingerprintOfCertPem in cloud-server.js; kept local — the client
+// must not import the server module). Null when unparseable: callers
+// fail closed on null, never on a guessed fingerprint.
+function fingerprintOfPem(certPem) {
+  if (typeof certPem !== 'string') return null;
+  const b64 = certPem.replace(/-----[^-]+-----/g, '').replace(/\s+/g, '');
+  if (!b64) return null;
+  try { return crypto.createHash('sha256').update(Buffer.from(b64, 'base64')).digest('hex'); }
+  catch (e) { return null; }
+}
+
+// The expected fingerprint for a connection, or null when the stored
+// PEM is missing/broken. Null means "trust nothing": every check
+// below fails closed.
+function expectedFingerprint(conn) {
+  const fp = fingerprintOfPem(conn && conn.certPem);
+  return fp && /^[0-9a-f]{64}$/.test(fp) ? fp : null;
+}
+
+const CERT_MISMATCH_MESSAGE = 'The server certificate does not match the trusted one. If the server was reinstalled, remove it and add it again to trust the new certificate.';
+
+// Exact fingerprint check of the peer certificate on a socket:
+// SHA-256 hex of cert.raw, full-length equality, no prefix/partial
+// match. False on a missing cert, a missing raw, or any mismatch.
+function peerFingerprintMatches(sock, expectedFp) {
+  if (!expectedFp || typeof expectedFp !== 'string') return false;
+  let cert = null;
+  try { cert = sock && sock.getPeerCertificate ? sock.getPeerCertificate(true) : null; } catch (e) { return false; }
+  if (!cert || !cert.raw) return false;
+  let fp;
+  try { fp = crypto.createHash('sha256').update(cert.raw).digest('hex'); } catch (e) { return false; }
+  return fp === expectedFp;
+}
+
+// Handshake-time pin guard: verify the peer fingerprint at
+// 'secureConnect', BEFORE Node flushes the buffered request (headers
+// + body) — proven under Electron Node v24.22.3: on mismatch the
+// server sees zero requests and zero bytes. (checkServerIdentity
+// cannot do this job: with rejectUnauthorized:false Node never calls
+// it.) A reused keep-alive socket already finished its handshake
+// before we saw it, so it is checked immediately instead.
+function attachPinGuard(req, expectedFp) {
+  const checkSocket = (sock) => {
+    if (peerFingerprintMatches(sock, expectedFp)) return;
+    try { req.destroy(new Error(CERT_MISMATCH_MESSAGE)); } catch (e) {}
+    try { if (sock && sock.destroy) sock.destroy(); } catch (e) {}
+  };
+  const guard = (sock) => {
+    if (!sock) return;
+    if (sock.connecting === false) checkSocket(sock);
+    else if (typeof sock.once === 'function') sock.once('secureConnect', () => checkSocket(sock));
+  };
+  try {
+    if (req.socket) guard(req.socket);
+    else req.on('socket', guard);
+  } catch (e) {}
 }
 
 function derToPem(derBuffer) {
@@ -53,10 +117,17 @@ function probeServer(host, port) {
 function pinnedOptions(conn, method, apiPath, extraHeaders) {
   return {
     host: conn.host, port: conn.port, path: apiPath, method,
-    ca: [conn.certPem],
-    // Access is by IP while the cert is for a hostname: skip the
-    // hostname check, keep the chain check (the pinned cert itself is
-    // the only trusted CA, so no other certificate can pass).
+    // Fingerprint pinning (2026-12-01): rejectUnauthorized:false
+    // skips chain verification entirely — a self-signed leaf can
+    // never verify as its own trust anchor under Electron's Node
+    // (UNABLE_TO_VERIFY_LEAF_SIGNATURE), while a CA cert could,
+    // so chain verification cannot be the check. The peer cert is
+    // verified by exact SHA-256 fingerprint instead: attachPinGuard
+    // at the handshake (before any request bytes are sent) and
+    // again in the response handler. Access is by IP, so the
+    // hostname check stays off. Works for leaf and CA certs alike:
+    // the check is cert-agnostic, only the fingerprint matters.
+    rejectUnauthorized: false,
     checkServerIdentity: () => undefined,
     headers: Object.assign({}, extraHeaders || {}),
   };
@@ -68,7 +139,14 @@ function doJson(conn, method, apiPath, body) {
     const headers = { 'Content-Type': 'application/json' };
     if (conn.token) headers.Authorization = 'Bearer ' + conn.token;
     if (data) headers['Content-Length'] = Buffer.byteLength(data);
+    const expectedFp = expectedFingerprint(conn);
     const req = https.request(pinnedOptions(conn, method, apiPath, headers), (res) => {
+      // Second pin layer (the first is attachPinGuard at the
+      // handshake): never process a response from an untrusted cert.
+      if (!peerFingerprintMatches(res.socket, expectedFp)) {
+        try { req.destroy(new Error(CERT_MISMATCH_MESSAGE)); } catch (e) {}
+        return reject(new Error(CERT_MISMATCH_MESSAGE));
+      }
       const chunks = [];
       let size = 0;
       let tooBig = false;
@@ -85,6 +163,7 @@ function doJson(conn, method, apiPath, body) {
         resolve(obj);
       });
     });
+    attachPinGuard(req, expectedFp);
     req.setTimeout(API_TIMEOUT_MS, () => req.destroy(new Error('Server did not answer in time.')));
     req.on('error', (e) => reject(new Error(mapTlsError(e))));
     if (data) req.write(data);
@@ -159,7 +238,12 @@ function download(conn, relPath, destPath, onProgress) {
     };
     const headers = {};
     if (conn.token) headers.Authorization = 'Bearer ' + conn.token;
+    const expectedFp = expectedFingerprint(conn);
     const req = https.request(pinnedOptions(conn, 'GET', '/api/download?path=' + encodeURIComponent(relPath), headers), (res) => {
+      // Pin layer two (layer one is attachPinGuard at the handshake):
+      // never write a file from an untrusted cert. fail() destroys
+      // the request/stream and unlinks the partial file.
+      if (!peerFingerprintMatches(res.socket, expectedFp)) return fail(new Error(CERT_MISMATCH_MESSAGE));
       if (res.statusCode >= 400) {
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
@@ -192,6 +276,7 @@ function download(conn, relPath, destPath, onProgress) {
       ws.on('error', (e) => fail(e));
       res.on('error', (e) => fail(e));
     });
+    attachPinGuard(req, expectedFp);
     req.on('error', (e) => fail(new Error(mapTlsError(e))));
     req.end();
   });
@@ -216,6 +301,7 @@ function upload(conn, localPath, remoteDir, onProgress, asName) {
     const fileName = String(asName || '').split(/[\\/]/).pop() || path.basename(localPath);
     const headers = { 'X-Filename': fileName };
     if (conn.token) headers.Authorization = 'Bearer ' + conn.token;
+    const expectedFp = expectedFingerprint(conn);
     let stallTimer = null;
     const armStall = () => {
       if (stallTimer) clearTimeout(stallTimer);
@@ -223,6 +309,9 @@ function upload(conn, localPath, remoteDir, onProgress, asName) {
       if (stallTimer.unref) stallTimer.unref();
     };
     const req = https.request(pinnedOptions(conn, 'POST', '/api/upload?path=' + encodeURIComponent(remoteDir || ''), headers), (res) => {
+      // Pin layer two (layer one is attachPinGuard at the handshake):
+      // never accept an upload answer from an untrusted cert.
+      if (!peerFingerprintMatches(res.socket, expectedFp)) return fail(new Error(CERT_MISMATCH_MESSAGE));
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
       res.on('end', () => {
@@ -239,6 +328,7 @@ function upload(conn, localPath, remoteDir, onProgress, asName) {
       });
     });
     req.on('error', (e) => fail(new Error(mapTlsError(e))));
+    attachPinGuard(req, expectedFp);
     let sent = 0;
     const rs = fs.createReadStream(localPath);
     armStall();
@@ -317,4 +407,4 @@ function parseClipboardFiles(buf) {
   return text.split('\0').map((s) => s.trim()).filter((s) => s && (/^[A-Za-z]:[\\/]/.test(s) || s.startsWith('\\\\')));
 }
 
-module.exports = { probeServer, login, logout, info, list, mkdir, remove, rename, copy, download, upload, uploadPaths, parseClipboardFiles, fingerprintOfDer, derToPem };
+module.exports = { probeServer, login, logout, info, list, mkdir, remove, rename, copy, download, upload, uploadPaths, parseClipboardFiles, fingerprintOfDer, derToPem, fingerprintOfPem, CERT_MISMATCH_MESSAGE };

@@ -23,6 +23,7 @@ const vpn = require('./vpn.js');
 const wireguard = require('./wireguard.js');
 const natGateway = require('./nat-gateway.js');
 const wgControl = require('./wg-control.js');
+const tvb = require('./tvb.js');
 // How long a due scheduled job waits for a missing removable drive
 // before it is recorded as failed (and emailed about): 2 hours.
 const DRIVE_WAIT_MS = 2 * 60 * 60 * 1000;
@@ -194,9 +195,13 @@ function readSettingsFile() {
 
 // Tailscale credentials for the vpn.* API calls: the renderer only
 // ever sends the non-secret client id (secrets no longer reach it).
-// Fill the secrets in here, from the vault when unlocked, else from
-// the legacy plaintext fields until migration runs. The renderer
-// value wins when it actually carries a secret (it never should).
+// Secrets come from the vault when unlocked. There is NO plaintext
+// fallback: a legacy plaintext token/secret still sitting in
+// settings.json is moved into the vault by vault.migrateLegacySecrets
+// (afterVaultUnlocked, at every unlock) and deleted from the file, so
+// a token that is only in settings.json must never be used. The
+// renderer value wins when it actually carries a secret (it never
+// should).
 function resolveVpnAuth(auth) {
   const a = (auth && typeof auth === 'object') ? Object.assign({}, auth) : {};
   const settings = readSettingsFile();
@@ -207,8 +212,7 @@ function resolveVpnAuth(auth) {
       if (!a.clientSecret) a.clientSecret = vault.getSecret(app.getPath('userData'), vaultKey, 'tailscale-oauth-secret') || a.clientSecret;
     }
   } catch (e) {}
-  if (!a.apiToken && legacy.apiToken) a.apiToken = legacy.apiToken;
-  if (!a.clientSecret && legacy.oauthClientSecret) a.clientSecret = legacy.oauthClientSecret;
+  // oauthClientId is not a secret, so reading it from settings is fine.
   if (!a.clientId && legacy.oauthClientId) a.clientId = legacy.oauthClientId;
   return a;
 }
@@ -1583,6 +1587,13 @@ function createMainWindow() {
 // App lifecycle
 app.whenReady().then(() => {
   migrateLegacyUserData(); // Bring old settings/jobs into the pinned folder
+  // #3 startup sweep: delete stale .tvtmp files left behind by a
+  // crashed/interrupted restore. The sweep lives in tvb.js and runs
+  // once, here, before any service starts. Guarded: a sweep failure
+  // can never block startup.
+  try {
+    if (tvb && typeof tvb.sweepStaleTvtmpFiles === 'function') tvb.sweepStaleTvtmpFiles();
+  } catch (e) {}
   // Master-password model (2026-11-27): NO auto-unlock at startup.
   // The renderer asks for the master password on every launch. Any
   // remember-me blob left over from the old build is deleted here
@@ -2307,9 +2318,59 @@ ipcMain.handle('dialog-showSaveDialog', async (event, options) => {
   }
 });
 
+// #5 machine-secrets deny-list: once the gate is open the renderer
+// can fs-read/write/delete ANY user-accessible path — including the
+// plaintext TLS key in cloud.json and the WireGuard private keys in
+// wireguard.json. A full allowlist is not practical, so these files
+// are refused outright in every fs-* handler below. Legit-flow check
+// (2026-12-01): NO renderer flow reads those files via fs-* — the
+// configs are read via dedicated IPC (cloud/wireguard/vault), and the
+// renderer only ever calls getDriveUsage/openPath on backup
+// destination paths. The check resolves symlinks (realpath, falling
+// back to realpath of the nearest existing ancestor) so a symlink to
+// a secret file is refused too. Comparison is case-insensitive: on
+// Windows cloud.JSON is the same file as cloud.json.
+const MACHINE_SECRET_FILENAMES = ['cloud.json', 'wireguard.json', 'vault.json'];
+function isMachineSecretPath(p) {
+  try {
+    if (typeof p !== 'string' || !p) return false;
+    const dir = path.join(app.getPath('userData'), '.techvision').toLowerCase();
+    let resolved;
+    try {
+      resolved = fs.realpathSync(p);
+    } catch (e) {
+      // Path does not exist (yet): realpath the nearest existing
+      // ancestor and re-append the missing segments, so a
+      // not-yet-created symlink target is still caught by its parent.
+      let cur = path.resolve(p);
+      const missing = [];
+      let done = false;
+      while (!done) {
+        try {
+          const rp = fs.realpathSync(cur);
+          resolved = missing.reduceRight((acc, seg) => path.join(acc, seg), rp);
+          done = true;
+        } catch (e2) {
+          const parent = path.dirname(cur);
+          if (parent === cur) { resolved = path.resolve(p); done = true; }
+          else { missing.push(path.basename(cur)); cur = parent; }
+        }
+      }
+    }
+    resolved = path.resolve(resolved).toLowerCase();
+    for (const name of MACHINE_SECRET_FILENAMES) {
+      const secret = path.join(dir, name);
+      if (resolved === secret || resolved === secret + '.bak') return true;
+    }
+    return false;
+  } catch (e) { return false; }
+}
+const MACHINE_SECRET_DENIED = 'Access denied: protected system file';
+
 ipcMain.handle('fs-readdir', async (event, dirPath) => {
   // Entry gate (Problem 5): list handlers return blank [] while locked.
   if (!isGateOpen()) return [];
+  if (isMachineSecretPath(dirPath)) return { error: MACHINE_SECRET_DENIED };
   try {
     const items = fs.readdirSync(dirPath, { withFileTypes: true });
     return items.map(item => ({
@@ -2325,6 +2386,7 @@ ipcMain.handle('fs-readdir', async (event, dirPath) => {
 ipcMain.handle('fs-stat', async (event, filePath) => {
   // Entry gate (Problem 5): matches this handler's { error } failure shape.
   if (!isGateOpen()) return { error: 'GATE_LOCKED' };
+  if (isMachineSecretPath(filePath)) return { error: MACHINE_SECRET_DENIED };
   try {
     const stats = fs.statSync(filePath);
     return {
@@ -2341,6 +2403,7 @@ ipcMain.handle('fs-stat', async (event, filePath) => {
 ipcMain.handle('fs-mkdir', async (event, dirPath, recursive = true) => {
   // Entry gate (Problem 5): no saved state before the master password.
   if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+  if (isMachineSecretPath(dirPath)) return { success: false, error: MACHINE_SECRET_DENIED };
   try {
     fs.mkdirSync(dirPath, { recursive });
     return { success: true };
@@ -2352,6 +2415,7 @@ ipcMain.handle('fs-mkdir', async (event, dirPath, recursive = true) => {
 ipcMain.handle('fs-read-file', async (event, filePath) => {
   // Entry gate (Problem 5): no saved state before the master password.
   if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+  if (isMachineSecretPath(filePath)) return { success: false, error: MACHINE_SECRET_DENIED };
   try {
     const content = fs.readFileSync(filePath, 'utf-8');
     return { success: true, content };
@@ -2363,6 +2427,7 @@ ipcMain.handle('fs-read-file', async (event, filePath) => {
 ipcMain.handle('fs-write-file', async (event, filePath, content) => {
   // Entry gate (Problem 5): no saved state before the master password.
   if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+  if (isMachineSecretPath(filePath)) return { success: false, error: MACHINE_SECRET_DENIED };
   try {
     const dir = path.dirname(filePath);
     if (!fs.existsSync(dir)) {
@@ -2378,6 +2443,7 @@ ipcMain.handle('fs-write-file', async (event, filePath, content) => {
 ipcMain.handle('fs-delete', async (event, filePath) => {
   // Entry gate (Problem 5): no saved state before the master password.
   if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+  if (isMachineSecretPath(filePath)) return { success: false, error: MACHINE_SECRET_DENIED };
   try {
     if (fs.existsSync(filePath)) {
       fs.unlinkSync(filePath);
@@ -2393,6 +2459,8 @@ ipcMain.handle('fs-exists', async (event, filePath) => {
   // Entry gate (Problem 5): fail closed — a locked vault reports
   // "does not exist" rather than leaking whether a path is real.
   if (!isGateOpen()) return { exists: false };
+  // #5: fail closed — never confirm whether a protected file exists.
+  if (isMachineSecretPath(filePath)) return { exists: false };
   return { exists: fs.existsSync(filePath) };
 });
 
@@ -2402,6 +2470,7 @@ ipcMain.handle('fs-drive-usage', async (event, targetPath) => {
   if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     if (typeof targetPath !== 'string' || !targetPath) return { success: false, error: 'No path' };
+    if (isMachineSecretPath(targetPath)) return { success: false, error: MACHINE_SECRET_DENIED };
     // Async on purpose (round 3): the sync statfs ran on the main
     // process, so a dead network share / removed USB / sleeping drive
     // blocked everything and the window went "Not Responding". The
@@ -2423,6 +2492,7 @@ ipcMain.handle('fs-open-path', async (event, targetPath) => {
   if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
     if (typeof targetPath !== 'string' || !targetPath) return { success: false, error: 'No path' };
+    if (isMachineSecretPath(targetPath)) return { success: false, error: MACHINE_SECRET_DENIED };
     var err = await require('electron').shell.openPath(targetPath);
     if (err) return { success: false, error: err };
     return { success: true };
@@ -4027,21 +4097,64 @@ async function seedCloudCredentialsForOpen(serverId, rec) {
 function davProbeCredentials(host, port, certPem, user, password) {
   return new Promise((resolve) => {
     if (!certPem) return resolve({ error: 'No trusted certificate for this server.' });
+    // Exact SHA-256 fingerprint pinning (2026-12-01), same design as
+    // cloud-client.js: rejectUnauthorized:false skips chain
+    // verification (a self-signed leaf can never verify as its own
+    // trust anchor under Electron's Node); the peer fingerprint is
+    // verified at the TLS handshake (pin guard below, before any
+    // request bytes are sent) and again in the response handler.
+    // Hostname check stays off: access is by IP. Cert-agnostic:
+    // leaf and CA certs both pass when the fingerprint matches.
+    let expectedFp = null;
+    try {
+      const fp = cloudServerMod.fingerprintOfCertPem(certPem);
+      if (typeof fp === 'string' && /^[0-9a-f]{64}$/.test(fp)) expectedFp = fp;
+    } catch (e) { expectedFp = null; }
+    const peerMatches = (sock) => {
+      if (!expectedFp) return false;
+      let cert = null;
+      try { cert = sock && sock.getPeerCertificate ? sock.getPeerCertificate(true) : null; } catch (e) { return false; }
+      if (!cert || !cert.raw) return false;
+      try { return require('crypto').createHash('sha256').update(cert.raw).digest('hex') === expectedFp; } catch (e) { return false; }
+    };
     let req;
     try {
       req = https.request({
         host, port, path: '/dav/', method: 'PROPFIND',
-        ca: [certPem], checkServerIdentity: () => undefined,
+        rejectUnauthorized: false, checkServerIdentity: () => undefined,
         headers: {
           Authorization: 'Basic ' + Buffer.from(String(user) + ':' + String(password)).toString('base64'),
           Depth: '0',
         },
         timeout: 15000,
       }, (res) => {
+        // Pin layer two: never trust a status from an untrusted cert.
+        if (!peerMatches(res.socket)) {
+          try { req.destroy(new Error('The server certificate does not match the trusted one.')); } catch (e) {}
+          return resolve({ error: 'The server certificate could not be verified.' });
+        }
         res.resume();
         resolve({ status: res.statusCode });
       });
     } catch (e) { return resolve({ error: e && e.message ? e.message : String(e) }); }
+    // Pin layer one (handshake-time): destroy before Node flushes
+    // the request — the Authorization header must never reach an
+    // untrusted cert. (checkServerIdentity cannot do this job: with
+    // rejectUnauthorized:false Node never calls it.)
+    try {
+      const guard = (sock) => {
+        if (!sock) return;
+        const check = () => {
+          if (peerMatches(sock)) return;
+          try { req.destroy(new Error('The server certificate does not match the trusted one.')); } catch (e) {}
+          try { if (sock.destroy) sock.destroy(); } catch (e) {}
+        };
+        if (sock.connecting === false) check();
+        else if (typeof sock.once === 'function') sock.once('secureConnect', check);
+      };
+      if (req.socket) guard(req.socket);
+      else req.on('socket', guard);
+    } catch (e) {}
     req.on('timeout', () => { try { req.destroy(); } catch (e) {} resolve({ error: 'The server did not answer in time.' }); });
     req.on('error', (e) => {
       const msg = e && e.message ? e.message : String(e);
@@ -4449,8 +4562,9 @@ ipcMain.handle('vpn-verify-api', async (event, auth) => {
   try {
     // A credential IS saved but the vault is locked: say so plainly
     // instead of "No API credential saved" — the token exists, the
-    // app just cannot read it until the vault is unlocked. (A legacy
-    // plaintext credential still verifies fine, so it is not blocked.)
+    // app just cannot read it until the vault is unlocked. (There is
+    // no plaintext fallback any more: a token that is only in
+    // settings.json is never used.)
     if (!vaultKey && vault.vaultExists(app.getPath('userData'))) {
       const s = readSettingsFile();
       if (s.vpn && (s.vpn.apiTokenInVault || s.vpn.oauthClientSecretInVault) && !s.vpn.apiToken && !s.vpn.oauthClientSecret) {

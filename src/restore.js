@@ -502,15 +502,23 @@ class RestoreEngine {
                     // Verified: rename over the destination — unless
                     // it already exists and overwrite is OFF, in
                     // which case the good file there is left alone.
+                    // A failed rename must not leave the temp file
+                    // behind: remove it and report the error.
                     if (!skipIfExists(tmp, dest, rel.replace(/\\/g, '/'))) {
-                      fs.renameSync(tmp, dest);
+                      try { fs.renameSync(tmp, dest); } catch (e) {
+                        try { fs.unlinkSync(tmp); } catch (e2) {}
+                        throw e;
+                      }
                       if (opts.chainWritten) opts.chainWritten.add(path.resolve(dest));
                       result.files_restored++; result.files_verified++; result.total_bytes += copied.size;
                     }
                   }
                 } else {
                   if (!skipIfExists(tmp, dest, rel.replace(/\\/g, '/'))) {
-                    fs.renameSync(tmp, dest);
+                    try { fs.renameSync(tmp, dest); } catch (e) {
+                      try { fs.unlinkSync(tmp); } catch (e2) {}
+                      throw e;
+                    }
                     if (opts.chainWritten) opts.chainWritten.add(path.resolve(dest));
                     result.files_restored++; result.total_bytes += copied.size;
                   }
@@ -1012,7 +1020,12 @@ class RestoreEngine {
       }
       const skipped = skippedResult(tmpPath);
       if (skipped) return skipped;
-      fs.renameSync(tmpPath, realDest);
+      // A failed rename must not leave the temp file behind:
+      // remove it and report the error to the caller.
+      try { fs.renameSync(tmpPath, realDest); } catch (e) {
+        try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch (e2) {}
+        throw e;
+      }
       return { files: 1 };
     }
     // TechVision-only encrypted backup (.tvb): decrypt the entry
