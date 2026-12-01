@@ -304,10 +304,16 @@ function getCloudServer() {
       onConfigChange: () => saveCloudConfig(),
       log: (level, message) => appendAppLog(level, message),
       // The WireGuard server tunnel address (wireguard.json
-      // server.address, default 10.0.0.1): the Cloud server binds to
-      // it — and only it — in WireGuard mode. Read live at start
-      // time so a WireGuard address change is picked up on restart.
-      tunnelAddress: () => { try { return getWgConfig().server.address; } catch (e) { return null; } },
+      // server.address, exactly as configured): the Cloud server
+      // binds to it — and only it — in WireGuard mode. Read live
+      // at start time so a WireGuard address change is picked up
+      // on restart. Strict: no default is applied here — when no
+      // address was ever configured this returns null and the
+      // Cloud server refuses to start in WireGuard mode instead
+      // of silently binding the default 10.0.0.1
+      // (getWgTunnelAddressStrict). Normal/Tailscale modes never
+      // use this address.
+      tunnelAddress: () => getWgTunnelAddressStrict(),
     });
   }
   return cloudServer;
@@ -497,6 +503,25 @@ function saveWgConfig() {
     fs.writeFileSync(tmp, JSON.stringify(getWgConfig(), null, 2));
     fs.renameSync(tmp, wgConfigPath());
   } catch (e) { console.error('[Main] Could not save WireGuard config:', e.message); }
+}
+/* The WireGuard server tunnel address EXACTLY as configured in
+   wireguard.json (server.address, CIDR-stripped) — or null when no
+   address was ever configured. Unlike getWgConfig(), this reads the
+   file raw and applies NO default: a missing address must stay
+   missing, so the Cloud server in WireGuard mode fails closed
+   (cloud-server.js throws on a null tunnel address) instead of
+   silently binding the default 10.0.0.1. Used ONLY by the Cloud
+   server binding and the WireGuard-mode checks that must know
+   whether an address was really configured (localServerHosts,
+   wgTunnelToPeerCheck) — every other caller keeps the defaulting
+   getWgConfig(). */
+function getWgTunnelAddressStrict() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(wgConfigPath(), 'utf-8'));
+    const addr = raw && raw.server && typeof raw.server.address === 'string'
+      ? raw.server.address.trim().split('/')[0].trim() : '';
+    return addr || null;
+  } catch (e) { return null; }
 }
 // The stored peer list joined with live handshake/transfer data from
 // `wg show` (matched by public key). Live data is best-effort: a peer
@@ -3076,6 +3101,12 @@ ipcMain.handle('cloud-user-set-password', async (event, name, password) => {
 function localServerHosts(cfg) {
   const hosts = new Set(['localhost', '127.0.0.1']);
   try { for (const a of cloudServerMod.lanIPs()) hosts.add(String(a).toLowerCase()); } catch (e) {}
+  // The WireGuard tunnel address from the config, not only the live
+  // lanIPs() list: when the tunnel is down the address is not a live
+  // interface, so lanIPs() misses it — but a client record pointing
+  // at it is still this machine's server, and a rename must still
+  // match it. Strict (configured address only, no default).
+  try { const t = getWgTunnelAddressStrict(); if (t) hosts.add(t.toLowerCase()); } catch (e) {}
   try {
     const ddns = String((cfg.server && cfg.server.ddnsHostname) || '').trim().toLowerCase();
     if (ddns) hosts.add(ddns);
@@ -3195,7 +3226,7 @@ ipcMain.handle('cloud-client-save', async (event, s) => {
     saveCloudConfig();
     // Return the id the record is actually stored under: on an
     // update-in-place that is the pre-existing id, NOT the fresh
-    // 'srv-…' id generated above — callers (connect, join) look the
+    // 'srv-…' id generated above — callers (connect) look the
     // record up by the returned id, and a wrong one made reconnects
     // fail with "Password needed" on every re-save.
     return { success: true, id: rec.id, passwordNotSaved, needsMasterKey, needsUnlock };
@@ -3273,7 +3304,8 @@ ipcMain.handle('cloud-client-probe', async (event, host, port) => {
    the 15s probe timeout and fail with a network error. Server role:
    the record's host must be a live peer (a recent handshake);
    client role: the client must be online and the host must be the
-   server's tunnel address (.1 of the tunnel subnet). */
+   server's tunnel address — the configured server.address when one
+   is configured, else .1 of the tunnel subnet. */
 async function wgTunnelToPeerCheck(host) {
   try {
     const st = await wireguard.getStatus();
@@ -3289,7 +3321,14 @@ async function wgTunnelToPeerCheck(host) {
     }
     const liveClientPeer = (st.client && Array.isArray(st.client.peers) && st.client.peers[0]) || null;
     if (c.client && c.client.tunnelIp && liveClientPeer && liveClientPeer.latestHandshake) {
-      const serverIp = wireguard.serverTunnelIpFor(wireguard.tunnelSubnetFor(c.client.tunnelIp));
+      // The server's tunnel address: the configured server.address
+      // when one IS configured — the server need not sit at .1 of
+      // the tunnel subnet — else .1 of the client's subnet (the old
+      // behaviour). A record pointing at the real server address
+      // passes; anything else is refused with the address the gate
+      // expected, so the user can see what to pick.
+      const configuredServerIp = getWgTunnelAddressStrict();
+      const serverIp = configuredServerIp || wireguard.serverTunnelIpFor(wireguard.tunnelSubnetFor(c.client.tunnelIp));
       if (host === serverIp) return { ok: true };
       return { ok: false, error: 'The WireGuard tunnel is up, but the server address ' + host + ' is not the tunnel server (' + serverIp + '). Pick the server from the WireGuard peer list.' };
     }
@@ -4566,6 +4605,7 @@ async function wgApplyServerSettings(opts) {
     opts || {});
   if (!v.ok) return { success: false, error: v.error };
   const changed = v.address !== c.server.address || v.listenPort !== c.server.listenPort;
+  const addressChanged = v.address !== c.server.address;
   c.server.address = v.address;
   c.server.listenPort = v.listenPort;
   saveWgConfig();
@@ -4583,7 +4623,32 @@ async function wgApplyServerSettings(opts) {
   }
   if (restartError) return { success: false, error: 'Settings saved, but the running server could not be rebuilt: ' + restartError + ' Restart the server to apply them.', address: v.address, listenPort: v.listenPort };
   if (changed) refreshWgControl();
-  return { success: true, address: v.address, listenPort: v.listenPort, restarted };
+  /* The Cloud server in WireGuard mode binds the tunnel address and
+     only it — so when the tunnel address itself changes, a running
+     Cloud server must rebind to the new address, or it keeps serving
+     the old one until a manual restart. Same stop + start pattern as
+     cloud-server-save's port/mode restart, and only when Cloud is
+     actually running in WG mode: a stopped server is never started
+     by this, and normal/Tailscale modes keep their 0.0.0.0 binding
+     (a listen-port-only change rebinds nothing either). The new
+     address is already saved (saveWgConfig above), so the strict
+     tunnel-address getter hands the restart the new address. A
+     failed rebind leaves the Cloud server stopped and is reported
+     like the tunnel-rebuild failure above — the settings themselves
+     are saved. */
+  let cloudRebound = false, cloudRebindError = null;
+  if (addressChanged) {
+    try {
+      const cloudCfg = getCloudConfig();
+      if (getCloudServer().isRunning() && cloudAccessMode(cloudCfg.server.accessMode) === 'wireguard') {
+        await getCloudServer().stop();
+        await getCloudServer().start();
+        cloudRebound = true;
+      }
+    } catch (e) { cloudRebindError = e && e.message ? e.message : String(e); }
+  }
+  if (cloudRebindError) return { success: false, error: 'Settings saved, but the Cloud server could not be rebound to the new tunnel address (' + v.address + '): ' + cloudRebindError + ' Restart the Cloud server to apply it.', address: v.address, listenPort: v.listenPort, restarted, cloudRebound: false };
+  return { success: true, address: v.address, listenPort: v.listenPort, restarted, cloudRebound };
 }
 ipcMain.handle('wg-set-server-settings', async (event, opts) => {
   // Entry gate (Problem 5): no saved state before the master password.
@@ -4627,7 +4692,7 @@ ipcMain.handle('wg-server-import', async () => {
     getWgConfig().server.endpoint = v.endpoint;
     const r2 = await wgApplyServerSettings({ address: v.address, listenPort: v.listenPort });
     if (!r2.success) return r2;
-    return { success: true, endpoint: v.endpoint, address: v.address, listenPort: v.listenPort, restarted: r2.restarted };
+    return { success: true, endpoint: v.endpoint, address: v.address, listenPort: v.listenPort, restarted: r2.restarted, cloudRebound: !!r2.cloudRebound };
   } catch (e) { return { success: false, error: e && e.message ? e.message : 'Could not import the server.' }; }
 });
 ipcMain.handle('wg-nat-export', async () => {
@@ -4658,7 +4723,7 @@ ipcMain.handle('wg-nat-import', async () => {
     const peer = (c.server.peers || []).find((p) => p.tunnelIp === cfg.remoteTunnelIp);
     const serverIp = wgTunnelServerIp();
     const isClientServer = !peer && !!c.client && c.client.serverPublicKey && serverIp && serverIp === cfg.remoteTunnelIp;
-    if (!peer && !isClientServer) return { success: false, error: 'The remote gateway (' + cfg.remoteTunnelIp + ') is not a WireGuard peer here — add it first (with the add-peer form, or over Cloud join), then import.' };
+    if (!peer && !isClientServer) return { success: false, error: 'The remote gateway (' + cfg.remoteTunnelIp + ') is not a WireGuard peer here — add it first with the 3-field add-peer form in the WireGuard view, then import.' };
     const tunnelSubnet = wireguard.tunnelSubnetFor(c.server.address);
     const clash = natGateway.tunnelSubnetClashes(cfg, tunnelSubnet);
     if (clash.length > 0) return { success: false, error: clash[0], errors: clash };
@@ -4673,22 +4738,22 @@ ipcMain.handle('wg-nat-import', async () => {
 // the peer is applied live with `wg set`; otherwise it lands in the
 // config and applies at the next start.
 // Add one peer: the single code path for adding a peer — the
-// wg-add-peer handler below and the Cloud-join approve handler both
-// call this (the join module's contract: approve MUST use the same
-// path wg-add-peer uses). Validate, allocate the next free tunnel
-// address with nextTunnelIp, push, save, and apply live with `wg set`
-// when the server is running. The tunnel address is allocated here,
-// inside this function: the join approve computes the same next free
-// address from the same peer list, and between the two there is no
-// await, so the two agree.
+// wg-add-peer handler below calls this (Cloud join is not wired
+// up: the join module exists in src/cloud-join.js but no approve
+// handler calls this — if one ever does, it MUST use this same
+// path). Validate, allocate the next free tunnel address with
+// nextTunnelIp, push, save, and apply live with `wg set` when the
+// server is running. The tunnel address is allocated here, inside
+// this function.
 async function wgAddPeerInternal(name, publicKey, endpoint) {
   if (!name) return { success: false, error: 'Give the device a name first.' };
   if (!wireguard.isWgKey(publicKey)) return { success: false, error: 'That is not a valid WireGuard public key (44 characters, ending in =).' };
-  // The endpoint is optional here — the Cloud-join approval path
-  // has none (the client initiates, so the server needs no address
-  // for it). The manual form requires it (see the wg-add-peer
-  // handler below): without an endpoint the server can never start
-  // a handshake with this peer.
+  // The endpoint is optional here — a peer added without one can
+  // only ever be reached when IT connects first (the client
+  // initiates, so the server needs no address for it). The manual
+  // form requires it (see the wg-add-peer handler below): without
+  // an endpoint the server can never start a handshake with this
+  // peer.
   let ep = null;
   if (endpoint !== undefined && endpoint !== null && String(endpoint).trim() !== '') {
     ep = String(endpoint).trim();
@@ -4762,7 +4827,6 @@ ipcMain.handle('wg-open-download', async () => {
   try { await require('electron').shell.openExternal(wireguard.AMNEZIAWG_RELEASES_URL); return { success: true }; }
   catch (e) { return { success: false, error: e && e.message ? e.message : 'Could not open the download page.' }; }
 });
-// ---------- TechVision WireGuard VPN — Cloud join ----------
 // ---------- TechVision WireGuard VPN — gateway NAT service ----------
 // One TechVision PC per site is the gateway (see src/nat-gateway.js):
 // it forwards + NATs for its whole LAN, so printers/cameras/PCs need
@@ -4818,10 +4882,21 @@ async function refreshWgControl() {
    no configuration typed by anyone: the LAN address/subnet are
    auto-detected, the farVirtIp is verified/adjusted on this LAN,
    and the rest comes in the command. Idempotent: an already-running
-   service answers "already running" instead of restarting. */
-async function handleRemoteNatStart(command) {
+   service answers "already running" instead of restarting.
+   sourceTunnelIp is the verified socket source wg-control.js
+   passes in: the command is only honoured when the tunnel address
+   it claims to come from (initiatorTunnelIp) IS that source — a
+   listed peer claiming to be another peer is rejected (403) before
+   anything is touched. Residual risk: a peer replaying its OWN
+   genuine start command is not detected (no HMAC/nonce on the
+   channel, by design — the tunnel keys are the credential); a
+   replay only repeats a start that peer was already allowed to
+   ask for. */
+async function handleRemoteNatStart(command, sourceTunnelIp) {
   try {
     if (!command || command.type !== 'nat-start') return { ok: false, error: 'Unknown command.' };
+    const initiatorIp = command.initiatorTunnelIp;
+    if (!sourceTunnelIp || String(initiatorIp || '').trim() !== String(sourceTunnelIp).trim()) return { ok: false, rejected: true, error: 'Rejected: the initiating gateway (' + (initiatorIp || 'unknown') + ') does not match the tunnel address this command came from.' };
     const mode = command.mode === 'different-subnet' ? 'different-subnet' : 'same-subnet';
     const running = natGateway.natService.status();
     if (running.running) {
@@ -4835,7 +4910,6 @@ async function handleRemoteNatStart(command) {
     const tunnelSubnet = wireguard.tunnelSubnetFor(ownTunnelIp);
     const own = natGateway.detectLanAddress(undefined, [tunnelSubnet]);
     if (!own) return { ok: false, error: 'Could not detect this gateway\'s LAN address.' };
-    const initiatorIp = command.initiatorTunnelIp;
     let farVirtIp = '';
     if (mode === 'same-subnet') {
       const adj = await natGateway.adjustFarVirtIp(command.farVirtIp, own.subnet, (ip) => natGateway.isIpFreeOnLan(ip));
@@ -4890,11 +4964,21 @@ async function handleRemoteNatStart(command) {
    channel). Idempotent: an already-stopped service answers
    "already stopped" instead of failing. No Windows gate here —
    a service that is not running stops trivially on any platform,
-   and a running service only exists after a Windows start. */
-async function handleRemoteNatStop(command) {
+   and a running service only exists after a Windows start. The
+   same initiator binding check as the start: the stop must come
+   from the gateway that started the NAT — the command carries
+   that gateway's tunnel address as initiatorTunnelIp (wg-nat-stop
+   sends its own). A sender that carries none (an older peer) is
+   matched against the running/saved NAT config's remote gateway
+   instead. Anything else is rejected (403) before the service is
+   touched. */
+async function handleRemoteNatStop(command, sourceTunnelIp) {
   try {
     if (!command || command.type !== 'nat-stop') return { ok: false, error: 'Unknown command.' };
+    const claimed = command && typeof command.initiatorTunnelIp === 'string' ? command.initiatorTunnelIp.trim() : '';
     const running = natGateway.natService.status();
+    const expected = claimed || (running && running.remoteTunnelIp) || (getWgConfig().nat && getWgConfig().nat.remoteTunnelIp) || '';
+    if (!sourceTunnelIp || !expected || String(sourceTunnelIp).trim() !== expected) return { ok: false, rejected: true, error: 'Rejected: the stop command did not come from the gateway that started the NAT service' + (claimed ? ' (' + claimed + ' is not ' + (sourceTunnelIp || 'unknown') + ')' : '') + '.' };
     if (!running.running) return { ok: true, alreadyStopped: true };
     const r = await natGateway.natService.stop();
     if (!r.success) return { ok: false, error: r.error || 'Could not stop the NAT service.' };
@@ -4916,7 +5000,14 @@ function buildNatHooks() {
       let live = null;
       try { live = await wireguard.getStatus(); } catch (e) {}
       if (live && live.serverRunning) {
-        const r = await wireguard.setPeer(wireguard.SERVER_TUNNEL, p.publicKey, allowedIPs);
+        // setPeer throws on a bad AllowedIPs (fail-closed
+        // validation) — convert the throw into the failure result
+        // this hook's contract promises, so the NAT service's
+        // start still rolls the network setup back instead of
+        // leaving a half-started gateway.
+        let r;
+        try { r = await wireguard.setPeer(wireguard.SERVER_TUNNEL, p.publicKey, allowedIPs); }
+        catch (e) { return { success: false, error: 'Could not extend the remote gateway peer\'s routes live: ' + (e && e.message ? e.message : String(e)) }; }
         if (!r.success) return { success: false, error: 'Could not extend the remote gateway peer\'s routes live: ' + (r.error || 'wireguard set failed') };
       }
       p.allowedIPs = allowedIPs;
@@ -4928,7 +5019,11 @@ function buildNatHooks() {
       let live = null;
       try { live = await wireguard.getStatus(); } catch (e) {}
       if (live && live.clientRunning) {
-        const r = await wireguard.setPeer(wireguard.CLIENT_TUNNEL, cc.client.serverPublicKey, allowedIPs);
+        // Same throw-to-failure conversion as the server branch
+        // above (setPeer validates AllowedIPs fail-closed).
+        let r;
+        try { r = await wireguard.setPeer(wireguard.CLIENT_TUNNEL, cc.client.serverPublicKey, allowedIPs); }
+        catch (e) { return { success: false, error: 'Could not extend the server peer\'s routes live: ' + (e && e.message ? e.message : String(e)) }; }
         if (!r.success) return { success: false, error: 'Could not extend the server peer\'s routes live: ' + (r.error || 'wireguard set failed') };
       }
       cc.client.allowedIPs = allowedIPs;
@@ -4974,7 +5069,7 @@ ipcMain.handle('wg-nat-start', async (event, opts) => {
     const peer = (c.server.peers || []).find((p) => p.tunnelIp === peerTunnelIp);
     const serverIp = wgTunnelServerIp();
     const isClientServer = !peer && !!c.client && c.client.serverPublicKey && serverIp && serverIp === peerTunnelIp;
-    if (!peer && !isClientServer) return { success: false, error: 'The remote gateway (' + peerTunnelIp + ') is not a WireGuard peer yet — add it first (with the add-peer form, or over Cloud join), then start the NAT service.' };
+    if (!peer && !isClientServer) return { success: false, error: 'The remote gateway (' + peerTunnelIp + ') is not a WireGuard peer yet — add it first with the 3-field add-peer form in the WireGuard view, then start the NAT service.' };
     /* This gateway's own LAN, auto-detected (the tunnel subnet is
        excluded — the AmneziaWG adapter is not a LAN address). The
        form no longer asks for any of this: the user only adds
@@ -5093,7 +5188,13 @@ ipcMain.handle('wg-nat-stop', async () => {
     let remoteError = '';
     if (peerTunnelIp) {
       let ack = null;
-      try { ack = await wgControl.sendRemoteNatStop(peerTunnelIp); } catch (e) { ack = { ok: false, error: e && e.message ? e.message : 'Could not reach the other gateway.' }; }
+      // The stop carries this gateway's tunnel address as the
+      // initiator, so the other side can check the stop really
+      // comes from the gateway that started its NAT service (the
+      // binding check in handleRemoteNatStop).
+      let ownTunnelIp = null;
+      try { ownTunnelIp = await wgOwnTunnelIp(); } catch (e) {}
+      try { ack = await wgControl.sendRemoteNatStop(peerTunnelIp, ownTunnelIp ? { initiatorTunnelIp: ownTunnelIp } : undefined); } catch (e) { ack = { ok: false, error: e && e.message ? e.message : 'Could not reach the other gateway.' }; }
       if (ack && ack.ok) {
         remoteStopped = true;
         remoteNote = ack.alreadyStopped ? 'The other gateway was already stopped.' : 'The other gateway stopped its NAT service too.';
@@ -5133,7 +5234,7 @@ ipcMain.handle('wg-nat-save', async (event, input) => {
     const peer = (c.server.peers || []).find((p) => p.tunnelIp === peerTunnelIp);
     const serverIp = wgTunnelServerIp();
     const isClientServer = !peer && !!c.client && c.client.serverPublicKey && serverIp && serverIp === peerTunnelIp;
-    if (!peer && !isClientServer) return { success: false, error: 'The remote gateway (' + (peerTunnelIp || '—') + ') is not a WireGuard peer yet — add it first (with the add-peer form, or over Cloud join), then save the NAT configuration.', errors: ['The remote gateway (' + (peerTunnelIp || '—') + ') is not a WireGuard peer yet — add it first (with the add-peer form, or over Cloud join), then save the NAT configuration.'] };
+    if (!peer && !isClientServer) return { success: false, error: 'The remote gateway (' + (peerTunnelIp || '—') + ') is not a WireGuard peer yet — add it first with the 3-field add-peer form in the WireGuard view, then save the NAT configuration.', errors: ['The remote gateway (' + (peerTunnelIp || '—') + ') is not a WireGuard peer yet — add it first with the 3-field add-peer form in the WireGuard view, then save the NAT configuration.'] };
     const ownTunnelIp = await wgOwnTunnelIp();
     const tunnelSubnet = wireguard.tunnelSubnetFor(ownTunnelIp || c.server.address);
     const own = natGateway.detectLanAddress(undefined, [tunnelSubnet]);

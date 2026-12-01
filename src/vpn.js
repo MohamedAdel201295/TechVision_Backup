@@ -13,6 +13,7 @@
  * — never free text from the renderer. Every call has a timeout.
  */
 const { execFile, spawn } = require('child_process');
+const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -443,11 +444,19 @@ async function reconcileSubnetRouter(auth, status) {
  * password) and can be revoked any time from the console. */
 const TAILSCALE_API_BASE = 'https://api.tailscale.com/api/v2';
 
-let oauthTokenCache = null; // { clientId, accessToken, expiresAt }
+/* The OAuth access token is cached in memory for up to an hour, but
+   the cache key is the client id PLUS a SHA-256 hash of the secret —
+   never the secret itself. A rotated secret under the same client id
+   must not reuse the token minted for the old secret: the old token
+   was minted with the old secret, and the new secret's exchange
+   mints a different token. Only the hash is stored; the secret is
+   never kept or logged. */
+let oauthTokenCache = null; // { clientId, secretHash, accessToken, expiresAt }
 
 async function exchangeOAuthToken(clientId, clientSecret) {
   const now = Date.now();
-  if (oauthTokenCache && oauthTokenCache.clientId === clientId && oauthTokenCache.expiresAt - 60000 > now) return { token: oauthTokenCache.accessToken };
+  const secretHash = crypto.createHash('sha256').update(String(clientSecret)).digest('hex');
+  if (oauthTokenCache && oauthTokenCache.clientId === clientId && oauthTokenCache.secretHash === secretHash && oauthTokenCache.expiresAt - 60000 > now) return { token: oauthTokenCache.accessToken };
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 15000);
   try {
@@ -461,7 +470,7 @@ async function exchangeOAuthToken(clientId, clientSecret) {
     let j = null;
     try { j = await res.json(); } catch (e) { /* fall through */ }
     if (!res.ok || !j || !j.access_token) return { error: 'Tailscale refused the OAuth client (HTTP ' + res.status + '). Check the client ID and secret in the VPN settings.' };
-    oauthTokenCache = { clientId, accessToken: j.access_token, expiresAt: now + ((j.expires_in || 3600) * 1000) };
+    oauthTokenCache = { clientId, secretHash, accessToken: j.access_token, expiresAt: now + ((j.expires_in || 3600) * 1000) };
     return { token: j.access_token };
   } catch (e) {
     return { error: e && e.name === 'AbortError' ? 'Tailscale API did not answer in time.' : (e && e.message && e.message !== 'fetch failed' ? e.message : 'Could not reach the Tailscale API.') };
@@ -561,19 +570,34 @@ function authRefusedError(via, status, scope) {
    credential authenticates, so even a 404 (device id unknown — e.g.
    never connected on this machine) counts as valid; only a refused
    auth or a failed exchange means the credential itself is wrong.
-   But "Connected" proves auth only, NOT scopes: the device read
-   needs devices:core, so after it succeeds the routes read (which
-   needs devices:routes) is probed too. A 403 there means that scope
-   is missing, and the result says so explicitly instead of a plain
-   "Connected". Any other probe answer (404, 500, unreachable) proves
-   nothing about the scope, so missingScopes is null ("unknown")
-   rather than an invented claim — the API has no endpoint that
-   lists a credential's scopes, so the 403-on-probe is the only
-   honest signal. An API token carries its creator's permissions
-   instead of scopes, so a routes 403 for a token means that user
-   cannot read routes. Returns { valid, via?, error?, missingScopes? }
-   where missingScopes is [] (probed, nothing missing), a list of
-   missing scope names, or null (not probed / unknown). */
+   But "Connected" proves auth only, NOT scopes — and the reads and
+   the writes need DIFFERENT scopes. The device read needs
+   devices:core:read and the routes read needs devices:routes:read,
+   while the key-expiry toggle (POST /device/{id}/key) needs
+   devices:core and route approval (POST /device/{id}/routes) needs
+   devices:routes. A read-only OAuth client passes both read probes
+   and would show a plain "Connected", yet the toggle and the approval
+   then 403 — so the writes are probed too, with IDEMPOTENT probes
+   that change no state: the key probe POSTs the flag's CURRENT value
+   back (taken from the device read), and the routes probe POSTs the
+   CURRENTLY-ENABLED set back (taken from the routes read). A 403 on
+   a probe means that scope is missing, and the result says so
+   explicitly instead of a plain "Connected". Any other probe answer
+   (404, 500, unreachable) proves nothing about the scope, so
+   missingScopes is null ("unknown") rather than an invented claim —
+   the API has no endpoint that lists a credential's scopes, so the
+   403-on-probe is the only honest signal. A write probe that cannot
+   be made safe is skipped and the result falls back to
+   read-only-verified (missingScopes null when nothing was proven
+   missing): the key probe is skipped when the device read did not
+   return the flag (there is no value safe to POST back), and the
+   routes probe is skipped when the routes read failed or returned no
+   route list (POSTing an invented set could disable approved routes).
+   An API token carries its creator's permissions instead of scopes,
+   so a routes 403 for a token means that user cannot read routes.
+   Returns { valid, via?, error?, missingScopes? } where
+   missingScopes is [] (probed, nothing missing), a list of missing
+   scope names, or null (not probed / unknown). */
 async function verifyApiAuth(auth) {
   const a = typeof auth === 'string' ? { apiToken: auth } : (auth || {});
   if (!a.clientId && !a.apiToken) return { valid: false, error: 'No API credentials saved.' };
@@ -581,13 +605,53 @@ async function verifyApiAuth(auth) {
   const id = (idRes && idRes.id) || lastDeviceId || 'nUNKNOWN';
   const r = await apiCallWithAuth('/device/' + encodeURIComponent(id), auth, { method: 'GET' });
   if (r.ok) {
-    const probe = await apiCallWithAuth('/device/' + encodeURIComponent(id) + '/routes', auth, { method: 'GET' });
-    if (probe.ok) return { valid: true, via: r.via, missingScopes: [] };
-    if (probe.status === 403) return { valid: true, via: r.via, missingScopes: ['devices:routes'] };
-    return { valid: true, via: r.via, missingScopes: null };
+    const missing = [];
+    let unknown = false;
+    // Routes read probe (needs devices:routes:read). On success its
+    // body also supplies the currently-enabled set for the write probe.
+    let enabledRoutes = null; // null = no usable set (read failed or no list)
+    const routesRead = await apiCallWithAuth('/device/' + encodeURIComponent(id) + '/routes', auth, { method: 'GET' });
+    if (routesRead.ok) {
+      const list = Array.isArray((routesRead.body || {}).routes) ? routesRead.body.routes : null;
+      if (list) enabledRoutes = list.filter((x) => x && x.enabled).map((x) => x.route);
+    } else if (routesRead.status === 403) {
+      missing.push('devices:routes:read');
+    } else {
+      unknown = true;
+    }
+    // Key write probe (needs devices:core): POST the flag's current
+    // value back, so the device state does not change. Skipped when
+    // the device read did not return the flag — there is no value
+    // safe to POST back, so the write scope stays unverified.
+    const curDisabled = (r.body || {}).keyExpiryDisabled;
+    if (typeof curDisabled === 'boolean') {
+      const keyWrite = await apiCallWithAuth('/device/' + encodeURIComponent(id) + '/key', auth, { method: 'POST', body: { keyExpiryDisabled: curDisabled } });
+      if (keyWrite.ok) { /* write scope verified */ }
+      else if (keyWrite.status === 403) missing.push('devices:core');
+      else unknown = true;
+    } else {
+      unknown = true;
+    }
+    // Routes write probe (needs devices:routes): POST the
+    // currently-enabled set back, so no approval changes. Skipped
+    // when the routes read failed or returned no route list — an
+    // invented set could disable approved routes.
+    if (enabledRoutes !== null) {
+      const routesWrite = await apiCallWithAuth('/device/' + encodeURIComponent(id) + '/routes', auth, { method: 'POST', body: { routes: enabledRoutes } });
+      if (routesWrite.ok) { /* write scope verified */ }
+      else if (routesWrite.status === 403) missing.push('devices:routes');
+      else unknown = true;
+    } else if (routesRead.ok) {
+      unknown = true; // read ok but no usable set: write unverified
+    }
+    // A proven 403 is a fact and is always reported, even if another
+    // probe was inconclusive. When nothing was proven missing but a
+    // probe was inconclusive or skipped, the answer is unknown (null)
+    // rather than a false all-clear.
+    return { valid: true, via: r.via, missingScopes: missing.length ? missing : (unknown ? null : []) };
   }
   if (r.status === 404) return { valid: true, via: r.via, missingScopes: null };
-  if (r.status === 401 || r.status === 403) return { valid: false, via: r.via, error: authRefusedError(r.via, r.status), missingScopes: r.via === 'oauth' ? ['devices:core'] : null };
+  if (r.status === 401 || r.status === 403) return { valid: false, via: r.via, error: authRefusedError(r.via, r.status), missingScopes: r.via === 'oauth' ? ['devices:core:read'] : null };
   return { valid: false, via: r.via || null, error: r.error || ('Tailscale API answered HTTP ' + (r.status || '?') + '.'), missingScopes: null };
 }
 

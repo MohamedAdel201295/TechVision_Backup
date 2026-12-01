@@ -24,6 +24,21 @@
  * be one of the peer tunnel IPs (peerTunnelIps). No shared secret:
  * the tunnel keys ARE the credential.
  *
+ * That transport check alone cannot tell WHICH peer sent a command:
+ * a listed peer could claim to be a different peer
+ * (command.initiatorTunnelIp) and the handler would act on the
+ * claim. So the verified socket source is passed into the handler
+ * as a second argument — handleNatStart(command, sourceTunnelIp) /
+ * handleNatStop(command, sourceTunnelIp) — and the handler compares
+ * it with the claimed initiator before doing anything. A mismatch
+ * is an authentication rejection: the handler answers
+ * { ok: false, rejected: true, ... } and the server sends it as
+ * HTTP 403, the same as a non-peer source. Residual risk: a peer
+ * can still REPLAY its own genuine command (same peer, same
+ * initiator) — there is no HMAC or nonce on the channel, by design
+ * (no shared secret exists to key one); a replay only repeats an
+ * action that peer was already allowed to ask for.
+ *
  * The listener starts when the tunnel comes up (server running or
  * client connected) and stops when the tunnel goes down — main.js
  * owns that lifecycle (refreshWgControl). A bind failure (e.g. the
@@ -69,8 +84,12 @@ function isTunnelSource(addr, tunnelIp, tunnelSubnet, peerTunnelIps) {
 
 /* One control server. opts: { http (injectable), logger }.
  * start(cfg) takes { tunnelIp, tunnelSubnet, peerTunnelIps,
- * handleNatStart, handleNatStop } — handleNatStart(command) and
- * handleNatStop(command) return the ack object. Idempotent:
+ * handleNatStart, handleNatStop } — handleNatStart(command,
+ * sourceTunnelIp) and handleNatStop(command, sourceTunnelIp)
+ * return the ack object; sourceTunnelIp is the verified socket
+ * source address (see the Authentication note above) and the
+ * handler must compare it with command.initiatorTunnelIp. An ack
+ * with rejected: true is sent as HTTP 403. Idempotent:
  * starting on the same tunnel address is a no-op, a changed
  * address restarts the listener. */
 function createControlServer(opts) {
@@ -129,7 +148,16 @@ function createControlServer(opts) {
             send(200, { ok: false, error: isStop ? 'Remote NAT stop is not available on this gateway.' : 'Remote NAT start is not available on this gateway.' });
             return;
           }
-          const ack = await handler(command);
+          // The verified socket source goes to the handler as a
+          // second argument: only the handler knows which peer the
+          // command claims to come from (initiatorTunnelIp), and
+          // only this server knows where the packet really came
+          // from — the two must match (see handleRemoteNatStart in
+          // main.js). The handler answers { rejected: true } for a
+          // mismatch, which is sent as HTTP 403, same as a
+          // non-peer source above.
+          const ack = await handler(command, src);
+          if (ack && typeof ack === 'object' && ack.rejected) { send(403, ack); return; }
           send(200, ack && typeof ack === 'object' ? ack : { ok: false, error: 'Bad acknowledgement.' });
         } catch (e) {
           send(500, { ok: false, error: e && e.message ? e.message : (isStop ? 'Remote NAT stop failed.' : 'Remote NAT start failed.') });
@@ -227,13 +255,19 @@ async function sendRemoteNatStart(remoteTunnelIp, command, opts) {
 }
 
 /* The mirror of sendRemoteNatStart: tell the peer gateway to stop
- * its NAT service. The command carries no payload — the remote side
+ * its NAT service. The command carries this gateway's tunnel
+ * address as initiatorTunnelIp (opts.initiatorTunnelIp) so the
+ * remote side can check the stop really comes from the gateway
+ * that started the NAT — the same binding check as the start.
+ * The command otherwise carries no payload — the remote side
  * stops whatever it is running. Same connect timeout as the start
  * (a dead tunnel fails fast); a shorter total timeout, since
  * teardown is one elevated script and the local stop must not wait
  * on a remote prompt forever. */
 async function sendRemoteNatStop(remoteTunnelIp, opts) {
-  return sendRemoteCommand(remoteTunnelIp, WG_CONTROL_STOP_PATH, { type: 'nat-stop' }, opts, NAT_STOP_TOTAL_TIMEOUT_MS,
+  const command = { type: 'nat-stop' };
+  if (opts && typeof opts.initiatorTunnelIp === 'string' && opts.initiatorTunnelIp.trim()) command.initiatorTunnelIp = opts.initiatorTunnelIp.trim();
+  return sendRemoteCommand(remoteTunnelIp, WG_CONTROL_STOP_PATH, command, opts, NAT_STOP_TOTAL_TIMEOUT_MS,
     'The other gateway at ' + remoteTunnelIp + ' did not finish stopping its NAT service in time (its administrator prompt may still be waiting).');
 }
 

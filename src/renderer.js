@@ -1415,15 +1415,33 @@
   // status pill / Tailscale line already show the result); a toast only
   // when the save fails. Note main's save handler also APPLIES the
   // config: flipping "Server enabled" on starts the server, off stops it.
+  // The two failure shapes of cloud-server-save, said distinctly
+  // (fix #17, known #2 follow-up): main saves the config BEFORE it
+  // tries to start/stop the server, so a failure while applying is
+  // NOT a failed save. Only a pre-save refusal (bad port, locked
+  // gate) saved nothing. Either way the checkbox/pill must show the
+  // true saved state afterwards — on an apply failure main flips
+  // enabled back to false and saves that, so the toggle the user
+  // just flipped is stale until the reload below.
+  async function cloudServerSaveFailed(r, enabled, wasRunning, port) {
+    await loadCloud();
+    if (r && r.error === 'GATE_LOCKED') { toast('Save failed', 'The Cloud settings were not saved because the app is locked. Unlock the app first.', 'error'); return; }
+    if (!(port >= 1 && port <= 65535)) { toast('Save failed', (r && r.error) || 'Could not save Cloud settings.', 'error'); return; }
+    var verb = !enabled ? 'stopped' : wasRunning ? 'restarted' : 'started';
+    toast('Cloud settings saved — server not ' + verb, 'The new settings were saved, but the server could not be ' + verb + ': ' + ((r && r.error) || 'unknown error'), 'warning');
+  }
+
   function saveCloudServerSettings() {
     cloudServerSaveQueue = cloudServerSaveQueue.then(async function () {
       if (!api || typeof api.cloudServerSave !== 'function') { cloudMissing(); return; }
       try {
         var port = parseInt(($('cloudServerPort') || {}).value, 10);
-        var r = await api.cloudServerSave({ enabled: $('cloudServerEnabled') ? $('cloudServerEnabled').checked : false, port: port, accessMode: cloudServerAccess, ddnsHostname: ($('cloudServerDdns') || {}).value || '' });
+        var enabled = $('cloudServerEnabled') ? $('cloudServerEnabled').checked : false;
+        var wasRunning = cloudCfg && cloudCfg.server && cloudCfg.server.running;
+        var r = await api.cloudServerSave({ enabled: enabled, port: port, accessMode: cloudServerAccess, ddnsHostname: ($('cloudServerDdns') || {}).value || '' });
         if (r && r.success) { await loadCloud(); }
-        else toast('Save failed', (r && r.error) || 'Could not save Cloud settings.', 'error');
-      } catch (e) { toast('Save error', e && e.message ? e.message : 'Could not save Cloud settings.', 'error'); }
+        else await cloudServerSaveFailed(r, enabled, wasRunning, port);
+      } catch (e) { await loadCloud(); toast('Save error', e && e.message ? e.message : 'Could not save Cloud settings.', 'error'); }
     });
     return cloudServerSaveQueue;
   }
@@ -2053,7 +2071,8 @@
      15s probe timeout and fail with a network error. Server role:
      the host must be a live peer (a recent handshake); client
      role: the client must be online and the host must be the
-     server's tunnel address (.1 of the tunnel subnet). */
+     server's tunnel address — the configured server address when
+     the status carries it, else .1 of the tunnel subnet. */
   async function wgTunnelUpFor(host) {
     if (!api || typeof api.wgGetStatus !== 'function') return { ok: false, error: 'WireGuard module is not available.' };
     try {
@@ -2065,8 +2084,30 @@
         return { ok: false, error: 'The WireGuard tunnel to ' + h + ' is not up — the peer is known but has not handshaken yet. Start the server on the other machine and check it connects.' };
       }
       if (st.client && st.client.tunnelIp && st.client.online) {
-        var parts = String(st.client.tunnelIp).split('.');
-        var serverIp = parts.length === 4 ? (parts[0] + '.' + parts[1] + '.' + parts[2] + '.1') : '';
+        // Gate = the tunnel address of the server this client
+        // connects to. wg-get-status already publishes it as
+        // tunnelServer.tunnelIp (main's single source of truth), so
+        // use that first; without it, fall back to .1 of the
+        // client's subnet — the app's convention (peers start at
+        // .2 because .1 is the server).
+        // LIMITATION (review #12): a remote server configured to a
+        // non-.1 address cannot be recognised here yet. No data the
+        // renderer already has carries the REMOTE server's
+        // configured address: the client config stores only the
+        // client's own tunnel IP + the server's public key, and
+        // st.server.address is THIS machine's own server config,
+        // not the remote server's (on a client-only machine it is
+        // the untouched default, in a different subnet — using it
+        // as the gate would break the check, not fix it).
+        // Recognising a non-.1 remote server needs the server to
+        // advertise its tunnel address — a main-side change, e.g.
+        // via the Cloud probe — and no new IPC channel was invented
+        // for it here. Until then the .1 fallback stands.
+        var serverIp = (st.tunnelServer && st.tunnelServer.tunnelIp) || '';
+        if (!serverIp) {
+          var parts = String(st.client.tunnelIp).split('.');
+          serverIp = parts.length === 4 ? (parts[0] + '.' + parts[1] + '.' + parts[2] + '.1') : '';
+        }
         if (h === serverIp) return { ok: true };
         return { ok: false, error: 'The WireGuard tunnel is up, but the server address ' + h + ' is not the tunnel server (' + serverIp + '). Pick the server from the WireGuard peer list.' };
       }
@@ -4114,7 +4155,14 @@
   // and the toast carries the real outcome.
   async function confirmVpnCredentialSaved(kind) {
     var vr = await refreshVpnApiCredsStatus(true);
-    if (vr && vr.valid && vr.missingScopes && vr.missingScopes.length) toast('VPN', kind + ' saved and verified, but it is missing the ' + vr.missingScopes.join(', ') + ' scope — route approval will fail until the scope is added.', 'warning');
+    if (vr && vr.valid && vr.missingScopes && vr.missingScopes.length) {
+      // Same scope-check wording as refreshVpnApiCredsStatus: only a
+      // missing WRITE scope (devices:routes) blocks route approval;
+      // a missing READ scope only means the app cannot read that
+      // state. Never a blanket "approval will fail".
+      var missingWriteRoute = vr.missingScopes.indexOf('devices:routes') >= 0;
+      toast('VPN', kind + ' saved and verified, but the scope check found it is missing the ' + vr.missingScopes.join(', ') + ' scope' + (vr.missingScopes.length > 1 ? 's' : '') + (missingWriteRoute ? ' — route approval needs that scope and will fail until it is added.' : ' — the app cannot read the state those scopes cover until they are added.'), 'warning');
+    }
     else if (vr && vr.valid) toast('VPN', kind + ' saved and verified — it works with the Tailscale API.', 'success');
     else if (vr) toast('VPN', kind + ' saved, but it does not work: ' + (vr.error || 'could not verify it.'), 'error');
     else toast('VPN', kind + ' saved.', 'success');
@@ -4203,8 +4251,16 @@
         // every 15-second poll, and the old unconditional save rewrote
         // settings.json four times a minute forever, even when the
         // state had not moved at all.
-        var wantKeyExpiry = r.disabled ? { keyExpiryDisabled: true, autoDisableKeyExpiry: true } : { keyExpiryDisabled: false };
+        // An explicit opt-out must survive the poll: when the user
+        // turned the auto-disable off (autoDisableKeyExpiry false),
+        // the API reporting disabled must NOT flip the flag back to
+        // true — the poll records the API state (keyExpiryDisabled)
+        // and leaves the user's choice alone. Only a user who never
+        // opted out gets autoDisableKeyExpiry true written.
         var curVpn = (settings.vpn && typeof settings.vpn === 'object') ? settings.vpn : {};
+        var wantKeyExpiry = r.disabled
+          ? { keyExpiryDisabled: true, autoDisableKeyExpiry: curVpn.autoDisableKeyExpiry === false ? false : true }
+          : { keyExpiryDisabled: false };
         var keyExpiryChanged = Object.keys(wantKeyExpiry).some(function (k) { return curVpn[k] !== wantKeyExpiry[k]; });
         if (keyExpiryChanged) await saveVpnSettings(wantKeyExpiry);
       } else {
@@ -4264,7 +4320,18 @@
         if (r.missingScopes && r.missingScopes.length) {
           var missing = r.missingScopes.join(', ');
           setWord('· Connected — missing scopes: ' + missing, 'vpn-creds-bad');
-          setLine('Connected — the ' + via + ' works with the Tailscale API, but it is missing the ' + missing + ' scope, so route approval will fail. ' + (r.via === 'oauth' ? 'Add the scope to the OAuth client in the Tailscale admin console (Settings → Trust credentials), then save it again.' : 'The user who created this token cannot read routes — use a token from a user who can, or an OAuth client with the scope.'));
+          // Scope-check wording only: the probe reports which scopes
+          // are missing, it does not prove a write operation will
+          // fail. A missing READ scope (devices:*:read) only means
+          // the app cannot read that state; only a missing WRITE
+          // scope (devices:routes) blocks route approval itself.
+          // Say which one it is — never a blanket "approval will
+          // fail" for a read-scope gap.
+          var missingWriteRoute = r.missingScopes.indexOf('devices:routes') >= 0;
+          var scopeNote = missingWriteRoute
+            ? 'Route approval needs the devices:routes scope, so approval will fail until it is added.'
+            : 'The app cannot read the state those scopes cover, so it cannot confirm or approve routes automatically.';
+          setLine('Connected — the ' + via + ' works with the Tailscale API, but the scope check found it is missing the ' + missing + ' scope' + (r.missingScopes.length > 1 ? 's' : '') + '. ' + scopeNote + ' ' + (r.via === 'oauth' ? 'Add the scope to the OAuth client in the Tailscale admin console (Settings → Trust credentials), then save it again.' : 'Use a token from a user who has the scope, or an OAuth client with the scope.'));
           return { valid: true, via: r.via, missingScopes: r.missingScopes };
         }
         setWord('· Connected', 'vpn-creds-ok');
@@ -4342,7 +4409,16 @@
     };
     if (vpnRoutesApprovedHint && vpnRoutesApprovedHint.subnet === st.lanSubnet && Date.now() - vpnRoutesApprovedHint.at < 60000) { showApproved(); return; }
     var auth = vpnAuth();
-    if (!auth || !api || typeof api.vpnGetRoutes !== 'function') { showWaiting(); return; }
+    // No credential saved (or no routes API): the note must keep a
+    // stored failure reason instead of a bare "waiting…" — the
+    // reason stays visible until it is fixed, same as the throttled
+    // branch below. Only with no reason stored does the bare
+    // waiting text show.
+    if (!auth || !api || typeof api.vpnGetRoutes !== 'function') {
+      if (vpnRoutesLastFailure) showWaiting('Advertising ' + st.lanSubnet + ' — ' + vpnRoutesLastFailure + ' — approve it in the Tailscale admin console.');
+      else showWaiting();
+      return;
+    }
     try {
       var r = await api.vpnGetRoutes(auth);
       if (!r || !r.success) { vpnRoutesLastFailure = 'could not read the route state: ' + ((r && r.error) || 'unknown error'); showWaiting('Advertising ' + st.lanSubnet + ' — ' + vpnRoutesLastFailure + ' — approve it in the Tailscale admin console.'); return; }
@@ -4708,7 +4784,7 @@
     var peers = (wgStatusCache && wgStatusCache.peers) || [];
     var ts = wgStatusCache && wgStatusCache.tunnelServer;
     var known = peers.some(function (p) { return p.tunnelIp === peerTunnelIp; }) || (ts && ts.tunnelIp === peerTunnelIp);
-    if (!known) return fail('The remote gateway (' + peerTunnelIp + ') is not a WireGuard peer yet — add it first (with the add-peer form, or over Cloud join), then save.');
+    if (!known) return fail('The remote gateway (' + peerTunnelIp + ') is not a WireGuard peer yet — add it first in the WireGuard view, with the Add peer form (public key, endpoint host, port), then save.');
     /* The form sends just the mode, the mapping rows and the
        picked peer: the subnets, the gateway LAN address and the
        far virtual address are auto-detected / auto-picked in main,
@@ -5427,8 +5503,13 @@
         // Starting applies the port shown in the field first — changing
         // the port and pressing Start must not silently start the old one.
         var port = parseInt(($('cloudServerPort') || {}).value, 10);
-        var saved = await api.cloudServerSave({ enabled: $('cloudServerEnabled') ? $('cloudServerEnabled').checked : true, port: port, accessMode: cloudServerAccess, ddnsHostname: ($('cloudServerDdns') || {}).value || '' });
-        if (!saved || !saved.success) { toast('Save failed', (saved && saved.error) || 'Could not save Cloud settings.', 'error'); return; }
+        var enabled = $('cloudServerEnabled') ? $('cloudServerEnabled').checked : true;
+        var saved = await api.cloudServerSave({ enabled: enabled, port: port, accessMode: cloudServerAccess, ddnsHostname: ($('cloudServerDdns') || {}).value || '' });
+        // Same failure handling as the auto-save (fix #17): reload so
+        // the checkbox/pill show the true saved state, and say
+        // distinctly whether the save itself failed or the server
+        // could not be started with the saved settings.
+        if (!saved || !saved.success) { await cloudServerSaveFailed(saved, enabled, running, port); return; }
         var r = await api.cloudServerStart();
         if (r && r.success) { toast('Server started', 'The Cloud server is running.', 'success'); await loadCloud(); }
         else toast('Server error', (r && r.error) || 'Could not start the server.', 'error');
@@ -5861,6 +5942,16 @@
     try {
       var r = await api.wgSetServerSettings({ address: addr, listenPort: port });
       if (r && r.success) toast('Server settings saved', 'Tunnel address ' + r.address + ', UDP port ' + r.listenPort + (r.restarted ? ' — the running server was rebuilt with them.' : ' — they apply the next time the server starts.'), 'success');
+      else if (r && r.success === false && typeof r.address === 'string' && typeof r.error === 'string' && r.error.indexOf('Settings saved, but') === 0) {
+        // Saved-but-rebuild-failed (fix #17): main saves the new
+        // address/port BEFORE it tries to rebuild the running
+        // server, so the values ARE saved — only the rebuild failed.
+        // The old 'Save failed' title pretended the save didn't
+        // happen. Say so honestly; the body already carries the
+        // rebuild reason, and loadWireGuard below shows the true
+        // saved values.
+        toast('Server settings saved — but not rebuilt', r.error, 'warning');
+      }
       else toast('Save failed', (r && r.error) || 'Could not save the server settings.', 'error');
     } catch (e) { toast('Save failed', e && e.message ? e.message : 'Could not save the server settings.', 'error'); }
     await loadWireGuard();

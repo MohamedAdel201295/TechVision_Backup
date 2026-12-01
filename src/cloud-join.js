@@ -78,7 +78,6 @@ const JOIN_REQUEST_TTL_MS = 60 * 60 * 1000; // 1 hour
 const MAX_DEVICE_NAME_LENGTH = 64;
 const API_TIMEOUT_MS = 15000;
 const REQUEST_ID_RE = /^[0-9a-f]{32}$/;
-const ENDPOINT_RE = /^[A-Za-z0-9.-]+:\d{1,5}$/;
 const TUNNEL_IP_RE = /^10\.0\.0\.(\d{1,3})$/;
 
 /* ---------- validation ---------- */
@@ -101,11 +100,21 @@ function validateJoinRequestBody(body) {
   return { ok: true, deviceName: v.name, publicKey: body.publicKey };
 }
 
+/* Extra lines ride through verbatim — except a line whose key
+   restates a structural key the builders already write (PrivateKey,
+   PublicKey, Address, ListenPort, AllowedIPs, Endpoint,
+   PersistentKeepalive, DNS, PresharedKey, MTU): the builders write
+   those lines themselves, so a restated one would land twice in
+   the .conf and the second value would silently win. Same rule as
+   wireguard.js extraLines. */
+const STRUCTURAL_EXTRA_KEYS = new Set(['privatekey', 'publickey', 'address', 'listenport', 'allowedips', 'endpoint', 'persistentkeepalive', 'dns', 'presharedkey', 'mtu']);
 function cleanExtraLines(v) {
   if (v == null) return [];
   if (!Array.isArray(v)) throw new Error('Extra config lines must be an array of "Key = value" strings.');
   for (const l of v) {
     if (typeof l !== 'string' || /[\r\n]/.test(l) || l.indexOf('=') < 1 || !l.trim()) throw new Error('Invalid extra config line: "' + String(l).slice(0, 60) + '"');
+    const key = l.slice(0, l.indexOf('=')).trim().toLowerCase();
+    if (STRUCTURAL_EXTRA_KEYS.has(key)) throw new Error('Extra config line "' + l.trim().slice(0, 60) + '" restates ' + l.slice(0, l.indexOf('=')).trim() + ' — set it through the normal field instead of an extra line.');
   }
   return v.map((l) => l.trim());
 }
@@ -322,7 +331,7 @@ async function approveJoinRequest(store, id, deps) {
   if (!wireguard.isWgKey(entry.publicKey)) return { success: false, error: 'Stored public key is not a valid WireGuard key.' };
   if (!wireguard.isWgKey(d.serverPublicKey)) return { success: false, error: 'The WireGuard server has no valid public key yet. Start the server first.' };
   const endpoint = String(d.endpoint || '').trim();
-  if (!ENDPOINT_RE.test(endpoint)) return { success: false, error: 'No public address for this server yet. Set the endpoint (public IP or DDNS hostname) in the Server panel first.' };
+  if (!wireguard.isValidEndpoint(endpoint)) return { success: false, error: 'No public address for this server yet. Set the endpoint (public IP or DDNS hostname) in the Server panel first.' };
   let extraInterfaceLines = [], extraPeerLines = [];
   try {
     extraInterfaceLines = cleanExtraLines(d.extraInterfaceLines);
@@ -604,7 +613,7 @@ async function buildClientConfigFromApproval(approval, privateKey, opts) {
   if (!approval || typeof approval !== 'object') return { success: false, error: 'No approval to build a config from.' };
   if (!wireguard.isWgKey(privateKey)) return { success: false, error: 'Client private key is not a valid WireGuard key.' };
   if (!wireguard.isWgKey(approval.serverPublicKey)) return { success: false, error: 'Server public key in the approval is not a valid WireGuard key.' };
-  if (!ENDPOINT_RE.test(String(approval.endpoint || '').trim())) return { success: false, error: 'Endpoint in the approval is not host:port.' };
+  if (!wireguard.isValidEndpoint(String(approval.endpoint || '').trim())) return { success: false, error: 'Endpoint in the approval is not host:port.' };
   const tunnelIp = wireguard.tunnelIpOf(approval.tunnelIp || '');
   if (!tunnelIp || !TUNNEL_IP_RE.test(tunnelIp)) return { success: false, error: 'Tunnel address in the approval is not valid.' };
   let extraInterfaceLines = [], extraPeerLines = [];

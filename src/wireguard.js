@@ -265,12 +265,21 @@ function withCidr(addr, fallbackPrefix) {
    verbatim "Key = value" lines for the [Interface] / [Peer] sections
    (e.g. AmneziaWG's Jc/Jmin/Jmax/S1/S2 fields, once the obfuscation
    method is chosen). One line per string, no CR/LF, must contain '=' —
-   anything else throws instead of writing a broken .conf. */
+   anything else throws instead of writing a broken .conf. A line
+   whose key restates a structural key the builders already write
+   (PrivateKey, PublicKey, Address, ListenPort, AllowedIPs, Endpoint,
+   PersistentKeepalive, DNS, PresharedKey, MTU) is rejected too: the
+   builders write those lines themselves, so a restated one would
+   land twice in the .conf and the second value would silently win
+   (or break the parse) — the value belongs in the normal field. */
+const STRUCTURAL_EXTRA_KEYS = new Set(['privatekey', 'publickey', 'address', 'listenport', 'allowedips', 'endpoint', 'persistentkeepalive', 'dns', 'presharedkey', 'mtu']);
 function extraLines(v) {
   if (v == null) return [];
   if (!Array.isArray(v)) throw new Error('Extra config lines must be an array of "Key = value" strings.');
   for (const l of v) {
     if (typeof l !== 'string' || /[\r\n]/.test(l) || l.indexOf('=') < 1 || !l.trim()) throw new Error('Invalid extra config line: "' + String(l).slice(0, 60) + '"');
+    const key = l.slice(0, l.indexOf('=')).trim().toLowerCase();
+    if (STRUCTURAL_EXTRA_KEYS.has(key)) throw new Error('Extra config line "' + l.trim().slice(0, 60) + '" restates ' + l.slice(0, l.indexOf('=')).trim() + ' — set it through the normal field instead of an extra line.');
   }
   return v.map((l) => l.trim());
 }
@@ -431,7 +440,7 @@ function buildClientConf(opts) {
   const o = opts || {};
   if (!isWgKey(o.privateKey)) throw new Error('Client private key is not a valid WireGuard key.');
   if (!isWgKey(o.serverPublicKey)) throw new Error('Server public key is not a valid WireGuard key.');
-  if (!o.endpoint || typeof o.endpoint !== 'string' || !/^[A-Za-z0-9.-]+:\d{1,5}$/.test(o.endpoint.trim())) throw new Error('Endpoint must be host:port, e.g. 203.0.113.10:51820.');
+  if (!o.endpoint || typeof o.endpoint !== 'string' || !isValidEndpoint(o.endpoint)) throw new Error('Endpoint must be host:port, e.g. 203.0.113.10:51820.');
   const extraIface = extraLines(o.extraInterfaceLines);
   const extraPeer = extraLines(o.extraPeerLines);
   const lines = [
@@ -663,6 +672,12 @@ async function uninstallTunnelService(name) {
 async function setPeer(iface, publicKey, allowedIPs, endpoint) {
   if (!isWgKey(publicKey)) return { success: false, error: 'Not a valid WireGuard public key.' };
   if (!allowedIPs || typeof allowedIPs !== 'string') return { success: false, error: 'No address for this peer.' };
+  // Defense in depth: validate before the value reaches the `wg`
+  // CLI — a garbage AllowedIPs must fail closed here with a clean
+  // validation error, never be passed to the CLI. Callers that
+  // cannot afford a throw (the NAT peer-route hooks) convert it
+  // back into a { success: false } result.
+  validateAllowedIPs(allowedIPs);
   const args = ['set', iface, 'peer', publicKey];
   if (endpoint) {
     if (!isValidEndpoint(endpoint)) return { success: false, error: 'Not a valid endpoint (host:port).' };

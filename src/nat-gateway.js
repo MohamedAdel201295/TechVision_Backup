@@ -737,6 +737,12 @@ function detectLanInterface(config, interfaces) {
  * Extracted so it is testable without admin rights. */
 function buildSetupScript(config, interfaceName) {
   if (!interfaceName || typeof interfaceName !== 'string') throw new Error('No LAN interface for the NAT setup.');
+  // Fail closed: the farVirtIp is interpolated verbatim into an
+  // elevated PowerShell script, so a value that is not a strict
+  // IPv4 address must never reach the script text — validate it
+  // here at the script builder too, not only in validateNatConfig
+  // (a caller that builds a config by hand could skip that).
+  if (config && config.farVirtIp && !isValidIp(config.farVirtIp)) throw new Error('farVirtIp "' + String(config.farVirtIp).slice(0, 60) + '" is not a valid IPv4 address.');
   // Single-quoted (literal) strings only: PowerShell evaluates
   // $(...) and backtick escapes inside double-quoted strings, and
   // the interface name can arrive from an imported config file —
@@ -765,6 +771,9 @@ function buildSetupScript(config, interfaceName) {
  * teardown). */
 function buildTeardownScript(config, interfaceName) {
   if (!interfaceName || typeof interfaceName !== 'string') throw new Error('No LAN interface for the NAT teardown.');
+  // Same fail-closed farVirtIp check as buildSetupScript: the value
+  // is interpolated verbatim into an elevated script.
+  if (config && config.farVirtIp && !isValidIp(config.farVirtIp)) throw new Error('farVirtIp "' + String(config.farVirtIp).slice(0, 60) + '" is not a valid IPv4 address.');
   // Single-quoted (literal) strings only — same reason as
   // buildSetupScript: the interface name can come from an imported
   // config and must never sit in a double-quoted PowerShell string.

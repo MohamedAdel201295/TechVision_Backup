@@ -31,6 +31,11 @@ try { selfsigned = require('selfsigned'); } catch (e) { selfsigned = null; }
 const SCRYPT_OPTS = { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
 const SCRYPT_OPTS_LEGACY = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
 const TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
+// Absolute session cap (fix #5, 2026-12-01): a token dies 7 days
+// after creation no matter how active it was — the 12h sliding
+// expiry alone let a token live forever while the client kept
+// using it.
+const TOKEN_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_LOGIN_FAILS = 5;
 const LOCKOUT_MS = 10 * 60 * 1000;
 // DAV auth cache: a correct Basic credential is re-verified with a
@@ -125,12 +130,14 @@ function certSans(certPem) {
 // which is exactly why `net use` failed with error 1244), or when
 // the DDNS hostname was added/changed and is not in the cert yet, or
 // when the DDNS hostname recorded on the cert at issuance no longer
-// matches the configured one (changed or removed since).
+// matches the configured one (changed or removed since). The same
+// rule applies to the WireGuard tunnel address (tunnelIp, WG mode
+// only — null elsewhere): see the WG block at the end of the function.
 // Nothing else regenerates it: LAN addresses come and go (a VPN
 // going up/down adds/removes interfaces), and churning the
 // fingerprint on every such change would force every client to
 // re-trust for no reason.
-function certNeedsRegen(cfg) {
+function certNeedsRegen(cfg, tunnelIp) {
   if (!cfg.cert || !cfg.cert.cert) return true;
   const sans = certSans(cfg.cert.cert);
   if (!sans.hasSans) return true;
@@ -157,6 +164,19 @@ function certNeedsRegen(cfg) {
     const dns = sans.dns.map(function (n) { return String(n).toLowerCase(); });
     if (dns.indexOf(tsName) < 0) return true;
   }
+  // WireGuard mode (fix #2, 2026-12-01): the tunnel address is the
+  // ONLY address a WG client connects by, so it must be an IP SAN —
+  // same one-regen rule as the DDNS/Tailscale names. tunnelIp is
+  // null outside WG mode, so this never fires there; a cert issued
+  // before this fix has no recorded tunnelAddress, so the SAN check
+  // below is what triggers its one regen. A tunnel address that
+  // changed (or was removed) since issuance regenerates once, and
+  // clients re-trust once, exactly as for a DDNS change.
+  const wgIp = String(tunnelIp || '').trim();
+  if (wgIp) {
+    if (typeof cfg.cert.tunnelAddress === 'string' && cfg.cert.tunnelAddress !== wgIp) return true;
+    if (sans.ips.indexOf(wgIp) < 0) return true;
+  }
   return false;
 }
 
@@ -181,7 +201,7 @@ function certCoversHost(certPem, host) {
   return sans.dns.map(function (n) { return String(n).toLowerCase(); }).indexOf(h) >= 0;
 }
 
-function certExtensions(cfg, publicIp) {
+function certExtensions(cfg, publicIp, tunnelIp) {
   const altNames = [];
   const seen = new Set();
   const addDns = (v) => { const k = 'd:' + v; if (v && !seen.has(k)) { seen.add(k); altNames.push({ type: 2, value: v }); } };
@@ -196,6 +216,11 @@ function certExtensions(cfg, publicIp) {
   // when a second user hits error 1219. Without the DNS SAN here,
   // `net use` under this name fails with System error 1244.
   addDns(String((cfg && cfg.tailscaleHostname) || '').trim());
+  // The WireGuard tunnel address (WG mode only — null elsewhere):
+  // a WG client connects by this address alone, so without the IP
+  // SAN here `net use` under it fails with System error 1244, the
+  // same hole the DDNS/Tailscale SANs above already close.
+  addIp(String(tunnelIp || '').trim());
   if (publicIp) addIp(publicIp);
   // Same basicConstraints/keyUsage as the old default extensions —
   // only the subjectAltName list is new, so pinning behaviour does
@@ -207,8 +232,8 @@ function certExtensions(cfg, publicIp) {
   ];
 }
 
-async function ensureCert(cfg) {
-  if (cfg.cert && cfg.cert.cert && cfg.cert.key && cfg.cert.fingerprint && !certNeedsRegen(cfg)) return cfg.cert;
+async function ensureCert(cfg, tunnelIp) {
+  if (cfg.cert && cfg.cert.cert && cfg.cert.key && cfg.cert.fingerprint && !certNeedsRegen(cfg, tunnelIp)) return cfg.cert;
   if (!selfsigned) {
     throw new Error('The "selfsigned" package is not installed. Run "npm install" in the project folder, then start the server again.');
   }
@@ -218,13 +243,14 @@ async function ensureCert(cfg) {
   let publicIp = null;
   try { publicIp = await detectPublicIP(); } catch (e) { publicIp = null; }
   const attrs = [{ name: 'commonName', value: os.hostname() || 'TechVision-Cloud' }];
-  const pems = selfsigned.generate(attrs, { days: 3650, keySize: 2048, algorithm: 'sha256', extensions: certExtensions(cfg, publicIp) });
+  const pems = selfsigned.generate(attrs, { days: 3650, keySize: 2048, algorithm: 'sha256', extensions: certExtensions(cfg, publicIp, tunnelIp) });
   cfg.cert = {
     cert: pems.cert,
     key: pems.private,
     fingerprint: fingerprintOfCertPem(pems.cert),
     ddnsHostname: String(cfg.ddnsHostname || '').trim().toLowerCase(),
     tailscaleHostname: String(cfg.tailscaleHostname || '').trim().toLowerCase(),
+    tunnelAddress: String(tunnelIp || '').trim(),
   };
   return cfg.cert;
 }
@@ -282,8 +308,8 @@ class CloudServer {
     this.bindAddress = null; // the address start() actually bound on
     this.httpsServer = null;
     this.port = 0;
-    this.sessions = new Map(); // token -> { user, root, canWrite, expiresAt }
-    this.loginFails = new Map(); // ip -> { fails, lockedUntil, lastFailAt }
+    this.sessions = new Map(); // token -> { user, root, canWrite, expiresAt, createdAt }
+    this.loginFails = new Map(); // '<endpoint>:<ip>' -> { fails, lockedUntil, lastFailAt } — login and DAV counted separately (fix #7), so a lockout on one endpoint never 429s the other
     this._davAuthCache = new Map(); // SHA-256 of Basic token -> { name, passHash, expiresAt } (in-memory only)
     this._davLocks = new Map(); // absolute path -> { token, expiresAt, owner } (WebDAV LOCK, in-memory only)
     this._uploadsInFlight = new Set(); // dest paths with an upload running
@@ -523,20 +549,20 @@ class CloudServer {
   }
 
   // The WireGuard server tunnel address this machine holds, bare IPv4
-  // (no /24): the configured wireguard.json server.address when one
-  // was supplied (main passes a getter for it), else the WireGuard
-  // module's own default server address — one source of truth, not
-  // a second hardcoded copy. Null when no usable address exists.
+  // (no /24): the configured wireguard.json server.address ONLY, as
+  // returned by the strict getter main passes at construction (null
+  // when unset). There is deliberately NO fallback to the WireGuard
+  // module's own default server address (10.0.0.1) here: that default
+  // is a WireGuard-side value, and binding/listening on it when
+  // nothing configured it would advertise an address no tunnel
+  // holds. Null means "no tunnel address available" — in WG mode
+  // listenAddress() then refuses to start (fail-closed) instead of
+  // silently falling back to any default.
   _tunnelAddress() {
     let addr = null;
     try { addr = typeof this.tunnelAddress === 'function' ? this.tunnelAddress() : this.tunnelAddress; } catch (e) { addr = null; }
     addr = String(addr || '').trim().split('/')[0];
     if (net.isIP(addr) === 4) return addr;
-    try {
-      const wg = require('./wireguard.js');
-      const d = String((wg && wg.SERVER_ADDRESS) || '').split('/')[0];
-      if (net.isIP(d) === 4) return d;
-    } catch (e) {}
     return null;
   }
 
@@ -566,7 +592,12 @@ class CloudServer {
     if (this.httpsServer) return this.status();
     const scfg = this._serverCfg();
     const host = this.listenAddress();
-    await ensureCert(scfg);
+    // In WG mode the listen address IS the tunnel address (and
+    // listenAddress() just threw if there is none), so thread it
+    // into cert generation from this same strict source: the cert
+    // must carry it as an IP SAN (fix #2). Other modes pass null.
+    const tunnelIp = String((scfg.accessMode) || 'normal') === 'wireguard' ? host : null;
+    await ensureCert(scfg, tunnelIp);
     this.onConfigChange();
     const port = scfg.port || 8443;
     const server = https.createServer({ key: scfg.cert.key, cert: scfg.cert.cert }, (req, res) => {
@@ -639,7 +670,16 @@ class CloudServer {
     });
   }
 
-  _lockInfo(ip) {
+  // Per-endpoint lockout (fix #7, 2026-12-01): /api/login and DAV
+  // failures are counted separately ('login' vs 'dav'), so a login
+  // lockout no longer 429s DAV and vice versa — a locked-out API
+  // login used to block a mapped drive's playback auth from the
+  // same IP, and the reverse. Thresholds are unchanged (5 fails ->
+  // 10-minute lockout), and the audit lines are unchanged in format
+  // (IP + user, never the password). The map key is '<endpoint>:<ip>'.
+  _lockKey(ip, kind) { return (kind || 'login') + ':' + ip; }
+
+  _lockInfo(ip, kind) {
     // Prune stale entries so the map does not grow forever: expired
     // locks and fail counts older than an hour.
     const now = Date.now();
@@ -648,13 +688,14 @@ class CloudServer {
       const recent = rec.lastFailAt && (now - rec.lastFailAt) <= 60 * 60 * 1000;
       if (!locked && !recent) this.loginFails.delete(k);
     }
-    const rec = this.loginFails.get(ip);
+    const rec = this.loginFails.get(this._lockKey(ip, kind));
     if (rec && rec.lockedUntil && Date.now() < rec.lockedUntil) return rec;
     return null;
   }
 
-  _noteLoginFail(ip) {
-    const rec = this.loginFails.get(ip) || { fails: 0, lockedUntil: 0, lastFailAt: 0 };
+  _noteLoginFail(ip, kind) {
+    const key = this._lockKey(ip, kind);
+    const rec = this.loginFails.get(key) || { fails: 0, lockedUntil: 0, lastFailAt: 0 };
     rec.fails += 1;
     rec.lastFailAt = Date.now();
     if (rec.fails >= MAX_LOGIN_FAILS) {
@@ -662,7 +703,13 @@ class CloudServer {
       rec.fails = 0;
       this._audit(ip, null, 'login locked out', `too many failed attempts (${MAX_LOGIN_FAILS})`);
     }
-    this.loginFails.set(ip, rec);
+    this.loginFails.set(key, rec);
+  }
+
+  // A successful login clears only that endpoint's fail count for
+  // the IP — the other endpoint's count (if any) stands.
+  _clearLoginFails(ip, kind) {
+    this.loginFails.delete(this._lockKey(ip, kind));
   }
 
   _auth(req) {
@@ -672,6 +719,15 @@ class CloudServer {
     const s = this.sessions.get(m[1]);
     if (!s) return null;
     if (Date.now() > s.expiresAt) { this.sessions.delete(m[1]); return null; }
+    // Absolute cap: a session dies 7 days after creation no matter
+    // how active it was — the sliding expiry below must never keep
+    // a token alive past it. Sessions minted before the cap existed
+    // carry no createdAt; grandfather them with a fresh 7-day window
+    // from first use after the upgrade instead of killing them at
+    // once. The expired session is deleted, so the next request
+    // gets a clean 401 (same as an idle-expired token).
+    if (s.createdAt == null) s.createdAt = Date.now();
+    if (Date.now() > s.createdAt + TOKEN_MAX_AGE_MS) { this.sessions.delete(m[1]); return null; }
     // Sliding expiry: an actively used session stays alive; only an
     // idle one dies after 12 hours.
     s.expiresAt = Date.now() + TOKEN_TTL_MS;
@@ -720,7 +776,7 @@ class CloudServer {
       // every rejected attempt after that was silent. Audit each
       // one (IP + lockout reason; no user is known yet — the body
       // has not been read — and no password is ever logged).
-      if (this._lockInfo(ip)) { this._audit(ip, null, 'login locked out', `too many failed attempts (${MAX_LOGIN_FAILS})`); this._sendJson(res, 429, { error: 'Too many failed logins. Try again later.' }); return; }
+      if (this._lockInfo(ip, 'login')) { this._audit(ip, null, 'login locked out', `too many failed attempts (${MAX_LOGIN_FAILS})`); this._sendJson(res, 429, { error: 'Too many failed logins. Try again later.' }); return; }
       let body;
       try { body = await this._readJsonBody(req); }
       catch (e) { this._sendJson(res, 400, { error: e.message }); return; }
@@ -739,7 +795,7 @@ class CloudServer {
         await verifyPassword(String(body.password || ''), DUMMY_CREDENTIALS.salt, DUMMY_CREDENTIALS.hash);
       }
       if (!ok) {
-        this._noteLoginFail(ip);
+        this._noteLoginFail(ip, 'login');
         this._audit(ip, String(body.user || ''), 'login failed', '');
         this._sendJson(res, 401, { error: 'Wrong user name or password.' });
         return;
@@ -747,10 +803,10 @@ class CloudServer {
       // Legacy-N hash verified: re-hash at the current N and persist
       // before issuing the token, so the next login uses the new N.
       if (legacy) this._migrateUserHash(user, String(body.password || ''));
-      this.loginFails.delete(ip);
+      this._clearLoginFails(ip, 'login');
       const token = crypto.randomBytes(32).toString('hex');
       const roots = this._userRoots(user);
-      this.sessions.set(token, { user: user.name, root: roots[0], roots, canWrite: !!user.canWrite, expiresAt: Date.now() + TOKEN_TTL_MS });
+      this.sessions.set(token, { user: user.name, root: roots[0], roots, canWrite: !!user.canWrite, expiresAt: Date.now() + TOKEN_TTL_MS, createdAt: Date.now() });
       this._audit(ip, user.name, 'login ok', '');
       this._sendJson(res, 200, { token });
       return;
@@ -791,7 +847,19 @@ class CloudServer {
       // at all. (The client re-orders with this name first and
       // also derives it locally when talking to an older server
       // that does not send it — see buildAltHosts.)
-      const addrs = lanIPs();
+      // WireGuard mode (fix #3, 2026-12-01): the server binds the
+      // tunnel address ONLY, so LAN IPs are unreachable by
+      // construction (LAN IP:8443 refuses) and must not be
+      // advertised — a client retrying under one would fail. The
+      // tunnel address goes FIRST: it is the only reachable
+      // alternate for the 1219 retry (buildAltHosts/mapDrive).
+      // DDNS / Tailscale name entries stay as-is.
+      const wgMode = String((this._serverCfg().accessMode) || 'normal') === 'wireguard';
+      const addrs = wgMode ? [] : lanIPs();
+      if (wgMode) {
+        const tun = this._tunnelAddress();
+        if (tun) addrs.push(tun);
+      }
       const ddns = this._serverCfg().ddnsHostname;
       if (ddns) addrs.push(ddns);
       const tsName = String(this._serverCfg().tailscaleHostname || '').trim();
@@ -1071,7 +1139,7 @@ class CloudServer {
     // fields as the other auth events. Lockout behaviour is
     // unchanged: still 5 counted fails -> 10-minute lockout per
     // socket IP, still 429 on further attempts.
-    if (this._lockInfo(ip)) {
+    if (this._lockInfo(ip, 'dav')) {
       this._audit(ip, name || null, 'dav login locked out', `too many failed attempts (${MAX_LOGIN_FAILS})`);
       this._sendJson(res, 429, { error: 'Too many failed logins. Try again later.' });
       return null;
@@ -1089,7 +1157,7 @@ class CloudServer {
       if (hit && hit.name === name && hit.passHash === user.passHash && hit.expiresAt > Date.now()) {
         // Sliding expiry: active playback keeps the entry alive.
         hit.expiresAt = Date.now() + DAV_AUTH_CACHE_TTL_MS;
-        this.loginFails.delete(ip);
+        this._clearLoginFails(ip, 'dav');
         const roots = this._userRoots(user);
         return { name: user.name, root: roots[0], roots, canWrite: !!user.canWrite };
       }
@@ -1117,7 +1185,7 @@ class CloudServer {
       // 5-wrong-passwords lockout itself is unchanged. The dummy
       // scrypt above still runs on this path, so timing reveals
       // nothing about whether the user exists.
-      if (m) this._noteLoginFail(ip);
+      if (m) this._noteLoginFail(ip, 'dav');
       this._audit(ip, name, 'dav login failed', '');
       res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="TechVision Cloud"', 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Wrong user name or password.' }));
@@ -1138,7 +1206,7 @@ class CloudServer {
       }
       this._davAuthCache.set(key, { name: user.name, passHash: user.passHash, expiresAt: Date.now() + DAV_AUTH_CACHE_TTL_MS });
     }
-    this.loginFails.delete(ip);
+    this._clearLoginFails(ip, 'dav');
     const roots = this._userRoots(user);
     return { name: user.name, root: roots[0], roots, canWrite: !!user.canWrite };
   }
