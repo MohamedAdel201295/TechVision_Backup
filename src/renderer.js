@@ -173,7 +173,7 @@
       if (!res || res.success === false) {
         if (res && res.error === 'GATE_LOCKED') toast('Settings not saved', 'The settings were not saved because the app is locked. Unlock the app first.', 'error');
         else toast('Settings not saved', (res && res.error) || 'Could not save settings.', 'error');
-        return;
+        return false;
       }
       settings = next;
       // A password just stored in the vault must not sit in the field
@@ -202,8 +202,10 @@
         var unlocked = await offerVaultUnlockThen(function () { saveSettings(); }, 'The vault is locked. Enter your master password to save the email password.');
         if (!unlocked) toast('Vault is locked', 'The password was not saved because the vault is locked.', 'warning');
       }
+      return true;
     } catch (e) {
       toast('Settings failed', e && e.message ? e.message : 'Could not save settings.', 'error');
+      return false;
     }
   }
 
@@ -2202,6 +2204,8 @@
       // cloudSelected below cannot lose the server name.
       var _conn = { serverId: selected.id, info: r.info, name: selected.name };
       cloudConns[selected.id] = _conn;
+      delete cloudDownConns[selected.id];
+      cloudReloginTriedByServer[selected.id] = false;
       cloudConn = _conn;
       cloudMapInvalidateCache();
       closeCloudConnect();
@@ -2251,7 +2255,7 @@
     if (targetId && api && typeof api.cloudClientDisconnect === 'function') {
       try { await api.cloudClientDisconnect(targetId); } catch (e) {}
     }
-    if (targetId) delete cloudConns[targetId];
+    if (targetId) { delete cloudConns[targetId]; delete cloudDownConns[targetId]; delete cloudReloginTriedByServer[targetId]; }
     var wasViewed = !!(cloudConn && cloudConn.serverId === targetId);
     if (wasViewed) {
       cloudStopPoller();
@@ -2303,6 +2307,12 @@
   var cloudLinkDown = false;
   var cloudReloginTried = false;
   var cloudLastSig = '';
+  // Connection objects of servers whose link is down (their badge is
+  // off, but the session object is kept so the badge can come back
+  // on its own once the server answers again). cloudDisconnect() clears
+  // both maps for its target, so a real disconnect is never resurrected.
+  var cloudDownConns = {};
+  var cloudReloginTriedByServer = {};
   // The "● Connected" badge on a server card is drawn from cloudConns,
   // and the poller is the only thing that learns a session died on its
   // own (server stopped, network cut): the banner already says
@@ -2312,12 +2322,18 @@
   // puts the entry back. The mapping itself is never touched here.
   function cloudMarkLinkDown(serverId) {
     if (serverId && cloudConns[serverId]) {
+      cloudDownConns[serverId] = cloudConns[serverId];
       delete cloudConns[serverId];
       renderCloudClientList();
     }
   }
   function cloudMarkLinkUp(serverId) {
-    if (serverId && cloudConn && cloudConn.serverId === serverId && !cloudConns[serverId]) {
+    if (!serverId || cloudConns[serverId]) return;
+    if (cloudDownConns[serverId]) {
+      cloudConns[serverId] = cloudDownConns[serverId];
+      delete cloudDownConns[serverId];
+      renderCloudClientList();
+    } else if (cloudConn && cloudConn.serverId === serverId) {
       cloudConns[serverId] = cloudConn;
       renderCloudClientList();
     }
@@ -2344,6 +2360,10 @@
     if (!api || typeof api.cloudClientList !== 'function') return;
     cloudPollBusy = true;
     try {
+      // The viewed server is polled below; the other connected servers
+      // get their own lightweight probe on the same cycle, so their
+      // badges follow their own hosts dying and coming back.
+      await cloudPollOtherServers();
       var r = await api.cloudClientList(cloudConn.serverId, cloudPath);
       if (r && r.success) {
         cloudMarkLinkUp(cloudConn.serverId);
@@ -2398,6 +2418,7 @@
       if (r && r.success) {
         var _reConn = { serverId: srv.id, info: r.info, name: srv.name };
         cloudConns[srv.id] = _reConn;
+        delete cloudDownConns[srv.id];
         cloudConn = _reConn;
         cloudMapInvalidateCache();
         cloudLinkDown = false;
@@ -2420,6 +2441,90 @@
       await cloudDisconnect();
     } catch (e) {
       if (!cloudLinkDown) { cloudLinkDown = true; cloudSetConnBanner(true, 'Disconnected — the server is not reachable. Retrying automatically…'); cloudUpdateToolbar(); cloudMarkLinkDown(srv.id); }
+    }
+  }
+
+  // Probe every connected server except the viewed one (the tick
+  // already polls that one): one root list per server per cycle.
+  // The banner belongs to the viewed connection and is never touched
+  // here — only the badges move. A dead session is re-logged-in the
+  // same way the viewed one is (saved password only, one attempt per
+  // incident); without a saved password the server disconnects, as
+  // the viewed one does.
+  async function cloudPollOtherServers() {
+    if (!api || typeof api.cloudClientList !== 'function') return;
+    var ids = {};
+    Object.keys(cloudConns).forEach(function (id) { ids[id] = true; });
+    Object.keys(cloudDownConns).forEach(function (id) { ids[id] = true; });
+    var viewedId = cloudConn && cloudConn.serverId;
+    var list = Object.keys(ids).filter(function (id) { return id !== viewedId; });
+    for (var i = 0; i < list.length; i++) {
+      var serverId = list[i];
+      try {
+        var r = await api.cloudClientList(serverId, '');
+        if (r && r.success) { cloudReloginTriedByServer[serverId] = false; cloudMarkLinkUp(serverId); }
+        else if (r && r.code === 'auth') { await cloudPollReloginServer(serverId); }
+        else if (r && r.code === 'unreachable') { cloudReloginTriedByServer[serverId] = false; cloudMarkLinkDown(serverId); }
+        // Any other error (e.g. a folder deleted on the server):
+        // leave the badge alone — a manual browse will surface it.
+      } catch (e) { cloudReloginTriedByServer[serverId] = false; cloudMarkLinkDown(serverId); }
+    }
+  }
+
+  async function cloudPollReloginServer(serverId) {
+    if (cloudReloginTriedByServer[serverId]) return;
+    cloudReloginTriedByServer[serverId] = true;
+    var srv = (cloudCfg && cloudCfg.clients || []).find(function (c) { return c.id === serverId; });
+    if (!srv || !srv.hasPassword) {
+      // No saved password: nothing automatic to do — disconnect and
+      // say so instead of looping on a dead session.
+      toast('Session expired', 'The server was restarted or the session ended. Press Connect on the server to sign in again.', 'error');
+      await cloudDisconnect(serverId);
+      return;
+    }
+    try {
+      // The renderer never holds the certificate itself — re-probe for
+      // it (the fingerprint must still match the trusted one).
+      var certPem = srv.certPem || null;
+      if (!certPem) {
+        var p = await api.cloudClientProbe(srv.host, srv.port);
+        if (!p || !p.success) {
+          cloudReloginTriedByServer[serverId] = false;
+          cloudMarkLinkDown(serverId);
+          return;
+        }
+        if (p.fingerprint !== srv.fingerprint) {
+          toast('Certificate changed', 'The server certificate does not match the trusted fingerprint. Remove the server and add it again.', 'error');
+          await cloudDisconnect(serverId);
+          return;
+        }
+        certPem = p.certPem;
+      }
+      var r = await api.cloudClientConnect({
+        serverId: srv.id, host: srv.host, port: srv.port,
+        certPem: certPem, user: srv.user, password: null,
+      });
+      if (r && r.success) {
+        var _reConn = { serverId: srv.id, info: r.info, name: srv.name };
+        cloudConns[srv.id] = _reConn;
+        delete cloudDownConns[srv.id];
+        cloudReloginTriedByServer[serverId] = false;
+        toast('Reconnected', srv.name + ' signed in again automatically.', 'success');
+        renderCloudClientList();
+        return;
+      }
+      if (r && /Cannot reach the server|did not answer in time/i.test(r.error || '')) {
+        // The server is down, not the password: keep retrying the
+        // list, and allow one fresh login attempt once it answers again.
+        cloudReloginTriedByServer[serverId] = false;
+        cloudMarkLinkDown(serverId);
+        return;
+      }
+      toast('Session expired', 'Could not sign in again automatically: ' + ((r && r.error) || 'unknown error') + ' — press Connect on the server to sign in again.', 'error');
+      await cloudDisconnect(serverId);
+    } catch (e) {
+      cloudReloginTriedByServer[serverId] = false;
+      cloudMarkLinkDown(serverId);
     }
   }
 
@@ -4019,6 +4124,15 @@
     try {
       var next = Object.assign({}, settings, { vpn: v });
       var res = await api.saveSettings(next);
+      // A refused save (the gate is locked, or any other error) must
+      // not look like a success: nothing was written, so keep the
+      // typed secrets in their fields and keep the in-vault flags
+      // false. Same shape as the saveSettings fix.
+      if (!res || res.success === false) {
+        if (res && res.error === 'GATE_LOCKED') toast('VPN', 'The Tailscale credential was not saved because the app is locked. Unlock the app first.', 'error');
+        else toast('VPN', 'The Tailscale credential was not saved: ' + ((res && res.error) || 'could not save settings.'), 'error');
+        return res;
+      }
       settings = next;
       // A secret just stored in the vault leaves the field: the next
       // save reads the fields, and a blank field means "keep it".
@@ -4785,9 +4899,19 @@
     if (brb) brb.addEventListener('click', function () { playManualRefreshAnim(); refreshJobs().then(function () { if (currentView === 'logs') renderLogs(currentLogTab); }); });
     $('themeToggle').addEventListener('click', async function () {
       var next = document.body.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+      var prevTheme = settings.theme || 'dark';
       applyTheme(next);
       if (api && typeof api.saveSettings === 'function') {
-        try { await api.saveSettings(Object.assign({}, settings, { theme: next })); settings.theme = next; } catch (e) { /* theme already applied visually */ }
+        try {
+          var res = await api.saveSettings(Object.assign({}, settings, { theme: next }));
+          if (!res || res.success === false) {
+            // The save was refused: revert the visual theme and keep
+            // the in-memory flag on the last-saved value.
+            applyTheme(prevTheme);
+            if (res && res.error === 'GATE_LOCKED') toast('Settings not saved', 'The theme was not saved because the app is locked. Unlock the app first.', 'error');
+            else toast('Settings not saved', (res && res.error) || 'Could not save settings.', 'error');
+          } else settings.theme = next;
+        } catch (e) { applyTheme(prevTheme); /* theme already applied visually */ }
       }
     });
     $('settingsBtn').addEventListener('click', function () { openSettings(); refreshVaultStatus(); });
@@ -4913,7 +5037,9 @@
     document.querySelectorAll('[data-settings-tab]').forEach(function (tab) {
       tab.addEventListener('click', function () { showSettingsView(tab.getAttribute('data-settings-tab')); });
     });
-    $('settingsSave').addEventListener('click', async function () { await saveSettings(); closeSettings(); });
+    // Close Settings only when the save actually succeeded: on a
+    // refused save the typed values must stay visible in their fields.
+    $('settingsSave').addEventListener('click', async function () { if (await saveSettings()) closeSettings(); });
     var etb = $('emailTestBtn');
     if (etb) etb.addEventListener('click', async function () {
       await saveSettings();
@@ -4926,12 +5052,23 @@
     });
     $('settingLightTheme').addEventListener('change', async function (ev) {
       var next = ev.target.checked ? 'light' : 'dark';
+      var prevTheme = settings.theme || 'dark';
       applyTheme(next);
       /* Persist on change: before this, toggling Light only changed the
          main window visually, settings.json still said dark, and the next
          New Job wizard opened black. Save immediately, like themeToggle. */
       if (api && typeof api.saveSettings === 'function') {
-        try { await api.saveSettings(Object.assign({}, settings, { theme: next })); settings.theme = next; } catch (e) { /* theme already applied visually */ }
+        try {
+          var res = await api.saveSettings(Object.assign({}, settings, { theme: next }));
+          if (!res || res.success === false) {
+            // The save was refused: revert the visual theme, the
+            // checkbox, and the in-memory flag to the last-saved value.
+            applyTheme(prevTheme);
+            ev.target.checked = (prevTheme === 'light');
+            if (res && res.error === 'GATE_LOCKED') toast('Settings not saved', 'The theme was not saved because the app is locked. Unlock the app first.', 'error');
+            else toast('Settings not saved', (res && res.error) || 'Could not save settings.', 'error');
+          } else settings.theme = next;
+        } catch (e) { applyTheme(prevTheme); ev.target.checked = (prevTheme === 'light'); }
       }
     });
     var cy = $('confirmYes'); if (cy) cy.addEventListener('click', function () { var cb = confirmCallback; closeConfirm(); if (cb) cb(); });
@@ -5132,7 +5269,10 @@
       // The credentials box opens at once, before the verify: the
       // verify can take a few seconds when the API is slow.
       var d0 = $('vpnApiCreds'); if (d0) d0.open = true;
-      if (res && res.secretsNotSaved && res.secretsNotSaved.indexOf('apiToken') >= 0) {
+      if (!res || res.success === false) {
+        // The save was refused (the error toast already showed) —
+        // do not verify or congratulate a credential that was not saved.
+      } else if (res && res.secretsNotSaved && res.secretsNotSaved.indexOf('apiToken') >= 0) {
         if (!res.needsMasterKey && !res.needsUnlock) toast('VPN', 'API token could not be saved.', 'error');
         // needsMasterKey / needsUnlock: the prompt or the unlock
         // modal is already showing; its retry saves and verifies.
@@ -5154,7 +5294,10 @@
       var sec = secInp ? secInp.value.trim() : '';
       var res2 = await saveVpnSettings({ oauthClientId: id, oauthClientSecret: sec });
       var d1 = $('vpnApiCreds'); if (d1) d1.open = true;
-      if (res2 && res2.secretsNotSaved && res2.secretsNotSaved.indexOf('oauthSecret') >= 0) {
+      if (!res2 || res2.success === false) {
+        // The save was refused (the error toast already showed) —
+        // do not verify or congratulate a credential that was not saved.
+      } else if (res2 && res2.secretsNotSaved && res2.secretsNotSaved.indexOf('oauthSecret') >= 0) {
         if (!res2.needsMasterKey && !res2.needsUnlock) toast('VPN', 'OAuth client could not be saved.', 'error');
         refreshVpnApiCredsStatus(true);
       } else if (id && sec) {
