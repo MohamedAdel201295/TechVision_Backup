@@ -4287,6 +4287,7 @@
     if (/refused the OAuth client/.test(e)) return 'OAuth client refused';
     if (/Could not reach the Tailscale API|did not answer in time/.test(e)) return 'could not reach the Tailscale API';
     if (/vault is locked/i.test(e)) return 'vault is locked';
+    if (/could not be moved to the vault/.test(e)) return 'could not be moved to the vault';
     if (/No API credential/.test(e)) return 'no credentials saved';
     if (/Connect to Tailscale first/.test(e)) return 'connect to Tailscale first';
     if (/not installed/.test(e)) return 'Tailscale is not installed';

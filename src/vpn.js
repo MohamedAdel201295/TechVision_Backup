@@ -566,10 +566,10 @@ function authRefusedError(via, status, scope) {
 
 /* Does the saved credential actually work — and with which scopes?
    "Saved" says nothing about that, so the UI shows a word instead —
-   Connected or Disconnected. Any non-401/403 answer proves the
-   credential authenticates, so even a 404 (device id unknown — e.g.
-   never connected on this machine) counts as valid; only a refused
-   auth or a failed exchange means the credential itself is wrong.
+   Connected or Disconnected. Only a 2xx answer — or a 404 (device id
+   unknown — e.g. never connected on this machine) — proves the
+   credential authenticates; any other answer (a refused 401/403, a
+   500, or an unreachable API) leaves it unverified.
    But "Connected" proves auth only, NOT scopes — and the reads and
    the writes need DIFFERENT scopes. The device read needs
    devices:core:read and the routes read needs devices:routes:read,

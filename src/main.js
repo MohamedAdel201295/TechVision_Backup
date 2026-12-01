@@ -130,10 +130,30 @@ function closeGate() {
   notifyGateClosed();
 }
 
+// Migration failures from the last unlock (obs8 fix #6): a plaintext
+// password that could not be moved into the vault is never used, so a
+// failed migration used to look exactly like "no credentials saved".
+// The failures are kept here so the VPN status check can say what
+// actually happened. Reset on every unlock; only ever read while the
+// gate is open — every gate-open runs through afterVaultUnlocked
+// first, and the vpn-verify-api handler refuses while locked.
+let vaultMigrationFailures = [];
+// Plain-English labels for migration failure sections.
+function vaultMigrationSectionLabel(section) {
+  if (section === 'apiToken') return 'API token';
+  if (section === 'oauthSecret') return 'OAuth client secret';
+  if (section === 'smtp') return 'SMTP password';
+  if (section === 'cloud') return 'Cloud client password';
+  if (section === 'settings') return 'settings file';
+  return section || 'saved password';
+}
+
 function afterVaultUnlocked() {
   try {
+    vaultMigrationFailures = [];
     if (vaultKey) {
       const moved = vault.migrateLegacySecrets(app.getPath('userData'), vaultKey);
+      vaultMigrationFailures = (moved && Array.isArray(moved.failures)) ? moved.failures : [];
       if (moved.cloud || moved.smtp || moved.apiToken || moved.oauthSecret) {
         console.log('[Vault] Migrated plaintext passwords into the vault: ' + JSON.stringify(moved));
         appendAppLog('info', 'Moved saved passwords (Cloud, email, Tailscale) into the encrypted vault — they no longer sit in plain text in the settings files.');
@@ -141,6 +161,11 @@ function afterVaultUnlocked() {
         // field that migration just deleted from disk: drop it so the
         // record reads from the vault from now on.
         try { const cfg = getCloudConfig(); for (const c of (cfg.clients || [])) { if (c.passwordInVault) delete c.password; } } catch (e) {}
+      }
+      if (vaultMigrationFailures.length) {
+        const detail = vaultMigrationFailures.map((f) => vaultMigrationSectionLabel(f.section) + ': ' + (f.reason || 'unknown error')).join('; ');
+        console.log('[Vault] Migration failed — some saved passwords could not be moved to the vault and are NOT used: ' + detail + '. Re-enter them to save them again.');
+        appendAppLog('warn', 'Migration failed — could not move some saved passwords into the encrypted vault — they are still in plain text in the settings files and are NOT used: ' + detail + '. Re-enter them to save them again.');
       }
     }
   } catch (e) { console.log('[Vault] Migration failed: ' + (e && e.message ? e.message : e)); }
@@ -1590,9 +1615,12 @@ app.whenReady().then(() => {
   // #3 startup sweep: delete stale .tvtmp files left behind by a
   // crashed/interrupted restore. The sweep lives in tvb.js and runs
   // once, here, before any service starts. Guarded: a sweep failure
-  // can never block startup.
+  // can never block startup. It also covers the fixed default restore
+  // folder (obs8 fix #1): restore destinations are not recorded
+  // anywhere, so Documents/TechVision Restores is the only restore
+  // dir knowable at startup (before the entry gate).
   try {
-    if (tvb && typeof tvb.sweepStaleTvtmpFiles === 'function') tvb.sweepStaleTvtmpFiles();
+    if (tvb && typeof tvb.sweepStaleTvtmpFiles === 'function') tvb.sweepStaleTvtmpFiles([path.join(app.getPath('documents'), 'TechVision Restores')]);
   } catch (e) {}
   // Master-password model (2026-11-27): NO auto-unlock at startup.
   // The renderer asks for the master password on every launch. Any
@@ -4571,7 +4599,28 @@ ipcMain.handle('vpn-verify-api', async (event, auth) => {
         return { valid: false, error: 'The vault is locked — unlock it with your master password to use the saved credential.' };
       }
     }
-    return await vpn.verifyApiAuth(resolveVpnAuth(auth));
+    const resolved = resolveVpnAuth(auth);
+    const r = await vpn.verifyApiAuth(resolved);
+    // Obs8 fix #6: a credential that exists in plain text but could
+    // not be moved to the vault is never used, so verifyApiAuth
+    // reports the bare "No API credentials saved." — true of the
+    // vault, false of the user's saved credential. When the last
+    // unlock's migration failed for a VPN secret that is still
+    // missing here, say so instead: the user must re-enter it. Only
+    // when the result is invalid AND the failed secret is still
+    // missing — a credential that verifies (e.g. via OAuth while only
+    // the token failed) is never overridden, and a fresh install (no
+    // failures recorded) still gets the plain message.
+    if (!r.valid && vaultMigrationFailures.length) {
+      const missing = vaultMigrationFailures.filter((f) => (f.section === 'apiToken' && !resolved.apiToken) || (f.section === 'oauthSecret' && !resolved.clientSecret));
+      if (missing.length) {
+        const detail = missing.every((f) => f.reason === missing[0].reason)
+          ? (missing[0].reason || 'unknown error')
+          : missing.map((f) => vaultMigrationSectionLabel(f.section) + ': ' + (f.reason || 'unknown error')).join('; ');
+        return { valid: false, via: r.via || null, error: 'VPN credentials could not be moved to the vault (' + detail + ') — re-enter them below.', missingScopes: r.missingScopes || null };
+      }
+    }
+    return r;
   } catch (e) { return { valid: false, error: e && e.message ? e.message : 'Could not check the credentials.' }; }
 });
 ipcMain.handle('vpn-install-connect', async (event, adminCreds) => {

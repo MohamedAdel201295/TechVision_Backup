@@ -828,6 +828,22 @@ class CloudServer {
     return resolved;
   }
 
+  // Re-resolve the PARENT of a jailed path immediately before
+  // operating on it (TOCTOU fix #5, 2026-12-01): the final name
+  // stays lexical, so deleting / moving / copying a symlink itself
+  // touches the link, never follows it — the same reason the DAV
+  // PUT re-resolves only the parent (renaming onto an existing
+  // symlink replaces the link rather than following it). A parent
+  // swapped outside the root after _jail returns null here, so the
+  // operation refuses instead of landing outside. Returns
+  // { dir, base, full } or null when the parent escapes.
+  _resolveParentAtOpen(root, target) {
+    const dir = this._resolveAtOpen(root, path.dirname(target));
+    if (dir === null) return null;
+    const base = path.basename(target);
+    return { dir, base, full: path.join(dir, base) };
+  }
+
   async _handle(req, res) {
     const ip = this._clientIP(req);
     const u = new URL(req.url || '/', 'https://localhost');
@@ -1096,7 +1112,12 @@ class CloudServer {
         if (pathname === '/api/mkdir') {
           const r = resolve(body.path || '');
           if (r === null) throw new Error('Bad path.');
-          fs.mkdirSync(r.target, { recursive: true });
+          // TOCTOU fix (#5): mkdir under the re-resolved target —
+          // a symlink in the path swapped after _jail must not
+          // redirect the new folder outside the root.
+          const openTarget = this._resolveAtOpen(r.root, r.target);
+          if (openTarget === null) throw new Error('Bad path.');
+          fs.mkdirSync(openTarget, { recursive: true });
           this._audit(ip, session.user, 'mkdir', body.path || '');
           this._sendJson(res, 200, { ok: true });
           return;
@@ -1115,8 +1136,15 @@ class CloudServer {
           if (!to) throw new Error('Bad path.');
           if (to.target === from.target || to.target.startsWith(from.target + path.sep)) throw new Error('Cannot copy a folder into itself.');
           if (fs.existsSync(to.target)) throw new Error('A file or folder with that name already exists.');
-          fs.mkdirSync(path.dirname(to.target), { recursive: true });
-          fs.cpSync(from.target, to.target, { recursive: true, force: false, errorOnExist: true });
+          // TOCTOU fix (#5): copy between re-resolved parents —
+          // the final names stay lexical, so a symlink source is
+          // copied as a link, never followed, and a swapped parent
+          // cannot redirect the copy outside the root.
+          const fromOpen = this._resolveParentAtOpen(from.root, from.target);
+          const toOpen = this._resolveParentAtOpen(to.root, to.target);
+          if (!fromOpen || !toOpen) throw new Error('Bad path.');
+          fs.mkdirSync(toOpen.dir, { recursive: true });
+          fs.cpSync(fromOpen.full, toOpen.full, { recursive: true, force: false, errorOnExist: true });
           this._audit(ip, session.user, 'copy', (body.from || '') + ' -> ' + (body.to || ''));
           this._sendJson(res, 200, { ok: true });
           return;
@@ -1126,9 +1154,15 @@ class CloudServer {
           const r = resolve(body.path || '');
           if (r === null || !fs.existsSync(r.target)) throw new Error('Not found.');
           if (r.isRoot) throw new Error('Cannot delete the shared folder itself.');
-          const st = fs.statSync(r.target);
-          if (st.isDirectory()) fs.rmSync(r.target, { recursive: true, force: true });
-          else fs.unlinkSync(r.target);
+          // TOCTOU fix (#5): delete the re-resolved parent's
+          // lexical name — a swapped parent cannot redirect the
+          // delete outside the root, and a symlink itself is
+          // unlinked, never followed (lstat, not stat).
+          const open = this._resolveParentAtOpen(r.root, r.target);
+          if (open === null || !fs.existsSync(open.full)) throw new Error('Not found.');
+          const st = fs.lstatSync(open.full);
+          if (st.isDirectory()) fs.rmSync(open.full, { recursive: true, force: true });
+          else fs.unlinkSync(open.full);
           this._audit(ip, session.user, 'delete', body.path || '');
           this._sendJson(res, 200, { ok: true });
           return;
@@ -1139,8 +1173,15 @@ class CloudServer {
         if (from.isRoot) throw new Error('Cannot move the shared folder itself.');
         const to = resolve(body.to || '');
         if (!to) throw new Error('Bad path.');
-        fs.mkdirSync(path.dirname(to.target), { recursive: true });
-        fs.renameSync(from.target, to.target);
+        // TOCTOU fix (#5): rename between re-resolved parents —
+        // the final names stay lexical, so moving a symlink moves
+        // the link, renaming onto a symlink replaces the link, and
+        // a swapped parent cannot redirect the move outside.
+        const fromOpen = this._resolveParentAtOpen(from.root, from.target);
+        const toOpen = this._resolveParentAtOpen(to.root, to.target);
+        if (!fromOpen || !toOpen) throw new Error('Bad path.');
+        fs.mkdirSync(toOpen.dir, { recursive: true });
+        fs.renameSync(fromOpen.full, toOpen.full);
         this._audit(ip, session.user, 'rename', (body.from || '') + ' -> ' + (body.to || ''));
         this._sendJson(res, 200, { ok: true });
         return;
@@ -1312,8 +1353,32 @@ class CloudServer {
     let rest = pathname === '/dav' ? '' : pathname.slice(4);
     if (rest.startsWith('/')) rest = rest.slice(1);
     if (!rest) return '';
-    try { return decodeURIComponent(rest); }
-    catch (e) { return null; }
+    // Decode until stable (at most 5 passes) BEFORE the jail /
+    // traversal check: a double-encoded traversal (%252e%252e%252f
+    // -> %2e%2e%2f -> ../) must be rejected by _jail instead of
+    // landing as a literal file named '%2e%2e%2f...'. A decode that
+    // throws stops the loop and keeps the last good value, so a
+    // legit '%' in a name (e.g. '50%off.txt', sent as 50%25off.txt)
+    // still works, and a name that decodes to no '%' at all is
+    // stable after one pass. Tradeoff: a name that decodes into a
+    // traversal within the cap is rejected even if it was meant
+    // literally — a doubly-encoded '../' and a literal '%2e%2e%2f'
+    // filename are indistinguishable, and rejecting is the safe
+    // choice. (Same for a literal '%20' inside a name: it decodes
+    // to a space.) A first decode that throws outright is still a
+    // malformed path (400), as before.
+    let cur = rest;
+    let decoded = false;
+    for (let i = 0; i < 5; i++) {
+      let next;
+      try { next = decodeURIComponent(cur); }
+      catch (e) { break; }
+      decoded = true;
+      if (next === cur) break;
+      cur = next;
+    }
+    if (!decoded) return null;
+    return cur;
   }
 
   // Destination header of a MOVE/COPY: an absolute URI. Returns the
@@ -1644,7 +1709,12 @@ class CloudServer {
       if (fs.existsSync(target)) { this._sendJson(res, 405, { error: 'A file or folder with that name already exists.' }); return; }
       const parent = path.dirname(target);
       if (!fs.existsSync(parent) || !fs.statSync(parent).isDirectory()) { this._sendJson(res, 409, { error: 'Parent folder does not exist.' }); return; }
-      try { fs.mkdirSync(target); } catch (e) { this._sendJson(res, 500, { error: 'Could not create the folder.' }); return; }
+      // TOCTOU fix (#5): create under the re-resolved target — a
+      // symlink in the path swapped after _jail must not redirect
+      // the new folder outside the root.
+      const openTarget = this._resolveAtOpen(resolved.root, target);
+      if (openTarget === null) { this._sendJson(res, 409, { error: 'Parent folder does not exist.' }); return; }
+      try { fs.mkdirSync(openTarget); } catch (e) { this._sendJson(res, 500, { error: 'Could not create the folder.' }); return; }
       this._audit(ip, user.name, 'dav mkdir', rel);
       this._sendJson(res, 201, { ok: true });
       return;
@@ -1654,10 +1724,16 @@ class CloudServer {
       if (isRoot) { this._sendJson(res, 403, { error: 'Cannot delete the shared folder itself.' }); return; }
       if (!fs.existsSync(target)) { this._sendJson(res, 404, { error: 'Not found.' }); return; }
       if (!this._davLockCheck(target, req)) { this._sendJson(res, 423, { error: 'File is locked.' }); return; }
+      // TOCTOU fix (#5): delete the re-resolved parent's lexical
+      // name — a swapped parent cannot redirect the delete outside
+      // the root, and a symlink itself is unlinked, never followed
+      // (lstat, not stat).
+      const open = this._resolveParentAtOpen(resolved.root, target);
+      if (open === null || !fs.existsSync(open.full)) { this._sendJson(res, 404, { error: 'Not found.' }); return; }
       try {
-        const st = fs.statSync(target);
-        if (st.isDirectory()) fs.rmSync(target, { recursive: true, force: true });
-        else fs.unlinkSync(target);
+        const st = fs.lstatSync(open.full);
+        if (st.isDirectory()) fs.rmSync(open.full, { recursive: true, force: true });
+        else fs.unlinkSync(open.full);
       } catch (e) { this._sendJson(res, 500, { error: 'Could not delete.' }); return; }
       this._audit(ip, user.name, 'dav delete', rel);
       res.writeHead(204);
@@ -1690,23 +1766,30 @@ class CloudServer {
         const dstIsDir = fs.statSync(dest).isDirectory();
         if (srcIsDir !== dstIsDir) { this._sendJson(res, 409, { error: 'Cannot replace a file with a folder (or the other way round).' }); return; }
       }
+      // TOCTOU fix (#5): move/copy between re-resolved parents —
+      // the final names stay lexical, so a symlink source is moved
+      // / copied as a link, never followed, and a swapped parent
+      // cannot redirect the operation outside the root.
+      const srcOpen = this._resolveParentAtOpen(resolved.root, target);
+      const dstOpen = this._resolveParentAtOpen(destResolved.root, dest);
+      if (!srcOpen || !dstOpen) { this._sendJson(res, 409, { error: 'Destination folder does not exist.' }); return; }
       try {
         if (destExists) {
-          const dst = fs.statSync(dest);
-          if (dst.isDirectory()) fs.rmSync(dest, { recursive: true, force: true });
-          else fs.unlinkSync(dest);
+          const dst = fs.lstatSync(dstOpen.full);
+          if (dst.isDirectory()) fs.rmSync(dstOpen.full, { recursive: true, force: true });
+          else fs.unlinkSync(dstOpen.full);
         }
         if (req.method === 'MOVE') {
-          try { fs.renameSync(target, dest); }
+          try { fs.renameSync(srcOpen.full, dstOpen.full); }
           catch (e) {
             if (e.code !== 'EXDEV') throw e;
-            fs.cpSync(target, dest, { recursive: true, force: false, errorOnExist: true });
-            const st = fs.statSync(target);
-            if (st.isDirectory()) fs.rmSync(target, { recursive: true, force: true });
-            else fs.unlinkSync(target);
+            fs.cpSync(srcOpen.full, dstOpen.full, { recursive: true, force: false, errorOnExist: true });
+            const st = fs.lstatSync(srcOpen.full);
+            if (st.isDirectory()) fs.rmSync(srcOpen.full, { recursive: true, force: true });
+            else fs.unlinkSync(srcOpen.full);
           }
         } else {
-          fs.cpSync(target, dest, { recursive: true, force: false, errorOnExist: true });
+          fs.cpSync(srcOpen.full, dstOpen.full, { recursive: true, force: false, errorOnExist: true });
         }
       } catch (e) {
         this._sendJson(res, 500, { error: 'Could not ' + (req.method === 'MOVE' ? 'move' : 'copy') + ' the file.' });

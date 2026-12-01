@@ -798,7 +798,7 @@ async function decryptEntryToFile(tvbPath, entry, password, tmpPath) {
     // unlink on failure; the second attempt is a harmless no-op.
     if (!ok) {
       try { ws.destroy(); } catch (e) {}
-      try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch (e) {}
+      unlinkWithRetry(tmpPath);
     }
   }
 }
@@ -874,7 +874,7 @@ async function extractTvb(tvbPath, restoreDir, password, callbacks) {
           // No committer was supplied, so nobody will rename this
           // temp file: remove it here instead of leaving
           // unauthenticated plaintext behind.
-          try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (e2) {}
+          unlinkWithRetry(tmp);
           committed = false;
         }
         if (committed) onFile(rel, entry.size);
@@ -884,7 +884,7 @@ async function extractTvb(tvbPath, restoreDir, password, callbacks) {
         // removed); the decrypt pipeline has usually destroyed it
         // already, in which case this is a no-op.
         try { if (ws) ws.destroy(); } catch (e2) {}
-        try { if (tmp && fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (e2) {}
+        unlinkWithRetry(tmp);
         if (e && e.code === 'TVB_AUTH_FAILED') {
           // Wrong password fails on the FIRST entry (every entry
           // would fail the same way); a later entry failing means
@@ -903,6 +903,41 @@ async function extractTvb(tvbPath, restoreDir, password, callbacks) {
   return { errors: errors };
 }
 
+// Best-effort temp-file removal with a Windows close-race retry.
+// stream.destroy() closes the fd asynchronously, so an unlinkSync()
+// issued in the same tick can fail EPERM on Windows while the handle
+// is still open — and the temp file (decrypted plaintext) survives
+// until the startup sweep. Retry a few times with a short pause so
+// the file does not survive on that account; the startup .tvtmp
+// sweep stays the backstop. Never throws. Returns true when the file
+// is gone (or never existed), false when it is still there after all
+// tries. (Same helper in tvb.js / restore.js / zip-aes.js: each
+// module stays independently requireable, no new cross-dependency.)
+const UNLINK_RETRY_ATTEMPTS = 3;
+const UNLINK_RETRY_DELAY_MS = 50;
+function sleepSync(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch (e) {
+    const end = Date.now() + ms;
+    while (Date.now() < end) { /* spin: Atomics.wait unavailable */ }
+  }
+}
+function unlinkWithRetry(filePath) {
+  if (typeof filePath !== 'string' || !filePath) return true;
+  for (let attempt = 0; attempt < UNLINK_RETRY_ATTEMPTS; attempt++) {
+    try {
+      if (!fs.existsSync(filePath)) return true;
+      fs.unlinkSync(filePath);
+      return true;
+    } catch (e) {
+      if (attempt === UNLINK_RETRY_ATTEMPTS - 1) return false;
+      sleepSync(UNLINK_RETRY_DELAY_MS);
+    }
+  }
+  return false;
+}
+
 /**
  * Startup sweep for stale .tvtmp files (observation #3).
  *
@@ -916,46 +951,72 @@ async function extractTvb(tvbPath, restoreDir, password, callbacks) {
  * leftover at startup. It is called from main.js at startup (NOT
  * from tvb.js/restore.js themselves).
  *
- * No arguments: the creation sites put the temp file next to the
- * destination file, so a leftover can sit in ANY restore folder and
- * no fixed list of directories can enumerate them all. What this
- * sweep can determine on its own is the one shared temp location —
- * the OS temp dir (os.tmpdir()), where a restore destination can
- * itself live — including its immediate subdirectories — and it
- * sweeps exactly that, top level plus one level down. It never
- * throws: every step is guarded and a failure to read or remove one
- * entry is skipped, never fatal. Only regular files whose name
- * contains '.tvtmp-' are removed; directories and symlinks are
- * never followed or deleted.
+ * With no arguments it covers what it can determine on its own —
+ * the one shared temp location, the OS temp dir (os.tmpdir()), where
+ * a restore destination can itself live — including its immediate
+ * subdirectories (top level plus one level down, as before).
+ *
+ * The creation sites put the temp file next to the destination file,
+ * so a leftover can sit in ANY restore folder, and no fixed list of
+ * directories can enumerate them all — but the caller may pass the
+ * restore destination dirs it knows (extraDirs: an array of folder
+ * paths, e.g. the default restore folder and any destinations
+ * recorded in job templates/history). Each extra dir is swept
+ * recursively (a leftover sits next to its destination file, which
+ * can be nested inside the restore folder), with a depth cap so a
+ * very deep tree cannot recurse without bound. A missing, unreadable
+ * or non-string entry is skipped; a dir already swept is not swept
+ * twice. Returns { removed } (the no-arg call used to return
+ * undefined; callers ignore the return value). It never throws:
+ * every step is guarded and a failure to read or remove one entry
+ * is skipped, never fatal. Only regular files whose name contains
+ * '.tvtmp-' are removed; directories and symlinks are never followed
+ * or deleted.
  */
-function sweepStaleTvtmpFiles() {
+function sweepStaleTvtmpFiles(extraDirs) {
+  let removed = 0;
+  const seen = new Set();
+  // One directory, realpath-resolved and deduped. maxDepth 1 is the
+  // old tmpdir behaviour (top level plus one level down); restore
+  // dirs get a deeper cap — see the callers below.
+  const sweepDir = function (dir, depth, maxDepth) {
+    let real = null;
+    try { real = fs.realpathSync(dir); } catch (e) { return; }
+    if (seen.has(real)) return;
+    seen.add(real);
+    let names = null;
+    try { names = fs.readdirSync(real); } catch (e) { return; }
+    for (const name of names) {
+      if (typeof name !== 'string') continue;
+      const full = path.join(real, name);
+      let st = null;
+      try { st = fs.lstatSync(full); } catch (e) { continue; }
+      if (st.isDirectory()) {
+        if (depth < maxDepth) sweepDir(full, depth + 1, maxDepth);
+        continue;
+      }
+      if (!st.isFile()) continue;
+      if (name.indexOf('.tvtmp-') < 0) continue;
+      try { fs.unlinkSync(full); removed++; } catch (e) {}
+    }
+  };
   try {
     let tmpDir = null;
-    try { tmpDir = os.tmpdir(); } catch (e) { return; }
-    if (!tmpDir) return;
-    let root = null;
-    try { root = fs.realpathSync(tmpDir); } catch (e) { return; }
-    const sweepDir = function (dir, depth) {
-      let names = null;
-      try { names = fs.readdirSync(dir); } catch (e) { return; }
-      for (const name of names) {
-        if (typeof name !== 'string') continue;
-        const full = path.join(dir, name);
-        let st = null;
-        try { st = fs.lstatSync(full); } catch (e) { continue; }
-        if (st.isDirectory()) {
-          // A restore destination can be a folder inside the temp
-          // dir — descend one level, no deeper.
-          if (depth === 0) sweepDir(full, 1);
-          continue;
-        }
-        if (!st.isFile()) continue;
-        if (name.indexOf('.tvtmp-') < 0) continue;
-        try { fs.unlinkSync(full); } catch (e) {}
-      }
-    };
-    sweepDir(root, 0);
+    try { tmpDir = os.tmpdir(); } catch (e) { tmpDir = null; }
+    if (tmpDir) {
+      try { sweepDir(tmpDir, 0, 1); } catch (e) {}
+    }
   } catch (e) {}
+  // Known restore destination dirs, when the caller knows them.
+  // (At startup the only one knowable without loading saved state
+  // is the default restore folder; see the main.js call site.)
+  if (Array.isArray(extraDirs)) {
+    for (const d of extraDirs) {
+      if (typeof d !== 'string' || !d) continue;
+      try { sweepDir(d, 0, 32); } catch (e) {}
+    }
+  }
+  return { removed: removed };
 }
 
 module.exports = {
@@ -964,6 +1025,7 @@ module.exports = {
   extractTvb,
   decryptEntryToFile,
   sweepStaleTvtmpFiles,
+  unlinkWithRetry,
   deriveTvbKey,
   TVB_MAGIC,
   TVB_TRAILER_MAGIC,
