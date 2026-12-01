@@ -2090,19 +2090,10 @@
         // use that first; without it, fall back to .1 of the
         // client's subnet — the app's convention (peers start at
         // .2 because .1 is the server).
-        // LIMITATION (review #12): a remote server configured to a
-        // non-.1 address cannot be recognised here yet. No data the
-        // renderer already has carries the REMOTE server's
-        // configured address: the client config stores only the
-        // client's own tunnel IP + the server's public key, and
-        // st.server.address is THIS machine's own server config,
-        // not the remote server's (on a client-only machine it is
-        // the untouched default, in a different subnet — using it
-        // as the gate would break the check, not fix it).
-        // Recognising a non-.1 remote server needs the server to
-        // advertise its tunnel address — a main-side change, e.g.
-        // via the Cloud probe — and no new IPC channel was invented
-        // for it here. Until then the .1 fallback stands.
+        // A remote server on a non-.1 address IS recognised here:
+        // main advertises the configured server.address as
+        // tunnelServer.tunnelIp (fix #1) when it is in the client's
+        // subnet — otherwise the .1 fallback below stands.
         var serverIp = (st.tunnelServer && st.tunnelServer.tunnelIp) || '';
         if (!serverIp) {
           var parts = String(st.client.tunnelIp).split('.');
@@ -4135,6 +4126,19 @@
     }
   }
 
+  // `tailscale down` can return before the daemon reports itself Stopped,
+  // so a single status read right after disconnect can catch it
+  // mid-shutdown and freeze the view on "Connected" after a "VPN
+  // disconnected." toast — the mirror of the connect race above.
+  // Re-check a few times until the view agrees with the result.
+  async function pollVpnUntilDisconnected() {
+    for (var i = 0; i < 4; i++) {
+      if (vpnStatusCache && !vpnStatusCache.connected) return;
+      await new Promise(function (res) { setTimeout(res, 2000); });
+      await loadVpn();
+    }
+  }
+
   /* ---------- VPN key expiry (stay connected forever) ---------- */
   var vpnKeyExpiryAttempted = false; // one auto attempt per app session
   function vpnKeyExpiryWanted() {
@@ -5250,7 +5254,10 @@
           else toast('VPN', wantOn ? 'VPN connected.' : 'VPN disconnected.', 'success');
         } else toast('VPN error', (r && r.error) || 'Could not change the VPN connection.', 'error');
         await loadVpn();
-        if (r && r.success && wantOn && !r.needsLogin) await pollVpnUntilConnected();
+        if (r && r.success && !r.needsLogin) {
+          if (wantOn) await pollVpnUntilConnected();
+          else await pollVpnUntilDisconnected();
+        }
       } catch (e) { toast('VPN error', e && e.message ? e.message : 'Could not change the VPN connection.', 'error'); }
       finally { vpnBusy = false; }
     });

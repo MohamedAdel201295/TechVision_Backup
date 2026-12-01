@@ -523,6 +523,26 @@ function getWgTunnelAddressStrict() {
     return addr || null;
   } catch (e) { return null; }
 }
+/* The configured tunnel-server address for THIS machine as a client:
+   the strict server.address, but ONLY when it lies in the same /24
+   as the client's tunnel IP. getWgConfig() defaults a missing
+   server.address to 10.0.0.1 in memory and any save persists that
+   default into the file — after which the strict getter can no
+   longer tell a persisted default from a real configured address.
+   Without this check, a client-only machine in a 10.8.0.0/24 tunnel
+   would advertise/gate on the bogus persisted 10.0.0.1 after its
+   first save. A strict address outside the client's /24 (a persisted
+   default, or this machine's own server in another subnet) is not
+   the tunnel server for this client, so fall back to .1 — the old
+   behaviour, never worse than base. Returns null when there is no
+   client tunnel IP or no same-subnet configured address. */
+function wgConfiguredServerIpForClient(c) {
+  if (!c || !c.client || !c.client.tunnelIp) return null;
+  const strict = getWgTunnelAddressStrict();
+  if (!strict || !wireguard.isValidIpv4(strict)) return null;
+  if (wireguard.tunnelSubnetFor(strict) !== wireguard.tunnelSubnetFor(c.client.tunnelIp)) return null;
+  return strict;
+}
 // The stored peer list joined with live handshake/transfer data from
 // `wg show` (matched by public key). Live data is best-effort: a peer
 // that never connected simply shows online:false.
@@ -3327,7 +3347,7 @@ async function wgTunnelToPeerCheck(host) {
       // behaviour). A record pointing at the real server address
       // passes; anything else is refused with the address the gate
       // expected, so the user can see what to pick.
-      const configuredServerIp = getWgTunnelAddressStrict();
+      const configuredServerIp = wgConfiguredServerIpForClient(c);
       const serverIp = configuredServerIp || wireguard.serverTunnelIpFor(wireguard.tunnelSubnetFor(c.client.tunnelIp));
       if (host === serverIp) return { ok: true };
       return { ok: false, error: 'The WireGuard tunnel is up, but the server address ' + host + ' is not the tunnel server (' + serverIp + '). Pick the server from the WireGuard peer list.' };
@@ -4524,7 +4544,11 @@ ipcMain.handle('wg-get-status', async () => {
          bogus removable "Server" row in DEVICES. Null when this
          machine is not a client. */
       tunnelServer: c.client && c.client.tunnelIp ? {
-        tunnelIp: wireguard.serverTunnelIpFor(wireguard.tunnelSubnetFor(c.client.tunnelIp)),
+        // The server's tunnel address: the configured server.address
+        // when one IS configured — the server need not sit at .1 of
+        // the tunnel subnet — else .1 of the client's subnet (the old
+        // behaviour). Same pattern as wgTunnelToPeerCheck (#12).
+        tunnelIp: wgConfiguredServerIpForClient(c) || wireguard.serverTunnelIpFor(wireguard.tunnelSubnetFor(c.client.tunnelIp)),
         online: !!(liveClientPeer && liveClientPeer.latestHandshake),
       } : null,
       nat: natGateway.natService.status(),
@@ -4854,13 +4878,15 @@ async function wgOwnTunnelIp() {
   const c = getWgConfig();
   return c.server.address || (c.client && c.client.tunnelIp) || null;
 }
-/* The server's tunnel address from this machine's client config
-   (the .1 of the tunnel subnet — the app's convention). Null when
-   this machine is not a client. */
+/* The server's tunnel address from this machine's client config:
+   the configured server.address when one IS configured — the server
+   need not sit at .1 of the tunnel subnet — else .1 of the tunnel
+   subnet (the app's convention). Same pattern as wgTunnelToPeerCheck
+   (#12). Null when this machine is not a client. */
 function wgTunnelServerIp() {
   const c = getWgConfig();
   if (!c.client || !c.client.tunnelIp) return null;
-  return wireguard.serverTunnelIpFor(wireguard.tunnelSubnetFor(c.client.tunnelIp));
+  return wgConfiguredServerIpForClient(c) || wireguard.serverTunnelIpFor(wireguard.tunnelSubnetFor(c.client.tunnelIp));
 }
 async function refreshWgControl() {
   try {
