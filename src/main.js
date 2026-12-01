@@ -3757,7 +3757,8 @@ ipcMain.handle('cloud-client-list', async (event, serverId, relPath) => {
     // The auto-refresh poller needs to tell "server gone" from
     // "session dead" from "something else", without parsing toasts.
     const code = /Not signed in/i.test(msg) ? 'auth'
-      : /Cannot reach the server|did not answer in time|ECONNREFUSED|ENOTFOUND|socket hang up|certificate/i.test(msg) ? 'unreachable'
+      : /certificate/i.test(msg) ? 'cert'
+      : /Cannot reach the server|did not answer in time|ECONNREFUSED|ENOTFOUND|socket hang up/i.test(msg) ? 'unreachable'
       : 'other';
     return { success: false, error: msg, code };
   }

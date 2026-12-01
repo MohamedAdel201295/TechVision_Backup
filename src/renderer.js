@@ -2429,6 +2429,13 @@
         return;
       }
       if (r && r.code === 'auth') { await cloudPollRelogin(); return; }
+      if (r && r.code === 'cert') {
+        // The server certificate changed (rotated / reinstalled): the
+        // pin guard rejects it and no amount of retrying can heal it —
+        // say so honestly instead of promising an automatic retry.
+        if (!cloudLinkDown) { cloudLinkDown = true; cloudSetConnBanner(true, 'Disconnected — the server certificate changed. Reconnect and trust the new certificate.'); cloudUpdateToolbar(); cloudMarkLinkDown(cloudConn.serverId); }
+        return;
+      }
       if (r && r.code === 'unreachable') {
         if (!cloudLinkDown) { cloudLinkDown = true; cloudSetConnBanner(true, 'Disconnected — the server is not reachable. Retrying automatically…'); cloudUpdateToolbar(); cloudMarkLinkDown(cloudConn.serverId); }
         return;
@@ -2521,7 +2528,7 @@
         var r = await api.cloudClientList(serverId, '');
         if (r && r.success) { cloudReloginTriedByServer[serverId] = false; cloudMarkLinkUp(serverId); }
         else if (r && r.code === 'auth') { await cloudPollReloginServer(serverId); }
-        else if (r && r.code === 'unreachable') { cloudReloginTriedByServer[serverId] = false; cloudMarkLinkDown(serverId); }
+        else if (r && (r.code === 'unreachable' || r.code === 'cert')) { cloudReloginTriedByServer[serverId] = false; cloudMarkLinkDown(serverId); }
         // Any other error (e.g. a folder deleted on the server):
         // leave the badge alone — a manual browse will surface it.
       } catch (e) { cloudReloginTriedByServer[serverId] = false; cloudMarkLinkDown(serverId); }
