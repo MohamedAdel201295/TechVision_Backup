@@ -573,6 +573,11 @@ body[data-theme="light"] .log-box { background: #0f1e2e; }
 .confirm-modal h3 { margin: 0 0 8px; font-size: 18px; }
 .confirm-modal p { margin: 0; color: var(--muted); font-size: 14px; }
 .confirm-actions { display: flex; gap: 10px; justify-content: flex-end; margin-top: 18px; }
+/* Startup unlock modal (2026-12-01): the "I forgot it" button spans
+   the full modal width — the same width as the Master password field
+   above it — instead of shrinking to its text. Text, action and
+   placement are unchanged. */
+#vaultResetBtn { width: 100%; }
 
 /* Settings menu rows (e.g. Email notifications opens its own view) */
 .settings-menu-row { display:flex; align-items:center; gap:12px; width:100%; padding:13px 2px; background:transparent; border:none; border-bottom:1px solid var(--border); cursor:pointer; text-align:left; color:var(--text); font-family:inherit; }

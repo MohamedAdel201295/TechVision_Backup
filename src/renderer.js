@@ -116,12 +116,33 @@
     var lightBox = $('settingLightTheme');
     if (lightBox) lightBox.checked = (t === 'light');
   }
+  /* Vault-gate theme (2026-12-01): apply the saved theme BEFORE the
+     gate shows, from the theme-only channel — settings-get returns
+     dark defaults while the gate is locked, so loadSettings() alone
+     can never theme the unlock modal. Dark stays the default when
+     nothing is saved or the channel is unavailable. */
+  async function applySavedThemeEarly() {
+    if (!api || typeof api.getTheme !== 'function') return;
+    try {
+      var r = await api.getTheme();
+      if (r && (r.theme === 'light' || r.theme === 'dark')) applyTheme(r.theme);
+    } catch (e) { /* keep the dark default */ }
+  }
   async function loadSettings() {
     if (!api || typeof api.getSettings !== 'function') return;
     try {
       var s = await api.getSettings();
       settings = (s && typeof s === 'object') ? s : {};
-      applyTheme(settings.theme || settings.appearance || 'dark');
+      // While the gate is closed settings-get returns dark defaults,
+      // not the saved theme — a re-lock (tray) would flip the gate
+      // back to dark through blankUI. Ask the theme-only channel
+      // instead; once unlocked, the saved theme comes from settings.
+      if (gateClosed && typeof api.getTheme === 'function') {
+        try {
+          var tr = await api.getTheme();
+          applyTheme((tr && tr.theme) || settings.theme || settings.appearance || 'dark');
+        } catch (e) { applyTheme(settings.theme || settings.appearance || 'dark'); }
+      } else applyTheme(settings.theme || settings.appearance || 'dark');
       if ($('settingAutoStart')) $('settingAutoStart').checked = settings.autoStart !== false;
       var em = (settings.email && typeof settings.email === 'object') ? settings.email : {};
       if ($('settingEmailEnabled')) $('settingEmailEnabled').checked = em.enabled === true;
@@ -4864,7 +4885,7 @@
      a button never disappears under the mouse on the 15s refresh. */
 
   /* ---------- wiring ---------- */
-  document.addEventListener('DOMContentLoaded', function () {
+  document.addEventListener('DOMContentLoaded', async function () {
     var nnj = $('navNewJob'); if (nnj) nnj.addEventListener('click', function () { openJobWizard(null); });
     var jnb = $('jobsNewJobBtn'); if (jnb) jnb.addEventListener('click', function () { openJobWizard(null); });
     var jenb = $('jobsEmptyNewJobBtn'); if (jenb) jenb.addEventListener('click', function () { openJobWizard(null); });
@@ -6015,8 +6036,12 @@
     if (rbb) rbb.addEventListener('click', goBack);
 
     // Entry gate (Problem 5): startup loads NOTHING until the master
-    // password verifies. checkGateOnStartup shows the unlock / create
-    // prompt over a blank UI and loads only after the gate opens.
+    // password verifies. Theme the gate FIRST from the theme-only
+    // channel (awaited, so the unlock modal never paints dark when
+    // light is saved), then checkGateOnStartup shows the unlock /
+    // create prompt over a blank UI and loads only after the gate
+    // opens.
+    await applySavedThemeEarly();
     checkGateOnStartup();
     showView('dashboard');
   });

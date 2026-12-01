@@ -48,6 +48,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
     // Settings
     getSettings: () => ipcRenderer.invoke('settings-get'),
+    // Vault-gate theme (2026-12-01): the saved theme only — the
+    // unlock modal shows before the gate opens, so it themes from
+    // this channel instead of the gated settings-get.
+    getTheme: () => ipcRenderer.invoke('theme-get'),
     saveSettings: (settings) => ipcRenderer.invoke('settings-save', settings),
     sendTestEmail: () => ipcRenderer.invoke('email-test'),
 

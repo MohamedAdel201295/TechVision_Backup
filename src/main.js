@@ -2826,6 +2826,21 @@ ipcMain.handle('settings-get', async () => {
   };
 });
 
+// Vault-gate theme (2026-12-01): the unlock modal shows BEFORE the
+// gate opens, and settings-get above deliberately returns dark
+// defaults while locked — so a saved light theme never reached the
+// modal and it always rendered dark. This channel returns ONLY the
+// saved theme ('light'/'dark') from settings.json, so the modal can
+// be themed before the gate opens. Theme is a display preference,
+// not a secret: settings.json is plaintext on disk, and no password,
+// token or other saved value is read or returned here. The gate
+// itself is untouched: no saved state, no vault access, no unlock.
+ipcMain.handle('theme-get', async () => {
+  const s = readSettingsFile();
+  const t = s.theme || s.appearance;
+  return { theme: t === 'light' ? 'light' : 'dark' };
+});
+
 ipcMain.handle('settings-save', async (event, settings) => {
   // Entry gate (Problem 5): no saved state before the master password.
   if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };

@@ -505,14 +505,24 @@
   async function loadExisting() {
     if (!api) return;
     try {
+      var s = null;
       if (typeof api.getSettings === 'function') {
-        var s = await api.getSettings();
-        if (s && typeof s === 'object') {
-          applyTheme(s.theme || 'dark');
-          if (s.compress === false) $('optCompress').checked = false;
-          if (s.verify === false) $('optVerify').checked = false;
-          if (s.allowIncremental === false) $('optIncremental').checked = false;
-        }
+        s = await api.getSettings();
+      }
+      // Vault-gate theme (2026-12-01): the theme comes from the
+      // theme-only channel. settings-get returns dark defaults while
+      // the gate is locked, so applying its theme here repainted the
+      // whole page — and the unlock modal on it — dark after the gate
+      // had already themed it light. The other settings below still
+      // come from settings-get; only the theme source changes.
+      if (typeof api.getTheme === 'function') {
+        try { var tr = await api.getTheme(); if (tr && tr.theme) applyTheme(tr.theme); }
+        catch (e) { if (s && typeof s === 'object') applyTheme(s.theme || 'dark'); }
+      } else if (s && typeof s === 'object') applyTheme(s.theme || 'dark');
+      if (s && typeof s === 'object') {
+        if (s.compress === false) $('optCompress').checked = false;
+        if (s.verify === false) $('optVerify').checked = false;
+        if (s.allowIncremental === false) $('optIncremental').checked = false;
       }
       if (typeof api.getJobConfig === 'function') {
         var cfg = await api.getJobConfig(editing && editing.id);

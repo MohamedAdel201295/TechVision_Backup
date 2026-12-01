@@ -448,7 +448,14 @@
       btn.textContent = open ? 'Advanced Options ▾' : 'Advanced Options ▸';
     });
     document.addEventListener('keydown', function (ev) { if (ev.key === 'Escape') { var v = $('view-restore'); if (v && v.style.display !== 'none') closeWizard(); } });
-    if (api && typeof api.getSettings === 'function') {
+    // Vault-gate theme (2026-12-01): the theme comes from the
+    // theme-only channel. settings-get returns dark defaults while
+    // the gate is locked, so applying its theme here repainted the
+    // whole page — and the unlock modal on it — dark after the gate
+    // had already themed it light.
+    if (api && typeof api.getTheme === 'function') {
+      api.getTheme().then(function (r) { if (r && r.theme) applyTheme(r.theme); }).catch(function () {});
+    } else if (api && typeof api.getSettings === 'function') {
       api.getSettings().then(function (s) { if (s && s.theme) applyTheme(s.theme); }).catch(function () {});
     }
     // Edit/restore from History: pre-fill the backup file from the job
