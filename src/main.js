@@ -82,8 +82,12 @@ async function openGate() {
   if (!isGateOpen() || gateLoaded) return;
   gateLoaded = true;
   loadStoredJobs(); // Load stored jobs on unlock — never before the gate
+  // The locked-schedule list is only a gate-closed stand-in: refresh
+  // it from the same disk state, so a run that started while locked
+  // (or a job queued then) is never judged against a stale list.
+  loadLockedSchedules();
   checkMissedSchedules(); // Email if the app was closed and a schedule was missed
-  startScheduler(); // Run scheduled jobs while the app is open (and unlocked)
+  startScheduler(); // No-op when the startup timer already runs (see app.whenReady)
   startDeferredServices();
   notifyGateOpened();
 }
@@ -127,6 +131,10 @@ function closeGate() {
   wgConfig = null;
   mapdriveState = null;
   gateLoaded = false;
+  // Schedules keep running while locked (password-less jobs only):
+  // reload the templates from disk, so jobs created/edited/deleted
+  // while the gate was open are reflected exactly.
+  loadLockedSchedules();
   notifyGateClosed();
 }
 
@@ -786,6 +794,14 @@ const activeJobs = new Map();
 // finished run never stays registered.
 const activeEngines = new Map();
 let jobHistory = [];
+// Locked-gate schedules (2026-12-02): job templates loaded from disk
+// while the Master Password gate is closed, so password-less scheduled
+// jobs can run on time. A SEPARATE list from jobHistory, never merged
+// into it: jobHistory is emptied by closeGate() and history.json is
+// never loaded while locked (nothing saved is shown to the renderer
+// before unlock). Refreshed from disk on every gate close and on
+// every unlock; only templates with an enabled schedule are kept.
+let lockedSchedules = [];
 
 // ---------- Backup FIFO queue (review 2026-11-29, item 1) ----------
 // ONE backup runs at a time, globally. A scheduled job that becomes
@@ -868,18 +884,18 @@ async function pumpBackupQueue() {
       try {
         if (entry.kind === 'scheduled') {
           const job = entry.job;
-          if (!jobHistory.includes(job)) {
+          if (!isLiveScheduledJob(job)) {
             queueLog(`[Scheduler] Job "${job.name}" was deleted while queued — skipping it.`);
             continue;
           }
           // Drives may have moved while the job waited: re-resolve now.
           const resolved = await resolveJobPaths(job);
-          if (!jobHistory.includes(job)) {
+          if (!isLiveScheduledJob(job)) {
             queueLog(`[Scheduler] Job "${job.name}" was deleted while queued — skipping it.`);
             continue;
           }
           if (resolved.source.found && (resolved.destination.found || resolved.destination.drivePresent !== false)) {
-            if (job.waitingForDrive) { delete job.waitingForDrive; saveWaitingState(); notifyJobsUpdated(); }
+            if (job.waitingForDrive) { delete job.waitingForDrive; persistWaitingState(job); notifyJobsUpdated(); }
             queueLog(`[Scheduler] Job "${job.name}" starting from the queue.`);
             await executeScheduledBackup(job, resolved);
           } else {
@@ -894,7 +910,7 @@ async function pumpBackupQueue() {
                 since: new Date().toISOString(), due: new Date().toISOString(),
                 which: missing, path: missingPath, label: driveMatchLabel(job, missing)
               };
-              saveWaitingState();
+              persistWaitingState(job);
             }
             const msg = `Job "${job.name}" is due but the ${missing} drive is missing (${missingPath}). Waiting for the drive — the job will run as soon as it appears.`;
             appendAppLog('warn', msg);
@@ -1150,6 +1166,13 @@ function mergeJobEntries(entries) {
       if (entry.sourceVolumeLabel) job.sourceVolumeLabel = entry.sourceVolumeLabel;
       if (entry.destinationVolumeLabel) job.destinationVolumeLabel = entry.destinationVolumeLabel;
       if (entry.encryptionEnabled !== undefined) job.encryptionEnabled = entry.encryptionEnabled === true;
+      // A job that has run before used to lose its ZIP-password flag
+      // here (the run record carries none, and this branch never
+      // copied the template's): after a restart its scheduled runs
+      // went out with NO zip password. The locked scheduler also
+      // reads this flag to decide whether a job must wait for unlock,
+      // so a dropped flag would run a password job unprotected.
+      if (entry.zipPasswordEnabled !== undefined) job.zipPasswordEnabled = entry.zipPasswordEnabled === true;
       if (entry.options) job.options = entry.options;
       // Review 1b #1: keep the NEWEST lastScheduledRun — a template
       // file whose value is older than the history records (e.g. its
@@ -1168,7 +1191,12 @@ function mergeJobEntries(entries) {
 // Tell the main window to reload its jobs/history. Called after every
 // change (create, edit, delete, run, clear, scheduled run) so the
 // Dashboard refreshes automatically — no manual Refresh needed.
+// While the gate is closed the renderer shows only the unlock
+// prompt: a jobs-updated ping would make it ask for jobs it must not
+// see (the jobs-get handler refuses with GATE_LOCKED anyway), so
+// nothing is sent until unlock — locked runs log only.
 function notifyJobsUpdated() {
+  if (!isGateOpen()) return;
   try {
     if (typeof mainWindow !== 'undefined' && mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('jobs-updated');
@@ -1497,6 +1525,21 @@ function loadWaitingState() {
 function persistLastScheduledRun(job) {
   try {
     if (!job || !job.lastScheduledRun) return;
+    // A run can straddle a gate transition, so the object it started
+    // with is not always the object the scheduler reads now (a locked
+    // run's object vs the reloaded jobHistory entry, and vice versa):
+    // sync the value onto every in-memory copy of this job, newest
+    // wins, so no list ever sees the job as still due and refires it.
+    // This runs before the file write — the in-memory value is what
+    // the next 30s tick reads.
+    for (const list of [jobHistory, lockedSchedules]) {
+      for (const other of list) {
+        if (other === job) continue;
+        if (job.id && other.id === job.id) {
+          if (!other.lastScheduledRun || other.lastScheduledRun < job.lastScheduledRun) other.lastScheduledRun = job.lastScheduledRun;
+        }
+      }
+    }
     const jobsDir = path.join(app.getPath('userData'), '.techvision', 'jobs');
     const candidates = [];
     if (job.templateFile) candidates.push(job.templateFile);
@@ -1664,15 +1707,21 @@ app.whenReady().then(() => {
   // remember-me blob left over from the old build is deleted here
   // so it can never silently unlock the vault — and is never read.
   try { vault.clearUnlockBlob(app.getPath('userData')); } catch (e) {}
-  // Entry gate (Problem 5): NOTHING saved is loaded here. Jobs,
-  // history, settings, Cloud, WireGuard and VPN state load only in
-  // openGate(), after the master password verifies. The window opens
-  // blank with the unlock / create prompt; it stays blank until the
-  // correct master password is entered.
+  // Entry gate (Problem 5): NO saved state is loaded here except the
+  // locked schedules: jobs, history, settings, Cloud, WireGuard and
+  // VPN state load only in openGate(), after the master password
+  // verifies. The window opens blank with the unlock / create prompt;
+  // it stays blank until the correct master password is entered.
+  // The one exception is loadLockedSchedules(): templates only, into
+  // a separate list the renderer never sees, so password-less
+  // scheduled jobs can run while the gate is closed. The scheduler
+  // timer starts here too, not only on unlock (see startScheduler).
   try { app.setAppUserModelId('com.techvision.backup'); } catch (e) {}
   applyAutoStart(); // Start with Windows, installed or portable
   createMainWindow();
   createTray(); // Keep running in the tray after the window closes
+  loadLockedSchedules(); // Templates only — the gate stays closed
+  startScheduler(); // Runs the locked schedule list until unlock
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
@@ -1803,9 +1852,197 @@ function nextScheduledRun(schedule, fromDate, lastRun) {
   return target;
 }
 
+// ---------- Locked-gate scheduler (2026-12-02) ----------
+// Password-less scheduled jobs run ON TIME while the Master Password
+// gate is closed (app open and locked, including tray-locked).
+// Password-protected jobs wait and fire as missed on unlock.
+// The UI stays fully locked: nothing here touches the renderer, and
+// notifyJobsUpdated() sends nothing while the gate is closed.
+//
+// HARD RULES for everything in this section:
+//  - NEVER call saveJobHistory() while the gate is closed: it rewrites
+//    history.json from the (emptied) in-memory jobHistory and would
+//    WIPE every run record. Locked completions merge one flat record
+//    into history.json on disk instead (mergeRunRecordToHistory).
+//  - NEVER call saveWaitingState() while closed, for the same reason
+//    (waiting.json). Locked waits merge one entry instead.
+//  - NEVER probe the vault while locked: whether a job needs a
+//    password comes from its TEMPLATE FLAGS only (jobNeedsPassword).
+//  - No history.json is ever loaded into memory while locked: a
+//    locked run therefore always runs FULL (its template carries no
+//    runCount, so the incremental check sees "never ran") — correct,
+//    just not incremental. Its lastScheduledRun comes from the
+//    template file alone, as persisted by persistLastScheduledRun.
+
+// Template flags only — never the vault. A job needs a password while
+// locked when its template says so; the vault cannot be asked.
+function jobNeedsPassword(job) {
+  return !!job && (job.encryptionEnabled === true || job.zipPasswordEnabled === true);
+}
+
+// Load ONLY job templates from disk into lockedSchedules: every
+// <userData>/.techvision/jobs/*.json except history.json/waiting.json,
+// normalized as templates, keeping enabled schedules only. No vault
+// access, no history load, nothing sent to the renderer. A drive-wait
+// in progress when the gate closed keeps its 2-hour budget: it is
+// restored from waiting.json, the same way loadWaitingState does it
+// for jobHistory on unlock.
+function loadLockedSchedules() {
+  const jobsDir = path.join(app.getPath('userData'), '.techvision', 'jobs');
+  const list = [];
+  try {
+    if (fs.existsSync(jobsDir)) {
+      for (const file of fs.readdirSync(jobsDir)) {
+        if (!file.endsWith('.json') || file === 'history.json' || file === 'waiting.json') continue;
+        try {
+          const raw = JSON.parse(fs.readFileSync(path.join(jobsDir, file), 'utf-8'));
+          const job = normalizeJobObject(raw, 'template');
+          if (!job) continue;
+          job.loaded = true;
+          job.templateFile = file;
+          if (job.schedule && job.schedule.enabled) list.push(job);
+        } catch (e) {
+          console.error(`[Main] Failed to load locked schedule from ${file}:`, e.message);
+        }
+      }
+    }
+  } catch (e) {
+    console.error('[Main] Failed to load locked schedules:', e.message);
+  }
+  try {
+    const waitingPath = getWaitingPath();
+    if (fs.existsSync(waitingPath)) {
+      const waiting = JSON.parse(fs.readFileSync(waitingPath, 'utf-8'));
+      if (Array.isArray(waiting)) {
+        for (const w of waiting) {
+          const job = list.find((j) => (w.jobId && j.id === w.jobId) || j.name === w.name);
+          if (job && w.since) {
+            job.waitingForDrive = {
+              since: w.since, due: w.due || null,
+              which: w.which || 'source', path: w.path || null, label: w.label || null
+            };
+          }
+        }
+      }
+    }
+  } catch (e) {
+    console.error('[Main] Failed to load locked drive-wait state:', e.message);
+  }
+  lockedSchedules = list;
+  console.log(`[Main] Loaded ${lockedSchedules.length} locked schedule(s) (gate closed)`);
+}
+
+// A scheduled job is "live" when its object is in the list the
+// scheduler is currently reading: jobHistory while the gate is open,
+// lockedSchedules while it is closed. A locked object stays live
+// across an unlock (openGate refreshes lockedSchedules from disk,
+// but a run or queued entry that already holds the old object must
+// not be dropped as "deleted" mid-flight).
+function isLiveScheduledJob(job) {
+  return !!job && (jobHistory.includes(job) || lockedSchedules.includes(job));
+}
+
+// Merge ONE flat run record into history.json on disk — the locked
+// equivalent of saveJobHistory(). Same record shape saveJobHistory
+// writes (so loadStoredJobs merges it back identically), atomic
+// tmp+rename, and it never touches the in-memory jobHistory. A
+// history.json that cannot be parsed is left alone (the record is
+// lost, the history is not); a record id already present is not
+// appended twice. Callers set job.lastScheduledRun BEFORE this, so
+// the record carries it, exactly like saveJobHistory does.
+function mergeRunRecordToHistory(job, jobRecord) {
+  try {
+    const historyPath = getHistoryPath();
+    let records = [];
+    if (fs.existsSync(historyPath)) {
+      const parsed = JSON.parse(fs.readFileSync(historyPath, 'utf-8'));
+      if (!Array.isArray(parsed)) {
+        console.error('[Main] history.json is not an array — not merging locked run record for "' + job.name + '"');
+        return false;
+      }
+      records = parsed;
+    }
+    const r = jobRecord;
+    if (records.some((x) => x && x.id === r.id)) return true;
+    records.push({
+      id: r.id, jobId: job.id || r.jobId || null, name: job.name, type: r.type, status: r.status,
+      success: r.success,
+      source: r.source || job.source, destination: r.destination || job.destination,
+      timestamp: r.timestamp, startedAt: r.startedAt || null, origin: r.origin || null,
+      lastScheduledRun: job.lastScheduledRun || null,
+      files: r.files, size: r.size, duration: r.duration, error: r.error || null, result: r.result || null
+    });
+    const dir = path.dirname(historyPath);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const tmpPath = historyPath + '.tmp-' + process.pid;
+    fs.writeFileSync(tmpPath, JSON.stringify(records, null, 2));
+    fs.renameSync(tmpPath, historyPath);
+    return true;
+  } catch (e) {
+    console.error('[Main] Failed to merge run record into history:', e.message);
+    return false;
+  }
+}
+
+// Record a finished run, branching on the gate state AT COMPLETION
+// TIME (a run may straddle an unlock or a tray-lock): gate open —
+// the normal recordRun() + saveJobHistory(); gate closed — the disk
+// merge above. Shared by the scheduled path and the manual paths:
+// both can outlive a lock. Callers set job.lastScheduledRun and call
+// persistLastScheduledRun(job) themselves, as before.
+function saveRunRecord(job, jobRecord) {
+  if (isGateOpen()) {
+    const stored = recordRun(job.name, jobRecord);
+    // A run that started while locked holds the locked-schedule
+    // object, not the reloaded jobHistory entry recordRun just
+    // appended to: carry lastScheduledRun (set by the caller on
+    // `job` before this call) onto the stored job too, or the next
+    // tick sees the stored job as still due and refires it.
+    if (stored && stored !== job && job.lastScheduledRun) stored.lastScheduledRun = job.lastScheduledRun;
+    saveJobHistory();
+    return true;
+  }
+  return mergeRunRecordToHistory(job, jobRecord);
+}
+
+// Persist one job's drive-wait state, branching the same way:
+// gate open — saveWaitingState() rewrites waiting.json from
+// jobHistory; gate closed — merge this job's entry into waiting.json
+// on disk (add it when waiting, remove it when the wait is over),
+// so no other job's wait is ever wiped. Same entry shape.
+function persistWaitingState(job) {
+  if (isGateOpen()) { saveWaitingState(); return; }
+  try {
+    const waitingPath = getWaitingPath();
+    let waiting = [];
+    if (fs.existsSync(waitingPath)) {
+      const parsed = JSON.parse(fs.readFileSync(waitingPath, 'utf-8'));
+      if (Array.isArray(parsed)) waiting = parsed;
+    }
+    waiting = waiting.filter((w) => {
+      if (!w) return false;
+      if (w.jobId && job.id) return w.jobId !== job.id;
+      return !(w.name && job.name && w.name === job.name);
+    });
+    if (job.waitingForDrive) {
+      waiting.push({
+        jobId: job.id || null, name: job.name,
+        since: job.waitingForDrive.since, due: job.waitingForDrive.due,
+        which: job.waitingForDrive.which, path: job.waitingForDrive.path,
+        label: job.waitingForDrive.label || null
+      });
+    }
+    const tmpPath = waitingPath + '.tmp-' + process.pid;
+    fs.writeFileSync(tmpPath, JSON.stringify(waiting, null, 2));
+    fs.renameSync(tmpPath, waitingPath);
+  } catch (e) {
+    console.error('[Main] Failed to merge drive-wait state:', e.message);
+  }
+}
+
 async function executeScheduledBackup(job, resolved) {
   if (!job || !job.source || !job.destination) return;
-  if (!jobHistory.includes(job)) return; // deleted/replaced while resolving drives
+  if (!isLiveScheduledJob(job)) return; // deleted/replaced while resolving drives
   // Resolved paths from the drive watcher: the source may have moved
   // to another letter (same volume label), or the destination too.
   const sourcePath = (resolved && resolved.source && resolved.source.path) || job.source;
@@ -1836,7 +2073,8 @@ async function executeScheduledBackup(job, resolved) {
       const msg = `Skipped encrypted job "${job.name}": the vault is locked or no password is saved. Open the app and unlock the vault with your master password to let scheduled encrypted backups run.`;
       console.log(`[Scheduler] ${msg}`);
       appendAppLog('warn', msg);
-      recordRun(job.name, {
+      job.lastScheduledRun = new Date().toISOString();
+      saveRunRecord(job, {
         id: `${job.name}-scheduled-skipped-${Date.now()}`, jobId: job.id || null, name: job.name,
         type: 'full', success: false, status: 'skipped',
         source: jobPathValue(job.source), destination: jobPathValue(job.destination),
@@ -1844,8 +2082,6 @@ async function executeScheduledBackup(job, resolved) {
         files: 0, size: 0, duration: 0,
         error: msg, result: null
       });
-      job.lastScheduledRun = new Date().toISOString();
-      saveJobHistory();
       persistLastScheduledRun(job); // Review 1b #1: survive a restart
       notifyJobsUpdated();
       return;
@@ -1861,7 +2097,8 @@ async function executeScheduledBackup(job, resolved) {
       const msg = `Skipped job "${job.name}": the ZIP password is not saved (the vault is locked or no ZIP password is stored). Open the app and unlock the vault with your master password to let scheduled backups of this job run.`;
       console.log(`[Scheduler] ${msg}`);
       appendAppLog('warn', msg);
-      recordRun(job.name, {
+      job.lastScheduledRun = new Date().toISOString();
+      saveRunRecord(job, {
         id: `${job.name}-scheduled-skipped-${Date.now()}`, jobId: job.id || null, name: job.name,
         type: 'full', success: false, status: 'skipped',
         source: jobPathValue(job.source), destination: jobPathValue(job.destination),
@@ -1869,8 +2106,6 @@ async function executeScheduledBackup(job, resolved) {
         files: 0, size: 0, duration: 0,
         error: msg, result: null
       });
-      job.lastScheduledRun = new Date().toISOString();
-      saveJobHistory();
       persistLastScheduledRun(job); // Review 1b #1: survive a restart
       notifyJobsUpdated();
       return;
@@ -1906,19 +2141,19 @@ async function executeScheduledBackup(job, resolved) {
       size: result.total_bytes, duration: result.duration_seconds, result,
       error: runErrorLine(result)
     };
-    recordRun(job.name, jobRecord);
     job.lastScheduledRun = new Date().toISOString();
-    saveJobHistory();
+    saveRunRecord(job, jobRecord);
     persistLastScheduledRun(job); // Review 1b #1: survive a restart
     // A stopped run sends no finished/failed email — the user asked
     // for the stop, it is not a failure.
     if (!result.cancelled) notifyEmail(jobRecord.success ? 'finished' : 'failed', jobRecord);
     console.log(`[Scheduler] Scheduled backup ${useIncremental ? 'incremental' : 'full'} for ${job.name}: ${jobRecord.status}`);
-    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('jobs-updated');
+    notifyJobsUpdated();
   } catch (e) {
     console.error(`[Scheduler] Scheduled backup failed for ${job.name}:`, e.message);
     const errText = e && e.message ? e.message : 'Unknown error';
-    recordRun(job.name, {
+    job.lastScheduledRun = new Date().toISOString();
+    saveRunRecord(job, {
       id: jobId, jobId: job.id || null, name: job.name,
       type: useIncremental ? 'incremental' : 'full', success: false, status: 'failed',
       source: jobPathValue(job.source), destination: jobPathValue(job.destination),
@@ -1926,12 +2161,10 @@ async function executeScheduledBackup(job, resolved) {
       files: 0, size: 0, duration: 0,
       error: errText, result: null
     });
-    job.lastScheduledRun = new Date().toISOString();
-    saveJobHistory();
     persistLastScheduledRun(job); // Review 1b #1: survive a restart
     appendAppLog('error', `Job "${job.name}" FAILED (scheduled): ${errText}`);
     notifyEmail('failed', { name: job.name, type: useIncremental ? 'incremental' : 'full', files: 0, size: 0, duration: 0, error: errText });
-    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('jobs-updated');
+    notifyJobsUpdated();
   } finally {
     activeJobs.delete(jobId);
     activeEngines.delete(jobId);
@@ -1941,13 +2174,17 @@ async function executeScheduledBackup(job, resolved) {
 }
 
 async function checkSchedules() {
-  // Entry gate: while the master password has not been entered, no
-  // scheduled job runs, waits or is recorded — nothing runs blind
-  // and nothing is deleted. Missed runs are picked up by
-  // checkMissedSchedules() when the gate opens.
-  if (!isGateOpen()) return;
+  // Locked-gate scheduler (2026-12-02): the timer runs from app
+  // startup, gate open or closed. Gate OPEN reads jobHistory, exactly
+  // as before. Gate CLOSED reads lockedSchedules (templates only):
+  // password-less jobs run on time; password-protected jobs are
+  // skipped entirely — no run, no record, no lastScheduledRun advance
+  // — so they stay due and fire as missed on unlock. Nothing runs
+  // blind: the gate state only decides WHICH list is read.
+  const locked = !isGateOpen();
+  const jobs = locked ? lockedSchedules : jobHistory;
   const now = new Date();
-  for (const job of jobHistory) {
+  for (const job of jobs) {
     if (!job.schedule || !job.schedule.enabled) continue;
     const next = nextScheduledRun(job.schedule, now, job.lastScheduledRun);
     if (!next) continue;
@@ -1964,15 +2201,27 @@ async function checkSchedules() {
     // never enqueue it twice while it waits in the queue.
     if (isJobActiveOrQueued(job.name, job.id)) continue;
 
+    // Gate closed + password-protected job: wait for unlock. Template
+    // flags only — the vault is never probed. Nothing is recorded and
+    // lastScheduledRun is NOT advanced, so on unlock the normal path
+    // fires it as missed (with the missed email), exactly as if the
+    // app had been closed.
+    if (locked && jobNeedsPassword(job)) {
+      const msg = `Skipped password-protected job "${job.name}" while the vault is locked — it will run as missed after unlock.`;
+      console.log(`[Scheduler] ${msg}`);
+      appendAppLog('info', msg);
+      continue;
+    }
+
     // Removable drive? Resolve source + destination: the volume may
     // have come back on another letter, or be unplugged right now.
     // A destination folder that does not exist yet is NOT a missing
     // drive — the engine creates it — so the job waits only when the
     // source is missing or the destination's drive is provably absent.
     const resolved = await resolveJobPaths(job);
-    if (!jobHistory.includes(job)) continue;
+    if (!isLiveScheduledJob(job)) continue;
     if (resolved.source.found && (resolved.destination.found || resolved.destination.drivePresent !== false)) {
-      if (job.waitingForDrive) { delete job.waitingForDrive; saveWaitingState(); notifyJobsUpdated(); }
+      if (job.waitingForDrive) { delete job.waitingForDrive; persistWaitingState(job); notifyJobsUpdated(); }
       // One backup at a time: start now, or queue behind the running one.
       startOrQueueScheduled(job, resolved);
       continue;
@@ -1988,7 +2237,7 @@ async function checkSchedules() {
         which: missing, path: missingPath,
         label: missing === 'source' ? driveMatchLabel(job, 'source') : driveMatchLabel(job, 'destination')
       };
-      saveWaitingState();
+      persistWaitingState(job);
       appendAppLog('warn', `Job "${job.name}" is due but the ${missing} drive is missing (${missingPath}). Waiting for the drive — the job will run as soon as it appears.`);
       console.log(`[Scheduler] Job ${job.name} waiting for ${missing} drive: ${missingPath}`);
       notifyJobsUpdated();
@@ -2007,12 +2256,11 @@ async function checkSchedules() {
         files: 0, size: 0, duration: 0,
         error: errText, result: null
       };
-      recordRun(job.name, jobRecord);
       job.lastScheduledRun = now.toISOString();
+      saveRunRecord(job, jobRecord);
       persistLastScheduledRun(job); // Review 1b #1: survive a restart
       delete job.waitingForDrive;
-      saveWaitingState();
-      saveJobHistory();
+      persistWaitingState(job);
       notifyJobsUpdated();
       notifyEmail('failed', Object.assign({}, jobRecord, { error: errText }));
       appendAppLog('error', `Job "${job.name}" FAILED: ${errText}`);
@@ -2079,6 +2327,11 @@ function checkMissedSchedules() {
     for (const job of jobHistory) {
       if (!job.schedule || !job.schedule.enabled) continue;
       if (!job.lastScheduledRun && !(job.runCount > 0)) continue;
+      // A run that started on time while locked and is still going
+      // when the gate opens was not missed — skip it, or the unlock
+      // would send a wrong "missed" email for a job that is running
+      // right now (its lastScheduledRun advances at completion).
+      if (isJobActiveOrQueued(job.name, job.id)) continue;
       const next = nextScheduledRun(job.schedule, now, job.lastScheduledRun);
       if (!next) continue;
       const last = job.lastScheduledRun ? new Date(job.lastScheduledRun) : null;
@@ -2168,8 +2421,11 @@ async function runManualBackup(event, jobConfig, jobName, type) {
     error: runErrorLine(result)
   };
 
-  recordRun(jobName, jobRecord);
-  saveJobHistory();
+  // A manual run can straddle a tray-lock: if the gate closed
+  // mid-run, saveJobHistory() would rewrite history.json from the
+  // emptied jobHistory and wipe every other run record. Branch on
+  // the gate state at completion, like the scheduled path.
+  saveRunRecord({ name: jobName, id: jobConfig.id || null }, jobRecord);
   notifyJobsUpdated();
   activeJobs.delete(jobId);
   activeEngines.delete(jobId);
@@ -5738,8 +5994,10 @@ async function runManualJobBackup(job, backupConfig, runType) {
     result: result,
     error: runErrorLine(result)
   };
-  recordRun(jobName, jobRecord);
-  saveJobHistory();
+  // Same straddle rule as runManualBackup: a run that outlives a
+  // tray-lock must merge its record, never rewrite history.json
+  // from the emptied jobHistory.
+  saveRunRecord(job, jobRecord);
   notifyJobsUpdated();
   activeJobs.delete(runJobId);
   activeEngines.delete(runJobId);
