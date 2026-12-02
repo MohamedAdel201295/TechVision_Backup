@@ -1,7 +1,7 @@
 {
   "name": "techvision-backup",
   "version": "1.0.0",
-  "description": "TechVision Suite - Electron App",
+  "description": "TechVision Suite",
   "main": "src/main.js",
   "scripts": {
     "start": "electron .",
