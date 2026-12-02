@@ -41,8 +41,23 @@ jobs:
       - name: Install OpenSSL headers (for native tvcrypto build)
         # The tvcrypto addon includes <openssl/*.h>, but Electron's
         # headers (BoringSSL) do not ship them. Node's own headers DO
-        # (include/node/openssl/), so download the latest Node 22
-        # headers tarball and add it to the compiler's include path.
+        # (include/node/openssl/).
+        # Run #40 proved the ambient INCLUDE env var does NOT reach
+        # cl.exe: MSBuild computes the compiler's include path from
+        # the project, ignoring INCLUDE (the step had set it, the next
+        # step's env dump proved it, yet C1083 persisted). So the
+        # headers must reach the compiler through node-gyp's own
+        # include path and through cl.exe's own CL variable — both
+        # are done here:
+        #  1. Pre-seed electron-rebuild's header cache
+        #     (%USERPROFILE%\.electron-gyp\<electron-ver>\include\node)
+        #     with the Electron headers + the openssl/ dir copied in
+        #     from the Node headers. node-gyp always adds its cache
+        #     dir to the project's include path, so <openssl/evp.h>
+        #     resolves there.
+        #  2. Set the CL variable (/I<dir>) as a fallback: cl.exe
+        #     reads CL from its own environment, which MSBuild does
+        #     not rewrite. (INCLUDE is kept too, harmless.)
         # (Chocolatey's openssl package was tried first and is broken:
         # it points at a dead slproweb download link for OpenSSL 4.1.0.)
         shell: pwsh
@@ -50,11 +65,31 @@ jobs:
           $index = Invoke-RestMethod https://nodejs.org/dist/index.json
           $v = ($index | Where-Object { $_.version -like 'v22.*' } | Select-Object -First 1).version
           $url = "https://nodejs.org/dist/$v/node-$v-headers.tar.gz"
+          Write-Host "Node headers version: $v"
           Invoke-WebRequest $url -OutFile node-headers.tar.gz
           tar -xzf node-headers.tar.gz
           $dir = (Resolve-Path "node-$v\include\node").Path
           if (-not (Test-Path "$dir\openssl\evp.h")) { throw 'OpenSSL headers not found in Node headers tarball' }
+          Write-Host "Node headers OK: $dir\openssl\evp.h exists"
+          $pkg = Get-Content package.json | ConvertFrom-Json
+          $ev = ($pkg.devDependencies.electron, $pkg.dependencies.electron | Where-Object { $_ } | Select-Object -First 1) -replace '[^0-9.]', ''
+          Write-Host "Electron version (from package.json): $ev"
+          $cacheDir = Join-Path $env:USERPROFILE ".electron-gyp\$ev\include\node"
+          try {
+            Invoke-WebRequest "https://electronjs.org/headers/v$ev/node-v$ev-headers.tar.gz" -OutFile electron-headers.tar.gz
+            New-Item -ItemType Directory -Force -Path "$env:TEMP\electron-headers" | Out-Null
+            tar -xzf electron-headers.tar.gz -C "$env:TEMP\electron-headers"
+            New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+            Copy-Item "$env:TEMP\electron-headers\node_headers\include\node\*" $cacheDir -Recurse -Force
+            Copy-Item "$dir\openssl" $cacheDir -Recurse -Force
+            if (-not (Test-Path "$cacheDir\openssl\evp.h")) { throw 'openssl/evp.h missing from pre-seeded cache' }
+            Write-Host "Pre-seeded electron-gyp cache OK: $cacheDir\openssl\evp.h exists"
+          } catch {
+            Write-Host "WARNING: pre-seeding the electron-gyp cache failed: $($_.Exception.Message) — continuing with the CL fallback only"
+          }
           Add-Content -Path $env:GITHUB_ENV -Value "INCLUDE=$dir;$env:INCLUDE"
+          Add-Content -Path $env:GITHUB_ENV -Value "CL=/I$dir"
+          Write-Host "CL set to /I$dir"
 
       - name: Install dependencies
         run: npm ci
