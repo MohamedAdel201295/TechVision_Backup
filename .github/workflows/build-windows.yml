@@ -91,6 +91,58 @@ jobs:
           Add-Content -Path $env:GITHUB_ENV -Value "CL=/I$dir"
           Write-Host "CL set to /I$dir"
 
+      - name: Install static OpenSSL libcrypto (for native tvcrypto link)
+        # Run #41 failed at LINK (LNK2001, EVP_PBE_scrypt et al.):
+        # electron.lib exports NO OpenSSL symbols, so the Windows
+        # build needs a real static libcrypto.lib. The "Install
+        # OpenSSL headers" step above only covers COMPILE.
+        # Source: vcpkg, preinstalled on windows-latest runners
+        # (VCPKG_INSTALLATION_ROOT=C:\vcpkg, vcpkg on PATH).
+        # Triplet x64-windows-static-md-release (community triplet,
+        # shipped with vcpkg) builds OpenSSL as a STATIC library
+        # linked against the DYNAMIC CRT (/MD) — the only combination
+        # that links into a node-gyp addon:
+        #  - x64-windows-static (and NuGet openssl-native's
+        #    libcrypto_static_v143.lib) use the STATIC CRT (/MT) and
+        #    fail with LNK2038 RuntimeLibrary mismatch.
+        #  - NuGet openssl.vcpkg ships only an import lib + DLLs.
+        # There is no single download file to hash-verify here:
+        # vcpkg verifies the OpenSSL source hash itself via its
+        # portfile and refuses to build on mismatch. The step still
+        # fails the build unless the produced libcrypto.lib is a
+        # real static lib (size guard: the import lib is 1.3 MB,
+        # a static libcrypto is tens of MB).
+        # Estimated build time on the runner: 10-20 min (OpenSSL
+        # source build; not measurable from the Linux sandbox).
+        # Layout arranged to the binding.gyp contract:
+        #   $TV_OPENSSL_ROOT\lib\libcrypto.lib
+        #   $TV_OPENSSL_ROOT\include\openssl\*.h
+        # NOTE for binding.gyp: a static libcrypto also needs the
+        # system libs crypt32.lib and ws2_32.lib at link time.
+        shell: pwsh
+        run: |
+          $vcpkgRoot = $env:VCPKG_INSTALLATION_ROOT
+          if (-not $vcpkgRoot) { $vcpkgRoot = 'C:\vcpkg' }
+          if (-not (Test-Path "$vcpkgRoot\vcpkg.exe")) { throw "vcpkg not found at $vcpkgRoot" }
+          Write-Host "vcpkg root: $vcpkgRoot"
+          vcpkg install openssl:x64-windows-static-md-release
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg install openssl failed (exit $LASTEXITCODE)" }
+          vcpkg list openssl
+          $inst = "$vcpkgRoot\installed\x64-windows-static-md-release"
+          $lib = "$inst\lib\libcrypto.lib"
+          if (-not (Test-Path $lib)) { throw "libcrypto.lib missing at $lib" }
+          $size = (Get-Item $lib).Length
+          Write-Host "libcrypto.lib size: $size bytes"
+          if ($size -lt 10MB) { throw "libcrypto.lib is only $size bytes — looks like an import library, not a static lib" }
+          if (-not (Test-Path "$inst\include\openssl\evp.h")) { throw 'openssl/evp.h missing from vcpkg install' }
+          $root = "$env:RUNNER_TEMP\tv-openssl"
+          New-Item -ItemType Directory -Force -Path "$root\lib" | Out-Null
+          Copy-Item $lib "$root\lib\libcrypto.lib" -Force
+          Copy-Item "$inst\include" "$root\include" -Recurse -Force
+          if (-not (Test-Path "$root\lib\libcrypto.lib")) { throw 'TV_OPENSSL_ROOT layout failed' }
+          Add-Content -Path $env:GITHUB_ENV -Value "TV_OPENSSL_ROOT=$root"
+          Write-Host "TV_OPENSSL_ROOT set to $root"
+
       - name: Install dependencies
         run: npm ci
 
