@@ -163,6 +163,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
           name: TechVision Backup build ${{ github.run_number }}
           files: dist/*
           fail_on_unmatched_files: false
@@ -172,6 +173,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-dev-${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
           name: TechVision Suite dev build ${{ github.run_number }}
           prerelease: true
           files: dist/*
