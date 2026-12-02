@@ -32,11 +32,21 @@ jobs:
       - name: Check out code
         uses: actions/checkout@v4
 
-      - name: Set up Node.js 20
+      - name: Set up Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
+
+      - name: Install OpenSSL headers (for native tvcrypto build)
+        # The tvcrypto addon includes <openssl/*.h>, but Electron's
+        # headers (BoringSSL) do not ship them, so install OpenSSL via
+        # Chocolatey and add its include dir to the compiler path.
+        shell: pwsh
+        run: |
+          choco install openssl -y
+          if (-not (Test-Path 'C:\Program Files\OpenSSL-Win64\include\openssl\evp.h')) { throw 'OpenSSL headers not found after choco install' }
+          Add-Content -Path $env:GITHUB_ENV -Value "INCLUDE=C:\Program Files\OpenSSL-Win64\include;$env:INCLUDE"
 
       - name: Install dependencies
         run: npm ci
