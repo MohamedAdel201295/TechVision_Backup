@@ -121,6 +121,14 @@
       el.style.display = '';
       el.classList.add('bad');
       el.textContent = 'Could not read this backup file — is it a .zip or .tvb backup?';
+    } else if (ok === 'tampered') {
+      // Decided behaviour (not an error): the recorded backup file
+      // is gone — renamed or moved. Warn in Mohamed's words and
+      // let him pick the file with Browse; the restore continues
+      // normally once a file is chosen.
+      el.style.display = '';
+      el.classList.add('bad');
+      el.textContent = '⚠ اسم الملف تم التلاعب به — the recorded backup file was not found (it may have been renamed or moved). Choose the file with Browse and restore normally.';
     } else {
       el.style.display = 'none';
     }
@@ -242,7 +250,12 @@
           if (info.indexEncrypted) wireRevealNames(zipPath);
         }
       } else {
-        showValid(zipPath, false);
+        // The recorded backup file is gone (renamed/moved/deleted):
+        // warn instead of refusing — the user picks the file with
+        // Browse and the restore continues normally.
+        var errTxt = info && info.error ? String(info.error) : '';
+        if (/ENOENT|no such file/i.test(errTxt)) showValid(zipPath, 'tampered');
+        else showValid(zipPath, false);
         fillRestoreInfo(zipPath, null);
       }
     } catch (e) { showValid(zipPath, false); fillRestoreInfo(zipPath, null); /* unknown: restore will report the real error */ }
@@ -349,6 +362,12 @@
         }
       } else {
         showResult(true, 'Restore completed', files + ' file' + (files === 1 ? '' : 's') + ' restored to ' + dest + '.');
+        // After a successful restore both password fields clear
+        // automatically — the passwords must not stay filled in
+        // the form. On failure (or ZIP_PASSWORD_REQUIRED) they
+        // stay, so a retry does not need re-typing.
+        var rp = $('restorePassword'); if (rp) rp.value = '';
+        var rz = $('restoreZipPassword'); if (rz) rz.value = '';
         if (skipped > 0) {
           // Clear skipped line in the result box: these files were
           // left alone because they already exist (overwrite OFF).

@@ -1900,7 +1900,13 @@ class BackupEngine {
    * files are backed up by content, as before. `excludePaths` are
    * absolute paths (the backup folder itself, the logs folder, the
    * state file) that must never be collected when the destination
-   * lives inside the source.
+   * lives inside the source. The engine's own metadata filenames
+   * (.techvision-manifest.json, .backup_state.json) are never
+   * collected either, at any depth: an old backup output sitting
+   * inside a source used to get its manifest copied into the new
+   * backup (same name, different content), and a source file
+   * literally named .techvision-manifest.json was silently
+   * overwritten by the manifest written into the run folder.
    */
   _collectFiles(dir, excludePaths) {
     const files = [];
@@ -1933,6 +1939,10 @@ class BackupEngine {
 
       try {
         const lst = fs.lstatSync(fullPath);
+
+        // Engine metadata is never user content (see the header
+        // comment): skip it wherever it appears in the source tree.
+        if (item === '.techvision-manifest.json' || item === '.backup_state.json') continue;
 
         if (lst.isSymbolicLink()) {
           // Resolve the target to decide: directory link -> skip
@@ -1991,7 +2001,7 @@ class BackupEngine {
     // instead of the successful result.
     try {
       const content = [
-        `== TechVision Backup Log ==`,
+        `== TechVision Suite Log ==`,
         `Backup: ${this.jobConfig.name}`,
         `Timestamp: ${result.timestamp}`,
         ``,

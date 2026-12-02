@@ -8,10 +8,21 @@
  *   build.files). `npm start` / `electron .` never run this script,
  *   so day-to-day development is unchanged.
  * - Main-process files (main.js, engine, vault, mailer, restore,
- *   tvb, drive-resolver, cloud-server, cloud-client) are compiled to V8 bytecode (.jsc) with
- *   bytenode, so the shipped app contains no readable JavaScript for
- *   the engine. main.js becomes a tiny loader that requires('bytenode')
- *   and loads main.jsc.
+ *   tvb, drive-resolver, cloud-server, cloud-client, vpn, wireguard,
+ *   nat-gateway, cloud-mapdrive, cloud-media-proxy, zip-aes,
+ *   wg-control, cloud-saveback, ui-bridge, vss, cloud-join) are
+ *   compiled to V8 bytecode (.jsc) with bytenode, so the shipped app
+ *   contains no readable JavaScript for the engine. main.js becomes
+ *   a tiny loader that requires('bytenode') and loads main.jsc.
+ *   (Dec 2026: the WireGuard / Cloud / NAT / VSS modules used to
+ *   ship as plain readable JS — they are main-process code too, so
+ *   they compile like the rest now. cloud-join is unwired dead code,
+ *   but it requires wireguard.js, so it compiles as well — otherwise
+ *   its require would dangle once wireguard.js becomes .jsc.)
+ * - Test files (src/test/) and C sources (src/nat/*.c, *.h,
+ *   Makefile, src/nat/test/) are NOT shipped: they are deleted from
+ *   the staging copy. The WinDivert binaries under src/nat/vendor/
+ *   stay — the NAT service loads them at runtime.
  * - preload.js stays PLAIN JavaScript, deliberately: a preload runs in
  *   Electron's sandboxed renderer context, whose require() cannot load
  *   bare node_modules packages (verified: require('bytenode') fails
@@ -25,6 +36,23 @@
  *   with every exported name reserved, so cross-file requires keep
  *   working: `module.exports = { BackupEngine }` in one file and
  *   `const { BackupEngine } = require(...)` in another must agree.
+ *
+ * NATIVE CRYPTO (Dec round, point #5 option 3): vault.js / tvb.js
+ * now load the compiled addon src/native/tvcrypto/build/Release/
+ * tvcrypto.node. The rebuild runs BEFORE this script (prebuild:
+ * rebuild-native.js && prepare-protected-build.js), so the .node
+ * is already in src/ when this script copies src/ to
+ * build-protected/src/. This script FAILS if the .node is missing
+ * — a protected build without it would ship an app whose vault
+ * refuses to work — and prunes the native build intermediates
+ * (*.o, .deps) so only the .node ships. vault.js / tvb.js are
+ * STILL bytenode-compiled: they are thin loaders now, but compiling
+ * them keeps the .node path and the call sites out of readable JS,
+ * and the MAIN_FILES require-rewriting keeps working unchanged.
+ * The .node itself is unpacked from the asar at install time (see
+ * package.json "asarUnpack": native modules cannot load from
+ * inside an asar; Electron redirects the require to
+ * app.asar.unpacked automatically).
  *
  * Bytecode is tied to the exact Electron version (V8). This script
  * compiles with the Electron binary from node_modules, so the .jsc
@@ -49,6 +77,9 @@ const MAIN_FILES = [
   'main.js', 'techvision-core.js', 'restore.js', 'tvb.js',
   'mailer.js', 'vault.js', 'drive-resolver.js',
   'cloud-server.js', 'cloud-client.js', 'vpn.js',
+  'wireguard.js', 'nat-gateway.js', 'cloud-mapdrive.js',
+  'cloud-media-proxy.js', 'zip-aes.js', 'wg-control.js',
+  'cloud-saveback.js', 'ui-bridge.js', 'vss.js', 'cloud-join.js',
 ];
 // preload.js is deliberately NOT compiled (see the header comment).
 const RENDERER_FILES = [
@@ -131,6 +162,55 @@ async function main() {
 
   fs.rmSync(stagingDir, { recursive: true, force: true });
   copyDirRecursive(srcDir, stagingSrc);
+
+  // Not shipped: test harnesses and C sources. The test files and
+  // the NAT C sources / Makefile are dev-only — the packaged app
+  // never requires them — but they used to ride along in the asar
+  // as readable files. Delete them from the staging copy. The
+  // WinDivert binaries under nat/vendor/ stay: the NAT service
+  // loads them at runtime.
+  (function pruneUnshipped() {
+    fs.rmSync(path.join(stagingSrc, 'test'), { recursive: true, force: true });
+    fs.rmSync(path.join(stagingSrc, 'nat', 'test'), { recursive: true, force: true });
+    var natDir = path.join(stagingSrc, 'nat');
+    if (fs.existsSync(natDir)) {
+      for (const entry of fs.readdirSync(natDir, { withFileTypes: true })) {
+        if (entry.isFile() && (entry.name.endsWith('.c') || entry.name.endsWith('.h') || entry.name === 'Makefile')) {
+          fs.unlinkSync(path.join(natDir, entry.name));
+        }
+      }
+    }
+    console.log('[Protected build] pruned test files + NAT C sources from staging');
+  })();
+
+  // Native crypto addon: it must be present (rebuilt by
+  // scripts/rebuild-native.js in `prebuild` before this script
+  // runs). Ship ONLY the compiled .node — the C++ source
+  // (binding.cc), the build files and the test vectors must NOT
+  // ship in the package: the whole point is that the sensitive
+  // code is compiled, not readable. Also drop electron-rebuild's
+  // second copy under bin/ and the compiler intermediates (*.o,
+  // .deps) — the app requires build/Release/tvcrypto.node only.
+  const nativeDir = path.join(stagingSrc, 'native', 'tvcrypto');
+  const nativeNode = path.join(nativeDir, 'build', 'Release', 'tvcrypto.node');
+  if (!fs.existsSync(nativeNode)) {
+    fail('native crypto addon is missing: src/native/tvcrypto/build/Release/tvcrypto.node not found. Run `npm run rebuild:native` first (it runs automatically as prebuild/postinstall).');
+  }
+  const nativeBuildDir = path.join(nativeDir, 'build');
+  for (const entry of fs.readdirSync(nativeDir, { withFileTypes: true })) {
+    if (entry.name === 'build') continue;
+    fs.rmSync(path.join(nativeDir, entry.name), { recursive: true, force: true });
+  }
+  for (const entry of fs.readdirSync(nativeBuildDir, { withFileTypes: true })) {
+    if (entry.name === 'Release') {
+      for (const f of fs.readdirSync(path.join(nativeBuildDir, 'Release'))) {
+        if (f !== 'tvcrypto.node') fs.rmSync(path.join(nativeBuildDir, 'Release', f), { recursive: true, force: true });
+      }
+    } else {
+      fs.rmSync(path.join(nativeBuildDir, entry.name), { recursive: true, force: true });
+    }
+  }
+  console.log('[Protected build] native tvcrypto.node present, source + intermediates pruned');
 
   // Main-process files: rewrite relative requires to .jsc, obfuscate,
   // compile to bytecode. main.js keeps a tiny .js loader.

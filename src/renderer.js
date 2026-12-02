@@ -589,6 +589,13 @@
     // — re-read ITS drive (cached, so this is cheap) instead of
     // clearing the card. Only with no selection does the card go back
     // to its empty default.
+    // But a selection pointing at a job that no longer exists
+    // (deleted — or every job deleted) must NOT keep the card on
+    // the deleted job's drive: clear it, so the card falls back to
+    // its empty "No backups yet" state.
+    if (storageSelected && !jobs.some(function (j) { return j.id === storageSelected.jobId; })) {
+      storageSelected = null; storageNoDest = false;
+    }
     if (storageSelected) {
       var req = ++storageReq;
       await renderStorageFor(storageSelected.dest, req);
@@ -756,7 +763,7 @@
   }
 
   function setBackTitle(t) { var b = $('backBarTitle'); if (b) b.textContent = t; }
-  function setAppTitle(t, s) { var h = $('appTitle'); if (h) h.textContent = t; var p = $('appSubtitle'); if (p) p.textContent = s; }
+  function setAppTitle(t, s) { var h = $('appTitle'); if (h) { h.style.display = ''; h.textContent = t; } var p = $('appSubtitle'); if (p) p.textContent = s; }
 
   /* Back from the very top: from a Server/Client/Map panel back to the
      Cloud home, from anywhere else back to the Dashboard. */
@@ -817,7 +824,10 @@
     /* Inside Cloud the active item is the open panel, not Overview:
        syncCloudNav() marks it (called by showView('cloud') below and
        by showCloudPanel). Only mark Overview when the home panel is open. */
-    if (btn && !(name === 'cloud' && (cloudPanel === 'server' || cloudPanel === 'client' || cloudPanel === 'mapdrive'))) btn.classList.add('active');
+    /* Same for WireGuard: the active item is the open panel, marked
+       by syncWgNav() (called by showView('wireguard') below and by
+       showWgPanel) — never mark Overview unconditionally here. */
+    if (btn && !(name === 'cloud' && (cloudPanel === 'server' || cloudPanel === 'client' || cloudPanel === 'mapdrive')) && name !== 'wireguard') btn.classList.add('active');
     /* The wizard / restore have no data-nav item — their sidebar
        buttons are #navNewJob / #navRestore, marked active here. */
     if (name === 'wizard') { var nw = $('navNewJob'); if (nw) nw.classList.add('active'); }
@@ -857,10 +867,11 @@
       /* Review 1 #7: the big top title is the PAGE title, not the
          module name — "Backup Dashboard" stays only on the Dashboard
          itself. Jobs and Logs carry their own titles (their view
-         heads already say "Jobs" / "Logs"). */
+         heads already say "Jobs" / "Logs"), so the big top title
+         only repeated the same word — it stays hidden on these two
+         views. (setAppTitle above restores it on every other view.) */
       if (name === 'dashboard') setAppTitle('Backup Dashboard', 'Manage backups, monitor jobs, and protect your data.');
-      else if (name === 'jobs') setAppTitle('Jobs', 'Every backup job — pick one to see its details, run it, or edit it.');
-      else setAppTitle('Logs', 'Today\'s tasks, what finished, what failed or is still waiting for its drive — and the full log.');
+      else { var at = $('appTitle'); if (at) at.style.display = 'none'; }
     }
     if (name === 'settings') {
       /* A full page, not a drawer: it belongs to the Backup module
@@ -868,7 +879,7 @@
          opened from, and no sidebar item is ever active here. */
       applyModuleUI('backup');
       setBackTitle('Settings');
-      setAppTitle('Settings', 'Your preferences for TechVision Backup.');
+      setAppTitle('Settings', 'Your preferences for TechVision Suite.');
     }
     if (name === 'wizard') {
       /* In-place wizard: it belongs to the Backup module but is NOT
@@ -909,6 +920,7 @@
       setBackTitle('WireGuard VPN');
       setAppTitle('TechVision WireGuard VPN', 'Your own VPN server — no accounts, no middleman, one port on the router.');
       loadWireGuard();
+      syncWgNav();
     }
   }
   function startLogsAutoRefresh() {
@@ -1027,7 +1039,14 @@
         safeNum(r.files, 0) + '|' + (r.size || 0) + '|' + (r.error || '') + '|' + (it.waiting ? 'W' : '') + '|' +
         (r.startedAt || '') + '|' + (r.origin || '');
     }).join('\n');
-    if (sig === lastLogsSig) return;
+    if (sig === lastLogsSig) {
+      // The list is unchanged, so the DOM is left alone (no flicker)
+      // — but the empty state still has to match: after a Full-log
+      // detour the list is empty AND the empty message is hidden,
+      // and this early return used to leave the page blank white.
+      if (empty) empty.style.display = items.length ? 'none' : 'block';
+      return;
+    }
     lastLogsSig = sig;
     list.innerHTML = '';
     if (!items.length) { if (empty) empty.style.display = 'block'; return; }
@@ -1366,6 +1385,17 @@
     var server = $('wgServerCard'); if (server) server.style.display = panel === 'server' ? '' : 'none';
     var nat = $('wgNatCard'); if (nat) nat.style.display = panel === 'nat' ? '' : 'none';
     document.querySelectorAll('[data-wg-tab]').forEach(function (t) { t.classList.toggle('active', t.getAttribute('data-wg-tab') === panel); });
+    syncWgNav();
+  }
+
+  /* WireGuard sidebar highlight follows the open panel, like
+     syncCloudNav does for Cloud: showView('wireguard') used to
+     mark Overview active unconditionally, so clicking Site-to-Site
+     changed the content but the highlight stayed on Overview. */
+  function syncWgNav() {
+    document.querySelectorAll('[data-nav="wireguard"], [data-nav="wireguard-site"]').forEach(function (b) { b.classList.remove('active'); });
+    var btn = document.querySelector('[data-nav="' + (wgPanel === 'nat' ? 'wireguard-site' : 'wireguard') + '"]');
+    if (btn) btn.classList.add('active');
   }
 
   function showCloudPanel(panel) {

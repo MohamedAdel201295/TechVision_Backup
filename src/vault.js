@@ -44,6 +44,20 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
+// Native crypto core: scrypt + AES-256-GCM live in the compiled
+// addon (src/native/tvcrypto), NOT in this file — the shipped app
+// must not contain readable JS for key derivation or decryption.
+// There is deliberately NO JS fallback: if the addon cannot load,
+// the vault refuses to work (fail closed) instead of silently
+// falling back to readable-JS crypto. `crypto` above is kept only
+// for randomBytes (salt generation) — randomness, not key material.
+let nativeCrypto = null;
+try { nativeCrypto = require('./native/tvcrypto/build/Release/tvcrypto.node'); } catch (e) { nativeCrypto = null; }
+function requireNative() {
+  if (!nativeCrypto) throw new Error('TechVision native crypto module (tvcrypto.node) is missing or failed to load — reinstall the app.');
+  return nativeCrypto;
+}
+
 const CHECK_PLAINTEXT = 'techvision-vault-check';
 const SCRYPT_OPTS = { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
 // Vaults created before the N upgrade used N=16384. Unlock still
@@ -98,7 +112,10 @@ function lockVault(key) {
 }
 
 function deriveKey(masterPassword, saltB64, opts) {
-  return crypto.scryptSync(masterPassword, Buffer.from(saltB64, 'base64'), 32, opts || SCRYPT_OPTS);
+  const o = opts || SCRYPT_OPTS;
+  // Native scrypt — byte-identical to the old crypto.scryptSync call
+  // for the same password/salt/N/r/p (verified by vector tests).
+  return requireNative().scrypt(masterPassword, Buffer.from(saltB64, 'base64'), o.N, o.r, o.p, 32);
 }
 
 // Password strength rule (batch 3, the user's decision): a password
@@ -122,22 +139,15 @@ function validateStrongPassword(pw) {
 }
 
 function encryptWithKey(key, plaintext) {
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-  const ct = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
-  const tag = cipher.getAuthTag();
-  return Buffer.concat([iv, ct, tag]).toString('base64');
+  // Native AES-256-GCM envelope iv(12) || ciphertext || tag(16),
+  // random IV drawn inside the addon. Layout unchanged from before.
+  return requireNative().vaultEncrypt(key, plaintext).toString('base64');
 }
 
 function decryptWithKey(key, blobB64) {
   const blob = Buffer.from(blobB64, 'base64');
   if (blob.length < 12 + 16) throw new Error('Bad vault entry.');
-  const iv = blob.subarray(0, 12);
-  const tag = blob.subarray(blob.length - 16);
-  const ct = blob.subarray(12, blob.length - 16);
-  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-  decipher.setAuthTag(tag);
-  return Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8');
+  return requireNative().vaultDecrypt(key, blob);
 }
 
 function setupVault(userDataDir, masterPassword) {

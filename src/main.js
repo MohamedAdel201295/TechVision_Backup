@@ -675,6 +675,9 @@ const isDevelopment = !app.isPackaged;
 // "TechVision Backup" (productName) once packaged — so settings (and
 // jobs) saved in one mode were invisible in the other, and it looked
 // like nothing had been saved at all. Pinning the path unifies them.
+// (Dec 2026: productName is now "TechVision Suite", but this folder
+// deliberately STAYS "TechVision Backup" — renaming it would orphan
+// every existing install's settings, jobs and vault.)
 const USER_DATA_DIR = path.join(app.getPath('appData'), 'TechVision Backup');
 try {
   app.setPath('userData', USER_DATA_DIR);
@@ -1559,9 +1562,9 @@ function createTray() {
     let icon = nativeImage.createEmpty();
     if (fs.existsSync(APP_ICON)) icon = nativeImage.createFromPath(APP_ICON);
     tray = new Tray(icon);
-    tray.setToolTip('TechVision Backup — running in the tray');
+    tray.setToolTip('TechVision Suite — running in the tray');
     const buildMenu = () => Menu.buildFromTemplate([
-      { label: 'Show TechVision Backup', click: () => { if (mainWindow) { mainWindow.show(); mainWindow.focus(); } else createMainWindow(); } },
+      { label: 'Show TechVision Suite', click: () => { if (mainWindow) { mainWindow.show(); mainWindow.focus(); } else createMainWindow(); } },
       { type: 'separator' },
       { label: 'Start with Windows', type: 'checkbox', checked: getAutoStartSetting(), click: (item) => { saveAutoStartSetting(item.checked); applyAutoStart(); } },
       { type: 'separator' },
@@ -2993,8 +2996,8 @@ ipcMain.handle('email-test', async () => {
   // Entry gate (Problem 5): no saved state before the master password.
   if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   const r = await mailer.sendMail(app.getPath('userData'),
-    'Test email from TechVision Backup',
-    'This is a test notification from TechVision Backup.\n\nIf you got this, email notifications are set up correctly.\nTime: ' + new Date().toLocaleString(), resolveEmailSettings());
+    'Test email from TechVision Suite',
+    'This is a test notification from TechVision Suite.\n\nIf you got this, email notifications are set up correctly.\nTime: ' + new Date().toLocaleString(), resolveEmailSettings());
   return { success: r.sent, error: r.sent ? undefined : r.reason };
 });
 

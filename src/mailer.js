@@ -83,9 +83,9 @@ async function sendMail(userDataDir, subject, text, emailSettings) {
       auth: { user: email.smtpUser, pass: email.smtpPass }
     });
     await transporter.sendMail({
-      from: '"TechVision Backup" <' + email.smtpUser + '>',
+      from: '"TechVision Suite" <' + email.smtpUser + '>',
       to: email.to,
-      subject: '[TechVision Backup] ' + subject,
+      subject: '[TechVision Suite] ' + subject,
       text: text
     });
     return { sent: true };
@@ -120,7 +120,7 @@ function eventText(kind, job, extra) {
     const list = (extra || []).map(function (m) {
       return '- ' + m.job.name + ' (was due ' + m.due.toLocaleString() + ')';
     }).join('\n');
-    return 'TechVision Backup was not running, so these scheduled backups missed their time. ' +
+    return 'TechVision Suite was not running, so these scheduled backups missed their time. ' +
       'They will be retried now that the app is open again — a job whose drive is missing, or whose vault is locked, waits instead of running.\n\n' + list + '\n\nTime checked: ' + when +
       '\nTip: keep Start with Windows on so schedules are not missed.';
   }

@@ -343,6 +343,13 @@ class RestoreEngine {
     }
     const result = new RestoreResult();
     const startTime = Date.now();
+    // A recorded backup path that no longer exists (the file or its
+    // folder was renamed/moved): say so plainly instead of a raw
+    // ENOENT — the Restore page shows the same warning and the user
+    // picks the renamed file with Browse.
+    if (!zipPath || !fs.existsSync(zipPath)) {
+      throw new Error('Backup file not found — it may have been renamed or moved. Choose it with Browse on the Restore page.');
+    }
     result.chain = chain.chain.map((p) => path.basename(p));
     const skippedNames = new Set();
     // Files this chain restore writes itself: a later artifact must
@@ -388,6 +395,11 @@ class RestoreEngine {
     const prog = progressFor(opts);
     const result = new RestoreResult();
     const startTime = Date.now();
+    // Same friendly missing-file error as restore_all above: a
+    // single artifact that no longer exists says so plainly.
+    if (!zipPath || !fs.existsSync(zipPath)) {
+      throw new Error('Backup file not found — it may have been renamed or moved. Choose it with Browse on the Restore page.');
+    }
     // Overwrite OFF (default): an existing destination file is
     // skipped, never replaced. Callers check this AFTER the entry
     // verified (CRC / manifest hash) — a corrupt backup file still

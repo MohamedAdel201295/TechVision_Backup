@@ -1,14 +1,17 @@
 {
   "name": "techvision-backup",
   "version": "1.0.0",
-  "description": "TechVision Backup MVP - Electron App",
+  "description": "TechVision Suite - Electron App",
   "main": "src/main.js",
   "scripts": {
     "start": "electron .",
     "test": "node src/test/run-tests.js",
     "test:job-delete": "node --test src/test/job-delete-regression.js",
+    "test:native": "node src/native/tvcrypto/test-native-vectors.js && node src/test/test-native-integration.js",
+    "rebuild:native": "node scripts/rebuild-native.js",
+    "postinstall": "node scripts/rebuild-native.js",
     "build": "electron-builder",
-    "prebuild": "node scripts/prepare-protected-build.js"
+    "prebuild": "node scripts/rebuild-native.js && node scripts/prepare-protected-build.js"
   },
   "dependencies": {
     "archiver": "^7.0.1",
@@ -21,13 +24,17 @@
     "yauzl": "^3.4.0"
   },
   "devDependencies": {
+    "@electron/rebuild": "^4.2.1",
     "electron": "^45.5.0",
     "electron-builder": "^26.18.0",
     "javascript-obfuscator": "^4.1.0"
   },
   "build": {
     "appId": "com.techvision.backup",
-    "productName": "TechVision Backup",
+    "productName": "TechVision Suite",
+    "asarUnpack": [
+      "**/*.node"
+    ],
     "directories": {
       "output": "dist"
     },
@@ -37,6 +44,9 @@
         "portable"
       ],
       "icon": "build/icon.png"
+    },
+    "portable": {
+      "artifactName": "${productName} ${version} Portable.${ext}"
     },
     "nsis": {
       "oneClick": false,
