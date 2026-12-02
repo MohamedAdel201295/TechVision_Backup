@@ -1,6 +1,6 @@
 name: Build Windows app
 
-# Builds the TechVision Backup Windows installer (.exe) automatically:
+# Builds the TechVision Suite Windows installer (.exe) automatically:
 # - on every pull request (so a broken build is caught before merge)
 # - on every push to main (so the merged code always has a ready installer)
 # - manually from the Actions tab (Run workflow)
@@ -9,6 +9,11 @@ name: Build Windows app
 # On pushes to main it is also published as a GitHub Release, so the
 # user only downloads one .exe and double-clicks it — no Node, npm
 # or git needed on their Windows machine.
+#
+# ON-DEMAND DEV RELEASE (added Dec 2026): a manual run from the dev
+# branch ALSO publishes a Release, tagged build-dev-<run_number> and
+# marked as a pre-release, so a dev build can be tried without
+# merging to main. The main-push release below is UNCHANGED.
 
 on:
   push:
@@ -54,5 +59,15 @@ jobs:
         with:
           tag_name: build-${{ github.run_number }}
           name: TechVision Backup build ${{ github.run_number }}
+          files: dist/*
+          fail_on_unmatched_files: false
+
+      - name: Publish a dev Release (manual run from dev only)
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-dev-${{ github.run_number }}
+          name: TechVision Suite dev build ${{ github.run_number }}
+          prerelease: true
           files: dist/*
           fail_on_unmatched_files: false
