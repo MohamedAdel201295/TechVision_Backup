@@ -3929,10 +3929,12 @@
     var modal = $('vaultModal'), back = $('vaultBackdrop');
     if (!modal) return false;
     if (text) { var t = $('vaultModalText'); if (t) t.textContent = text; }
-    // On-demand only: the "create a new one" path is a startup
-    // thing (the key is lost). Mid-session the key is just locked,
-    // so the reset button stays hidden here.
-    var _rb = $('vaultResetBtn'); if (_rb) _rb.style.display = 'none';
+    // The "I forgot it" reset path is offered here too, not only at
+    // startup: the modal note points at it ("use 'I forgot it'
+    // above"), so hiding it mid-session left a promise with no
+    // button. The reset itself still asks first and wipes only on
+    // "Yes, replace the vault".
+    var _rb = $('vaultResetBtn'); if (_rb) _rb.style.display = '';
     if (retry) {
       if (vaultUnlockPending) {
         var prev = vaultUnlockPending;
