@@ -1989,14 +1989,25 @@ function loadLockedSchedules() {
   console.log(`[Main] Loaded ${lockedSchedules.length} locked schedule(s) (gate closed)`);
 }
 
-// A scheduled job is "live" when its object is in the list the
-// scheduler is currently reading: jobHistory while the gate is open,
-// lockedSchedules while it is closed. A locked object stays live
-// across an unlock (openGate refreshes lockedSchedules from disk,
-// but a run or queued entry that already holds the old object must
-// not be dropped as "deleted" mid-flight).
+// A scheduled job is "live" when the list the scheduler is
+// currently reading still contains it: jobHistory while the gate is
+// open, lockedSchedules while it is closed. Match by VALUE, not by
+// object identity: openGate() rebuilds both lists from disk with
+// fresh objects, so an entry queued just before unlock holds an
+// object no `includes()` call can find — identity alone dropped it
+// as "deleted while queued" and the run only refired on the next
+// 30 s tick (FIFO-queue unlock race, 2026-12-02). The template file
+// the job was loaded from is the stable key across reloads (both
+// loaders set it from the filename); id and name cover objects
+// that somehow lack it. A job the user really deleted while queued
+// is in neither list under any of its keys, so it is still dropped.
 function isLiveScheduledJob(job) {
-  return !!job && (jobHistory.includes(job) || lockedSchedules.includes(job));
+  if (!job) return false;
+  const same = (j) => j === job
+    || (job.templateFile && j.templateFile === job.templateFile)
+    || (job.id && j.id === job.id)
+    || (job.name && j.name === job.name);
+  return jobHistory.some(same) || lockedSchedules.some(same);
 }
 
 // Merge ONE flat run record into history.json on disk — the locked
