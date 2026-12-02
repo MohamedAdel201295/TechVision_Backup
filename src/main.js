@@ -32,6 +32,24 @@ const DRIVE_WAIT_MS = 2 * 60 * 60 * 1000;
 // password is ever written to disk in the clear.
 let vaultKey = null;
 
+// Scheduler vault key (2026-12-02): a SEPARATE copy of the derived
+// key, for scheduled backups only. It is set (as a copy — never the
+// same Buffer object) every time vaultKey is set, and it is NEVER
+// cleared by lockVault() / a tray-hide lock: the UI gate re-locks,
+// but a scheduled password job keeps running on time once the master
+// password was entered once since app start. It is replaced — never
+// just cleared — on vault reset / master-password change, and it is
+// gone on a full quit: in-memory only, nothing is ever persisted.
+// vault.lockVault() zeroes the key Buffer in place, so sharing the
+// object with vaultKey would wipe this copy too — always copy.
+let schedulerVaultKey = null;
+// Replace the scheduler key with a fresh copy of `key` (zeroing the
+// old copy first). Called at every site that sets vaultKey.
+function setSchedulerVaultKey(key) {
+  if (schedulerVaultKey && Buffer.isBuffer(schedulerVaultKey)) schedulerVaultKey.fill(0);
+  schedulerVaultKey = key && Buffer.isBuffer(key) ? Buffer.from(key) : null;
+}
+
 // Round 3 — vault overhaul: the vault now also holds the Cloud
 // client, SMTP and Tailscale secrets (generic secrets), and legacy
 // plaintext passwords are migrated into the vault on first unlock.
@@ -131,9 +149,11 @@ function closeGate() {
   wgConfig = null;
   mapdriveState = null;
   gateLoaded = false;
-  // Schedules keep running while locked (password-less jobs only):
-  // reload the templates from disk, so jobs created/edited/deleted
-  // while the gate was open are reflected exactly.
+  // Schedules keep running while locked: reload the templates from
+  // disk, so jobs created/edited/deleted while the gate was open are
+  // reflected exactly. Password jobs run too once the master password
+  // was entered once since app start (the scheduler key survives the
+  // lock); only a never-unlocked app skips password jobs.
   loadLockedSchedules();
   notifyGateClosed();
 }
@@ -1253,8 +1273,13 @@ function resolveBackupPassword(jobConfig) {
   if (jobConfig && typeof jobConfig.encryptionPassword === 'string' && jobConfig.encryptionPassword) {
     return jobConfig.encryptionPassword;
   }
-  if (jobConfig && jobConfig.encryptionEnabled && vaultKey && jobConfig.id) {
-    try { return vault.getJobPassword(app.getPath('userData'), vaultKey, jobConfig.id); } catch (e) { return null; }
+  // Scheduler key fallback (2026-12-02): while the window is hidden
+  // in the tray the UI vault is locked (vaultKey is null), but the
+  // scheduler key still holds the key from the one unlock since app
+  // start — scheduled encrypted backups keep running on time.
+  const key = vaultKey || schedulerVaultKey;
+  if (jobConfig && jobConfig.encryptionEnabled && key && jobConfig.id) {
+    try { return vault.getJobPassword(app.getPath('userData'), key, jobConfig.id); } catch (e) { return null; }
   }
   return null;
 }
@@ -1268,8 +1293,12 @@ function resolveZipPassword(jobConfig) {
   if (jobConfig && typeof jobConfig.zipPassword === 'string' && jobConfig.zipPassword) {
     return jobConfig.zipPassword;
   }
-  if (jobConfig && jobConfig.zipPasswordEnabled && vaultKey && jobConfig.id) {
-    try { return vault.getSecret(app.getPath('userData'), vaultKey, 'job-zip-password:' + jobConfig.id); } catch (e) { return null; }
+  // Scheduler key fallback (2026-12-02): same as the backup password
+  // above — the ZIP password resolves while tray-locked too, from the
+  // key kept from the one unlock since app start.
+  const key = vaultKey || schedulerVaultKey;
+  if (jobConfig && jobConfig.zipPasswordEnabled && key && jobConfig.id) {
+    try { return vault.getSecret(app.getPath('userData'), key, 'job-zip-password:' + jobConfig.id); } catch (e) { return null; }
   }
   return null;
 }
@@ -2204,11 +2233,14 @@ async function executeScheduledBackup(job, resolved) {
 async function checkSchedules() {
   // Locked-gate scheduler (2026-12-02): the timer runs from app
   // startup, gate open or closed. Gate OPEN reads jobHistory, exactly
-  // as before. Gate CLOSED reads lockedSchedules (templates only):
-  // password-less jobs run on time; password-protected jobs are
-  // skipped entirely — no run, no record, no lastScheduledRun advance
-  // — so they stay due and fire as missed on unlock. Nothing runs
-  // blind: the gate state only decides WHICH list is read.
+  // as before. Gate CLOSED reads lockedSchedules (templates only).
+  // Password-less jobs run on time either way. A password-protected
+  // job runs on time too once the master password was entered once
+  // since app start (the scheduler key survives a tray-hide lock);
+  // it is skipped entirely — no run, no record, no lastScheduledRun
+  // advance — only when the master password was never entered, so it
+  // stays due and fires as missed on unlock. Nothing runs blind: the
+  // gate state only decides WHICH list is read.
   const locked = !isGateOpen();
   const jobs = locked ? lockedSchedules : jobHistory;
   const now = new Date();
@@ -2229,13 +2261,15 @@ async function checkSchedules() {
     // never enqueue it twice while it waits in the queue.
     if (isJobActiveOrQueued(job.name, job.id)) continue;
 
-    // Gate closed + password-protected job: wait for unlock. Template
-    // flags only — the vault is never probed. Nothing is recorded and
+    // Password-protected job with no scheduler key: the master
+    // password was never entered since app start, so the vault key
+    // is not available anywhere — wait for unlock. Template flags
+    // only — the vault is never probed. Nothing is recorded and
     // lastScheduledRun is NOT advanced, so on unlock the normal path
     // fires it as missed (with the missed email), exactly as if the
     // app had been closed.
-    if (locked && jobNeedsPassword(job)) {
-      const msg = `Skipped password-protected job "${job.name}" while the vault is locked — it will run as missed after unlock.`;
+    if (schedulerVaultKey === null && jobNeedsPassword(job)) {
+      const msg = `Skipped password-protected job "${job.name}" — the master password was never entered since app start. It will run as missed after unlock.`;
       console.log(`[Scheduler] ${msg}`);
       appendAppLog('info', msg);
       continue;
@@ -3295,6 +3329,7 @@ ipcMain.handle('vault-status', async () => {
 ipcMain.handle('vault-setup', async (event, masterPassword) => {
   try {
     vaultKey = vault.setupVault(app.getPath('userData'), masterPassword);
+    setSchedulerVaultKey(vaultKey);
     resetVaultUnlockFails(); // new vault: no stale lockout from the old one
     afterVaultUnlocked();
     await openGate(); // first run: the gate opens on empty state
@@ -3332,6 +3367,7 @@ ipcMain.handle('vault-reset', async (event, masterPassword) => {
     // its config file is wiped, or it keeps serving the old users.
     try { if (cloudServer) await getCloudServer().stop(); } catch (e) {}
     vaultKey = vault.resetVault(app.getPath('userData'), masterPassword);
+    setSchedulerVaultKey(vaultKey); // new vault: the scheduler key rotates with it
     resetVaultUnlockFails(); // new vault: no stale lockout from the old one
     // Wipe the saved state (never the new vault.json). Best-effort
     // per file; failures are logged, never hidden.
@@ -3405,6 +3441,7 @@ ipcMain.handle('vault-unlock', async (event, masterPassword) => {
   if (isVaultUnlockLocked()) return { success: false, error: vaultUnlockLockoutMessage() };
   try {
     vaultKey = vault.unlockVault(app.getPath('userData'), masterPassword);
+    setSchedulerVaultKey(vaultKey);
     resetVaultUnlockFails();
     afterVaultUnlocked();
     await openGate(); // correct key: everything saved loads and shows
@@ -3424,6 +3461,10 @@ ipcMain.handle('vault-unlock', async (event, masterPassword) => {
 function lockVault() {
   if (vaultKey) vault.lockVault(vaultKey);
   vaultKey = null;
+  // NOTE (2026-12-02): schedulerVaultKey is deliberately NOT cleared
+  // here — the UI gate re-locks, but scheduled password jobs keep
+  // running on the key from the one unlock since app start. It is a
+  // separate copy, so zeroing vaultKey above leaves it intact.
   // Entry gate: locking also drops the in-memory saved state and
   // blanks the UI (tray hide and the vault-lock IPC share this).
   closeGate();
@@ -5911,6 +5952,7 @@ ipcMain.handle('vault-change-password', async (event, oldPassword, newPassword) 
   if (isVaultUnlockLocked()) return { success: false, error: vaultUnlockLockoutMessage() };
   try {
     vaultKey = vault.changeMasterPassword(app.getPath('userData'), oldPassword, newPassword);
+    setSchedulerVaultKey(vaultKey); // new key: the scheduler key rotates with it
     resetVaultUnlockFails(); // new key: failures against the old one no longer count
     // Change re-encrypts the vault with the new key: saved passwords
     // are KEPT (unlike the startup reset, which replaces the vault).
