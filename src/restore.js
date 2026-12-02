@@ -6,6 +6,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
 const crypto = require('crypto');
 const yauzl = require('yauzl');
 const EventEmitter = require('events');
@@ -68,10 +69,39 @@ class RestoreResult extends EventEmitter {
   }
 }
 
-// Name of the SHA-256 integrity manifest the engine writes into
+// Name of the SHA-256 integrity manifest the engine writes for
 // plain-folder backups (see techvision-core.js). It is metadata, not
 // user data: never restored as a file, never listed in getZipInfo.
+// Since 2026-12-02 the manifest lives in the meta dir, not in the
+// backup folder — the in-folder name below is only the LEGACY
+// location, still checked first on restore.
 const MANIFEST_NAME = '.techvision-manifest.json';
+
+// Meta-dir keying (2026-12-02) — the engine writes per-run manifests
+// to <userData>/.techvision/backup-meta/manifests/<file>, keyed by
+// job + destination + artifact base name. These three helpers MUST
+// produce exactly the names the engine writes: KEEP IN SYNC with
+// the copies in src/techvision-core.js (same algorithm, same
+// truncation, same hash lengths). destHashFor resolves the
+// destination the artifact sits under (the artifact path's
+// grandparent: dest/<job>/<artifact>).
+function sanitizeMetaKey(raw) {
+  return String(raw || '').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^\.+$/, '_') || 'job';
+}
+function jobKeyFor(rawIdOrName) {
+  const raw = String(rawIdOrName || '');
+  const base = sanitizeMetaKey(raw).slice(0, 48);
+  const hash = crypto.createHash('sha256').update(raw, 'utf8').digest('hex').slice(0, 8);
+  return base + '_' + hash;
+}
+function destHashFor(destPath) {
+  let resolved;
+  try { resolved = fs.realpathSync(destPath); } catch (e) { resolved = path.resolve(String(destPath || '')); }
+  return crypto.createHash('sha256').update(resolved, 'utf8').digest('hex').slice(0, 12);
+}
+function manifestFileName(jobKey, destHash, artifactBase) {
+  return jobKey + '_' + destHash + '_' + artifactBase + '.json';
+}
 
 // Overwrite option (restore): default OFF — an existing destination
 // file is SKIPPED, never replaced, unless the caller passes
@@ -91,12 +121,19 @@ function restoreOptions(options) {
   // state { done, total, onProgress } created once per restore_all
   // so chain artifacts and the layered recursion accumulate into
   // one count instead of each reporting its own.
+  // jobKeyRaw is the raw job key (template id, else job name) the
+  // moved-manifest lookup needs (see readManifest): main.js resolves
+  // it from the history record for the backup path, so a restore
+  // opened from a job finds its manifest. A restore of a file the
+  // user browsed to by hand has no jobKeyRaw, so the lookup is
+  // skipped and the restore proceeds without the manifest.
   return {
     overwrite: !!(options && options.overwrite),
     chainWritten: (options && options.chainWritten) || null,
     zipPassword: (options && typeof options.zipPassword === 'string' && options.zipPassword) ? options.zipPassword : null,
     onProgress: (options && typeof options.onProgress === 'function') ? options.onProgress : null,
-    progress: (options && options.progress && typeof options.progress === 'object') ? options.progress : null
+    progress: (options && options.progress && typeof options.progress === 'object') ? options.progress : null,
+    jobKeyRaw: (options && typeof options.jobKeyRaw === 'string' && options.jobKeyRaw) ? options.jobKeyRaw : null
   };
 }
 
@@ -188,12 +225,29 @@ function unlinkWithRetry(filePath) {
 // Read a backup folder's integrity manifest, or null when there is
 // none (backups made before manifests were added) or it is unreadable
 // — a bad manifest must never fail a restore, it just means the files
-// are restored unverified.
-function readManifest(backupDir) {
+// are restored unverified. Lookup order: (1) the LEGACY in-folder
+// manifest (backups made before 2026-12-02 still carry it); (2) the
+// moved manifest in the meta dir (opts.metaDir + opts.jobKeyRaw —
+// the engine keys it by job + destination + artifact base name).
+// A miss on both just means "no manifest": the caller restores
+// unverified, with a warning, exactly like a backup made before
+// manifests existed.
+function readManifest(backupDir, opts) {
   try {
     const raw = fs.readFileSync(path.join(backupDir, MANIFEST_NAME), 'utf8');
     const m = JSON.parse(raw);
     if (m && m.version === 1 && m.files && typeof m.files === 'object') return m;
+  } catch (e) {}
+  try {
+    const metaDir = opts && opts.metaDir;
+    const jobKeyRaw = opts && opts.jobKeyRaw;
+    if (metaDir && jobKeyRaw) {
+      const destDir = path.dirname(path.dirname(backupDir));
+      const file = path.join(metaDir, 'manifests', manifestFileName(jobKeyFor(jobKeyRaw), destHashFor(destDir), path.basename(backupDir)));
+      const raw = fs.readFileSync(file, 'utf8');
+      const m = JSON.parse(raw);
+      if (m && m.version === 1 && m.files && typeof m.files === 'object') return m;
+    }
   } catch (e) {}
   return null;
 }
@@ -234,21 +288,35 @@ function copyFileHashed(src, dest) {
 /**
  * Incremental chain restore (P1-8).
  *
- * A job's artifacts live side by side in one folder as
- * `<job>_full_<ISO-stamp>.zip` (or a plain folder without .zip)
- * and `<job>_incremental_<ISO-stamp>.zip` (or folder). The ISO
- * stamps sort lexicographically in chronological order. An
- * incremental on its own is only a DELTA — restoring it alone
- * silently drops every unchanged file (they live only in the
- * base Full). So restoring any artifact restores its whole chain:
- * the newest Full at or before it, then every incremental after
- * that Full up to and including it, oldest first, so newer files
- * overwrite older ones.
+ * A job's artifacts live side by side in one folder. Legacy naming
+ * (before 2026-12-02) was `<job>_full_<ISO-stamp>.zip` (or a plain
+ * folder without .zip) and `<job>_incremental_<ISO-stamp>.zip` (or
+ * folder); new naming names artifacts after the SOURCE folder:
+ * `<source>_<ISO-stamp>.zip` for a Full (the `_full_` infix is gone)
+ * and `<source>_incremental_<ISO-stamp>.zip` for an incremental
+ * delta. A plain-copy incremental is ONE stable folder, `<source>`
+ * (no stamp) — it holds the current contents, so it restores on its
+ * own and never joins a chain. The ISO stamps sort lexicographically
+ * in chronological order. An incremental on its own is only a DELTA
+ * — restoring it alone silently drops every unchanged file (they
+ * live only in the base Full). So restoring any artifact restores
+ * its whole chain: the newest Full at or before it, then every
+ * incremental after that Full up to and including it, oldest first,
+ * so newer files overwrite older ones.
  *
  * Deletions are a known limitation: an incremental records no
  * tombstones, so a file deleted from the source after the Full is
  * still restored from the Full. Removing it would need deletion
  * records in the backup state, which do not exist yet.
+ *
+ * Name ambiguity, documented: a source folder literally named
+ * `X_incremental` produces a Full called `X_incremental_<stamp>`,
+ * which parses as a legacy incremental of job `X` (the two shapes
+ * are the same string) and reports "base full not found" on
+ * restore. Workaround: rename the artifact file to drop the
+ * `_incremental` segment. The legacy-first parse order below is
+ * deliberate — the reverse would silently restore legacy
+ * incrementals as standalone fulls, dropping unchanged files.
  */
 
 // `<job>_full_<stamp>` / `<job>_incremental_<stamp>`, stamp =
@@ -256,11 +324,17 @@ function copyFileHashed(src, dest) {
 // techvision-core.js). The job name is greedy: a job literally
 // named `my_full_job` still parses as job `my_full_job`.
 const ARTIFACT_RE = /^(.*)_(full|incremental)_(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z)(\.(zip|tvb))?$/;
+// New Full naming (2026-12-02): `<source>_<stamp>` — no `_full_`
+// infix. Tried AFTER the legacy pattern above, so a legacy
+// incremental is never misread as a new Full.
+const ARTIFACT_RE_NEW_FULL = /^(.*)_(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z)(\.(zip|tvb))?$/;
 
 function parseArtifactName(fileName) {
   const m = ARTIFACT_RE.exec(fileName);
-  if (!m) return null;
-  return { jobName: m[1], kind: m[2], stamp: m[3] };
+  if (m) return { jobName: m[1], kind: m[2], stamp: m[3] };
+  const n = ARTIFACT_RE_NEW_FULL.exec(fileName);
+  if (n) return { jobName: n[1], kind: 'full', stamp: n[2] };
+  return null;
 }
 
 // Resolve the chain for one artifact. Returns null when the path
@@ -309,8 +383,15 @@ function findBackupChain(artifactPath) {
  * Uses streaming extraction with yauzl for memory efficiency
  */
 class RestoreEngine {
-  constructor() {
+  constructor(opts) {
     this.errors = [];
+    // Meta dir for moved manifests (2026-12-02): main.js passes
+    // <userData>/.techvision/backup-meta/; without it, default to
+    // the same ~/.techvision/backup-meta BackupEngine uses, so a
+    // direct (no-options) RestoreEngine finds the moved manifests
+    // too. Without a manifest only the legacy in-folder manifest
+    // is found (see readManifest).
+    this.metaDir = (opts && (opts.metaDir || opts.backupMetaDir)) || path.join(os.homedir(), '.techvision', 'backup-meta');
   }
 
   /**
@@ -343,6 +424,13 @@ class RestoreEngine {
     }
     const result = new RestoreResult();
     const startTime = Date.now();
+    // A recorded backup path that no longer exists (the file or its
+    // folder was renamed/moved): say so plainly instead of a raw
+    // ENOENT — the Restore page shows the same warning and the user
+    // picks the renamed file with Browse.
+    if (!zipPath || !fs.existsSync(zipPath)) {
+      throw new Error('Backup file not found — it may have been renamed or moved. Choose it with Browse on the Restore page.');
+    }
     result.chain = chain.chain.map((p) => path.basename(p));
     const skippedNames = new Set();
     // Files this chain restore writes itself: a later artifact must
@@ -358,7 +446,17 @@ class RestoreEngine {
       result.files_verified += one.files_verified;
       result.files_mismatched += one.files_mismatched;
       result.total_bytes += one.total_bytes;
-      result.errors.push(...one.errors);
+      // An incremental with zero changed files is a legitimate empty
+      // artifact — its own _restoreSingle reports "Nothing to
+      // restore", but inside a chain that is a no-op, not a failure:
+      // the base Full (and the other deltas) already restored the
+      // files. Filter it here so one no-change run cannot fail the
+      // whole chain restore; if the ENTIRE chain restores nothing,
+      // the message is added back once below.
+      for (const e of one.errors) {
+        if (e === 'Nothing to restore: the backup contains no files.' || e === 'Nothing to restore: the backup folder is empty.') continue;
+        result.errors.push(e);
+      }
       result.warnings.push(...one.warnings);
       // A file skipped in two chain artifacts is one skipped file,
       // not two — dedupe by entry name.
@@ -373,7 +471,12 @@ class RestoreEngine {
     }
     result.duration_seconds = Math.floor((Date.now() - startTime) / 1000);
     // A restore that only skipped (every file already exists) still
-    // succeeded — nothing was lost and nothing failed.
+    // succeeded — nothing was lost and nothing failed. And a chain
+    // that restored nothing at all still says so once (the per-
+    // artifact "Nothing to restore" was filtered above).
+    if (result.files_restored === 0 && result.files_skipped === 0 && result.errors.length === 0) {
+      result.errors.push('Nothing to restore: the backup chain contains no files.');
+    }
     result.success = (result.files_restored > 0 || result.files_skipped > 0) && result.errors.length === 0 && result.files_mismatched === 0;
     return result;
   }
@@ -388,6 +491,11 @@ class RestoreEngine {
     const prog = progressFor(opts);
     const result = new RestoreResult();
     const startTime = Date.now();
+    // Same friendly missing-file error as restore_all above: a
+    // single artifact that no longer exists says so plainly.
+    if (!zipPath || !fs.existsSync(zipPath)) {
+      throw new Error('Backup file not found — it may have been renamed or moved. Choose it with Browse on the Restore page.');
+    }
     // Overwrite OFF (default): an existing destination file is
     // skipped, never replaced. Callers check this AFTER the entry
     // verified (CRC / manifest hash) — a corrupt backup file still
@@ -565,7 +673,7 @@ class RestoreEngine {
             }
           }
         };
-        const manifest = readManifest(zipPath);
+        const manifest = readManifest(zipPath, { metaDir: this.metaDir, jobKeyRaw: opts.jobKeyRaw });
         // Progress total: every file under the backup folder
         // (manifest excluded, symlinks counted — they settle as
         // errors, not as restored files).
@@ -1017,7 +1125,7 @@ class RestoreEngine {
         e.code = 'ENTRY_NOT_FOUND';
         throw e;
       }
-      const manifest = readManifest(zipPath);
+      const manifest = readManifest(zipPath, { metaDir: this.metaDir, jobKeyRaw: opts.jobKeyRaw });
       const dir = path.dirname(destPath);
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
       // Containment (same policy as the TVB single-file path and the
@@ -1339,5 +1447,12 @@ module.exports = {
   RestoreEngine,
   RestoreResult,
   findBackupChain,
-  unlinkWithRetry
+  unlinkWithRetry,
+  // Exported for probes / the verifier: the manifest lookup and the
+  // key helpers must agree with src/techvision-core.js.
+  readManifest,
+  parseArtifactName,
+  jobKeyFor,
+  destHashFor,
+  manifestFileName
 };

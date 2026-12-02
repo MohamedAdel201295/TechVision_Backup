@@ -5,6 +5,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
 const crypto = require('crypto');
 const archiver = require('archiver');
 // TechVision-only encrypted backups (.tvb): AES-256-GCM + scrypt,
@@ -43,6 +44,12 @@ function normalizePathValue(value) {
 
 class JobConfig {
   constructor(data = {}) {
+    // The job's stable id (main.js template id, e.g. `job-<ms>-<rand>`),
+    // when the caller has one. The engine uses it (not the name) to
+    // key the per-job metadata in the meta dir, so a rename does not
+    // orphan the state. Null for ad-hoc runs — the name is the key
+    // then. Never a password; never written to a job file by toJson.
+    this.id = typeof data.id === 'string' ? data.id : null;
     this.name = data.name || 'DefaultJob';
     this.source = normalizePathValue(data.source || data.sourcePath || data.sourceDirectory);
     this.destination = normalizePathValue(data.destination || data.destPath || data.destinationDirectory || data.dest);
@@ -269,15 +276,15 @@ class BackupState {
 
   save() {
     const dir = path.dirname(this.stateFile);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
-    }
     // Atomic write: a torn .backup_state.json (crash / disk full
     // mid-write) used to load as {} and silently re-back up everything
     // — or worse, lose the record of what was backed up. Write to a
     // temp file in the same folder and rename over it.
     const tmp = this.stateFile + '.tmp-' + process.pid;
     try {
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
       fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2));
       fs.renameSync(tmp, this.stateFile);
       return true;
@@ -339,10 +346,87 @@ class BackupCancelled extends Error {
 }
 
 /**
+ * Source-based artifact naming (2026-12-02). Run artifacts are named
+ * after the SOURCE folder, never the job and never a default name.
+ */
+const RESERVED_WINDOWS_NAMES = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+
+function sanitizeArtifactBase(raw) {
+  return String(raw || '').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^\.+$/, '_');
+}
+
+// Derive the run-artifact base name from the (realpath-resolved)
+// source: a folder source keeps its folder name; a single-file source
+// keeps the file name WITHOUT its extension (the artifact format adds
+// its own extension). Same sanitization as the job-named backup
+// folder, plus: trailing dots/spaces trimmed, reserved Windows device
+// names (CON, PRN, AUX, NUL, COM1-9, LPT1-9 — checked on the stem
+// before the first dot) prefixed with '_', truncated to 80 chars.
+// Falls back to `fallback` (the job name) when nothing is left.
+function deriveSourceBaseName(resolvedSource, fallback) {
+  let raw = '';
+  try {
+    if (fs.statSync(resolvedSource).isFile()) raw = path.parse(resolvedSource).name;
+    else raw = path.basename(resolvedSource);
+  } catch (e) {
+    raw = path.basename(String(resolvedSource || ''));
+  }
+  let name = sanitizeArtifactBase(raw).replace(/[.\s]+$/, '');
+  const stem = name.split('.')[0];
+  if (RESERVED_WINDOWS_NAMES.test(stem)) name = '_' + name;
+  if (name.length > 80) name = name.slice(0, 80).replace(/[.\s]+$/, '');
+  return name || fallback;
+}
+
+// Meta-dir keying (2026-12-02): the backup state and the per-run
+// manifests live under <userData>/.techvision/backup-meta/ (see the
+// constructor), keyed per job and per destination. The state describes
+// what is in ONE destination — keyed by job + a short hash of the
+// resolved destination path, so changing the destination never reuses
+// a stale state (the next run copies everything once, then
+// incremental resumes). The manifest is per run artifact: job +
+// destination + artifact base name. The raw key (job id, else job
+// name) is sanitized, truncated, and suffixed with a short hash of
+// the raw value, so two jobs that sanitize alike still get different
+// files. KEEP IN SYNC with the copies in src/restore.js — restore
+// looks these files up by the same names.
+// Source hash (2026-12-02, security LOW fix): the state key and the
+// plain-copy stable folder ALSO carry a short hash of the RESOLVED
+// source path. Two different folders that sanitize to the same name
+// ("My Docs" vs "My_Docs") must never share one folder, one state,
+// or one manifest — a key-only change would still mix old + new
+// files in the same folder. The human-readable source name stays
+// first, hash suffix after it (same style as the keys above).
+function sanitizeMetaKey(raw) {
+  return String(raw || '').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^\.+$/, '_') || 'job';
+}
+function jobKeyFor(rawIdOrName) {
+  const raw = String(rawIdOrName || '');
+  const base = sanitizeMetaKey(raw).slice(0, 48);
+  const hash = crypto.createHash('sha256').update(raw, 'utf8').digest('hex').slice(0, 8);
+  return base + '_' + hash;
+}
+function destHashFor(destPath) {
+  let resolved;
+  try { resolved = fs.realpathSync(destPath); } catch (e) { resolved = path.resolve(String(destPath || '')); }
+  return crypto.createHash('sha256').update(resolved, 'utf8').digest('hex').slice(0, 12);
+}
+function sourceHashFor(sourcePath) {
+  let resolved = String(sourcePath || '');
+  if (resolved) {
+    try { resolved = fs.realpathSync(resolved); } catch (e) { resolved = path.resolve(resolved); }
+  }
+  return crypto.createHash('sha256').update(resolved, 'utf8').digest('hex').slice(0, 8);
+}
+function manifestFileName(jobKey, destHash, artifactBase) {
+  return jobKey + '_' + destHash + '_' + artifactBase + '.json';
+}
+
+/**
  * Backup Engine Class
  */
 class BackupEngine {
-  constructor(jobConfig, logger = null) {
+  constructor(jobConfig, logger = null, options = {}) {
     // main.js passes the raw job object from the renderer, not a
     // JobConfig instance — normalize it here so shouldInclude /
     // shouldExclude and source.path / destination.path always exist.
@@ -386,6 +470,27 @@ class BackupEngine {
     // PARENT of the destination (and "." the destination itself).
     this.backupName = String(this.jobConfig.name || 'job')
       .replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^\.+$/, '_') || 'job';
+    // Backup metadata lives OUTSIDE the backup output folder
+    // (2026-12-02): the backup folder holds only the user's files —
+    // no .backup_state.json, no .techvision-manifest.json. The state
+    // (per job + destination) and the per-run manifests live under
+    // <userData>/.techvision/backup-meta/, passed in by main.js
+    // (app.getPath('userData')). Direct engine use (tests, probes)
+    // falls back to ~/.techvision/backup-meta. The files are created
+    // lazily by BackupState.save() / the manifest writer — never
+    // here in the constructor.
+    const metaOpts = options || {};
+    this.metaDir = metaOpts.metaDir || metaOpts.backupMetaDir || path.join(os.homedir(), '.techvision', 'backup-meta');
+    this.jobKey = jobKeyFor((this.jobConfig && this.jobConfig.id) || this.jobConfig.name || 'job');
+    this._destHash = destHashFor(destPath);
+    // Source hash (2026-12-02, security LOW fix): the state is keyed
+    // job + destination + SOURCE, so changing a job's source to a
+    // different folder that sanitizes to the same name starts fresh
+    // (copies everything once) instead of reusing the old source's
+    // state. Same resolved path the run methods realpath below.
+    const _srcPath = (this.jobConfig.source && this.jobConfig.source.path) || '';
+    this._sourceHash = sourceHashFor(_srcPath);
+    this.stateFile = path.join(this.metaDir, 'state', this.jobKey + '_' + this._destHash + '_' + this._sourceHash + '.json');
     this._collectErrors = [];
 
     // Setup must not throw out of the constructor: a destination that
@@ -711,9 +816,12 @@ class BackupEngine {
       fs.mkdirSync(backupSubDir, { recursive: true });
     }
 
+    // Run artifacts are named after the SOURCE folder, never the job
+    // (2026-12-02): `<source>_<stamp>` — the `_full_` infix is gone.
+    const sourceName = deriveSourceBaseName(sourceDir, backupName);
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const zipPath = path.join(backupSubDir, `${backupName}_full_${stamp}.zip`);
-    const tvbPath = path.join(backupSubDir, `${backupName}_full_${stamp}.tvb`);
+    const zipPath = path.join(backupSubDir, `${sourceName}_${stamp}.zip`);
+    const tvbPath = path.join(backupSubDir, `${sourceName}_${stamp}.tvb`);
     // Encryption is on: the backup is a .tvb file (TechVision-only
     // AES-256-GCM, see src/tvb.js), never a ZIP. No compression at
     // all means: no ZIP either — a plain folder with the same files,
@@ -728,7 +836,7 @@ class BackupEngine {
     const hasZipPw = this.jobConfig.zipPasswordEnabled === true && !!this.jobConfig.zipPassword;
     const useLayered = useTvb && hasZipPw;
     const plainCopy = this.jobConfig.compression === 'none' && !useTvb && !hasZipPw;
-    const copyDir = path.join(backupSubDir, `${backupName}_full_${stamp}`);
+    const copyDir = path.join(backupSubDir, `${sourceName}_${stamp}`);
     // The artifact this run writes, whichever kind it is — the catch
     // below deletes it on failure/cancel, whatever the format.
     const artifactPath = plainCopy ? copyDir : (useTvb ? tvbPath : zipPath);
@@ -736,8 +844,12 @@ class BackupEngine {
     // Never back the backup up into itself: when the destination
     // lives inside the source, the backup folder, the logs folder and
     // the state file are excluded from collection.
-    const stateFile = path.join(backupSubDir, '.backup_state.json');
-    const excludePaths = [path.resolve(backupSubDir), path.resolve(this.logsDir), path.resolve(stateFile)];
+    // The state file lives in the meta dir (see the constructor), not
+    // in the backup folder — and the whole meta dir is excluded from
+    // collection, so a meta dir sitting inside a source is never
+    // backed up into itself.
+    const stateFile = this.stateFile;
+    const excludePaths = [path.resolve(backupSubDir), path.resolve(this.logsDir), path.resolve(this.metaDir)];
 
     this.log('info', `Starting FULL backup for job: ${this.jobConfig.name}`);
     this.log('info', `Source: ${sourceDir}`);
@@ -1212,15 +1324,19 @@ class BackupEngine {
       // that were actually written, so a restore can verify each
       // file instead of trusting the copy. Written after the copy
       // loop, so it describes the finished backup — never a
-      // half-written one. (ZIP backups need none: every entry
+      // half-written one — and written to the META dir, never into
+      // the backup folder. (ZIP backups need none: every entry
       // already carries its own CRC32, checked at restore time —
       // and .tvb entries carry their own GCM tag + SHA-256.)
       if (plainCopy) {
         const manifest = { version: 1, files: {} };
         for (const [relativePath, entry] of backedUpInfo) {
-          manifest.files[relativePath] = { sha256: entry.info.hash, size: entry.info.size };
+          // mtime rides along (restore ignores it): the stable
+          // folder's manifest is also the next incremental's change
+          // baseline, and the baseline needs size+mtime+hash.
+          manifest.files[relativePath] = { sha256: entry.info.hash, size: entry.info.size, mtime: entry.info.mtime };
         }
-        fs.writeFileSync(path.join(copyDir, '.techvision-manifest.json'), JSON.stringify(manifest, null, 2));
+        this._writeManifestFile(`${sourceName}_${stamp}`, manifest);
       }
 
       // A full backup that archived 0 files (empty source, everything
@@ -1332,8 +1448,12 @@ class BackupEngine {
       fs.mkdirSync(backupSubDir, { recursive: true });
     }
 
-    // Initialize backup state
-    const stateFile = path.join(backupSubDir, '.backup_state.json');
+    // Initialize backup state — the state file lives in the meta dir
+    // (see the constructor), keyed per job + destination, never in
+    // the backup folder. A missing state file loads as {} (see
+    // BackupState.load): the next run copies everything once, then
+    // incremental resumes.
+    const stateFile = this.stateFile;
     const backupState = new BackupState(stateFile);
     let sourceBaseInc;
     try {
@@ -1347,9 +1467,18 @@ class BackupEngine {
     }
     backupState.setBaseDir(sourceBaseInc);
 
+    // Run artifacts are named after the SOURCE folder (2026-12-02).
+    // ZIP/.tvb incrementals stay per-run DELTA files,
+    // `<source>_incremental_<stamp>` — the chain restore (restore.js)
+    // needs the `_incremental_` kind marker to find the base Full.
+    // A single stable file would either lose intermediate deltas on
+    // every overwrite, or need a full rewrite each run (no
+    // incremental speed, and an unchanged-but-locked file would fail
+    // every scheduled run instead of being skipped as unchanged).
+    const sourceNameInc = deriveSourceBaseName(sourceDir, backupName);
     const stampInc = new Date().toISOString().replace(/[:.]/g, '-');
-    const zipPath = path.join(backupSubDir, `${backupName}_incremental_${stampInc}.zip`);
-    const tvbPathInc = path.join(backupSubDir, `${backupName}_incremental_${stampInc}.tvb`);
+    const zipPath = path.join(backupSubDir, `${sourceNameInc}_incremental_${stampInc}.zip`);
+    const tvbPathInc = path.join(backupSubDir, `${sourceNameInc}_incremental_${stampInc}.tvb`);
     // See the full backup: encryption means .tvb, never a ZIP. A
     // ZIP password forces a ZIP even with compression 'none', and
     // when encryption is ALSO on the ZIP streams into the .tvb as
@@ -1358,12 +1487,24 @@ class BackupEngine {
     const hasZipPwInc = this.jobConfig.zipPasswordEnabled === true && !!this.jobConfig.zipPassword;
     const useLayeredInc = useTvbInc && hasZipPwInc;
     const plainCopyInc = this.jobConfig.compression === 'none' && !useTvbInc && !hasZipPwInc;
-    const copyDirInc = path.join(backupSubDir, `${backupName}_incremental_${stampInc}`);
+    // Plain-copy incrementals update ONE stable folder, in place, on
+    // every run — no stamp, no infix. The state file drives the
+    // changed-only updates; files deleted from the source stay in
+    // the folder (no deletion pass — the state prune only drops them
+    // from future decisions). The folder name carries the resolved
+    // source path's hash (2026-12-02, security LOW fix): two
+    // different folders that sanitize to the same name ("My Docs" vs
+    // "My_Docs") get SEPARATE stable folders — a fresh state writing
+    // into the same folder would still mix old + new files. The
+    // stamped delta files above need no hash: the stamp already
+    // separates runs.
+    const stableNameInc = sourceNameInc + '_' + this._sourceHash;
+    const copyDirInc = path.join(backupSubDir, stableNameInc);
     const artifactPathInc = plainCopyInc ? copyDirInc : (useTvbInc ? tvbPathInc : zipPath);
     if (plainCopyInc) fs.mkdirSync(copyDirInc, { recursive: true });
     // Same exclusion as full backups: never back the backup up into
     // itself when the destination lives inside the source.
-    const excludePathsInc = [path.resolve(backupSubDir), path.resolve(this.logsDir), path.resolve(stateFile)];
+    const excludePathsInc = [path.resolve(backupSubDir), path.resolve(this.logsDir), path.resolve(this.metaDir)];
 
     this.log('info', `Starting INCREMENTAL backup for job: ${this.jobConfig.name}`);
     this.log('info', `Source: ${sourceDir}`);
@@ -1377,6 +1518,16 @@ class BackupEngine {
       this._resetVssRunState();
       // Get previous state
       const prevState = backupState.state;
+      // Plain-copy incrementals update ONE stable folder, so the
+      // change decision must be driven by what is actually IN that
+      // folder — the previous run's manifest — not by the last-run
+      // state: a Full rebuilds the state from scratch, so after a
+      // Full the state can call a file "unchanged" whose folder copy
+      // is still the older version (changed between the last
+      // incremental and the Full). The manifest is the folder's own
+      // ledger; without it (first incremental, manifest deleted)
+      // every file is copied once, seeding the folder.
+      const folderBaseline = plainCopyInc ? this._readManifestFile(stableNameInc) : null;
 
       // Real progress — same scheme as full backups: bytes actually
       // read (plus bytes of skipped files) over total source bytes.
@@ -1519,7 +1670,14 @@ class BackupEngine {
             // unchanged. The old code hashed every file in full before
             // even looking at size/mtime, so a changed 10 GB file was
             // read twice for no reason.
-            const prevInfo = prevState[relativePath];
+            // Plain-copy incrementals are decided against the stable
+            // folder's own manifest (see folderBaseline above), not
+            // the last-run state — a Full rebuilds the state, so the
+            // state alone would call a file "unchanged" whose folder
+            // copy is still the older version.
+            const prevInfo = plainCopyInc
+              ? (folderBaseline && folderBaseline[relativePath] ? { size: folderBaseline[relativePath].size, mtime: folderBaseline[relativePath].mtime, hash: folderBaseline[relativePath].sha256 } : undefined)
+              : prevState[relativePath];
             let currentInfo = null;
             let needsBackup;
             // mtime is stored as stats.mtimeMs (a number) by
@@ -1796,15 +1954,6 @@ class BackupEngine {
         if (entry.hashState.hash) entry.info.hash = entry.hashState.hash;
         else if (!entry.info.hash) entry.info.hash = await this.calculateHash(entry.info.path);
       }
-      // A plain-folder incremental gets the same SHA-256 manifest as
-      // a full one, covering just this run's files.
-      if (plainCopyInc) {
-        const manifest = { version: 1, files: {} };
-        for (const [relativePath, entry] of incBackedUp) {
-          manifest.files[relativePath] = { sha256: entry.info.hash, size: entry.info.size };
-        }
-        fs.writeFileSync(path.join(copyDirInc, '.techvision-manifest.json'), JSON.stringify(manifest, null, 2));
-      }
       // Prune the state: files deleted from the source drop out, so
       // the state file stops growing forever and cannot resurrect
       // deleted files into the next incremental's decisions.
@@ -1814,6 +1963,51 @@ class BackupEngine {
       }
       // Save updated state
       backupState.save();
+      // A plain-folder incremental gets a SHA-256 manifest in the
+      // META dir (never in the backup folder), rewritten every run.
+      // The stable folder holds the CURRENT contents — every live
+      // file plus files deleted from the source, which stay in the
+      // folder by design — so the manifest must describe everything
+      // physically in the folder, not just this run's delta: live
+      // files come from the saved state, and anything else in the
+      // folder (deleted-from-source leftovers) is hashed fresh from
+      // the backup copy. Restore refuses folder files with no
+      // manifest entry, so a delta-only manifest would fail restores
+      // as soon as any source file was deleted. Entries also carry
+      // mtime: this manifest is the NEXT run's change baseline for
+      // the stable folder (see folderBaseline above).
+      if (plainCopyInc) {
+        const manifest = { version: 1, files: {} };
+        for (const [key, info] of Object.entries(backupState.state)) {
+          if (key === '__meta__' || key === '__base_dir__') continue;
+          if (info && typeof info === 'object' && info.hash) manifest.files[key] = { sha256: info.hash, size: info.size, mtime: info.mtime };
+        }
+        const orphans = [];
+        const collectOrphans = (dir) => {
+          let entries = [];
+          try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { return; }
+          for (const entry of entries) {
+            const full = path.join(dir, entry.name);
+            if (entry.isDirectory()) { collectOrphans(full); continue; }
+            if (!entry.isFile()) continue;
+            const rel = path.relative(copyDirInc, full).replace(/\\/g, '/');
+            if (rel === '.techvision-manifest.json' || manifest.files[rel]) continue;
+            orphans.push(rel);
+          }
+        };
+        collectOrphans(copyDirInc);
+        for (const rel of orphans) {
+          try {
+            const full = path.join(copyDirInc, rel);
+            const st = fs.statSync(full);
+            const hash = await this.calculateHash(full);
+            manifest.files[rel] = { sha256: hash, size: st.size, mtime: st.mtimeMs };
+          } catch (e) {
+            this.log('warn', `Could not hash leftover file for the manifest: ${rel}: ${e.message}`);
+          }
+        }
+        this._writeManifestFile(stableNameInc, manifest);
+      }
 
       // An incremental that failed on any file — or skipped any file
       // because it was locked — must not report success. Zero changed
@@ -1840,7 +2034,11 @@ class BackupEngine {
         result.duration_seconds = (Date.now() - startTime) / 1000;
         this.log('info', 'Incremental backup stopped by user');
         if (plainCopyInc) {
-          try { if (fs.existsSync(copyDirInc)) fs.rmSync(copyDirInc, { recursive: true, force: true }); } catch (e) {}
+          // The stable incremental folder is NOT deleted on a stop:
+          // it holds every earlier run's files, not just this run's.
+          // The state was not saved, so the next run re-copies
+          // whatever this run left half-updated.
+          this.log('info', 'Incremental backup stopped — the stable folder keeps its earlier files; the next run repairs the partial update.');
         } else {
           // Retry the remove: same Windows close race as the full
           // backup cancel path (tvb.unlinkWithRetry: 3 attempts,
@@ -1900,7 +2098,13 @@ class BackupEngine {
    * files are backed up by content, as before. `excludePaths` are
    * absolute paths (the backup folder itself, the logs folder, the
    * state file) that must never be collected when the destination
-   * lives inside the source.
+   * lives inside the source. The engine's own metadata filenames
+   * (.techvision-manifest.json, .backup_state.json) are never
+   * collected either, at any depth: an old backup output sitting
+   * inside a source used to get its manifest copied into the new
+   * backup (same name, different content), and a source file
+   * literally named .techvision-manifest.json was silently
+   * overwritten by the manifest written into the run folder.
    */
   _collectFiles(dir, excludePaths) {
     const files = [];
@@ -1933,6 +2137,10 @@ class BackupEngine {
 
       try {
         const lst = fs.lstatSync(fullPath);
+
+        // Engine metadata is never user content (see the header
+        // comment): skip it wherever it appears in the source tree.
+        if (item === '.techvision-manifest.json' || item === '.backup_state.json') continue;
 
         if (lst.isSymbolicLink()) {
           // Resolve the target to decide: directory link -> skip
@@ -1968,6 +2176,51 @@ class BackupEngine {
   }
 
   /**
+   * Path of one run's integrity manifest in the meta dir, keyed by
+   * job + destination + artifact base name (see the module helpers
+   * above). The manifest is per-run; the stable incremental folder
+   * reuses its artifact base name, so its manifest is rewritten
+   * every run.
+   */
+  _manifestFilePath(artifactBase) {
+    return path.join(this.metaDir, 'manifests', manifestFileName(this.jobKey, this._destHash, artifactBase));
+  }
+
+  /**
+   * Read one run's integrity manifest from the meta dir, or null
+   * when there is none / it is unreadable. The stable incremental
+   * folder's manifest doubles as that folder's ledger for the next
+   * run's change decisions (see run_incremental_backup).
+   */
+  _readManifestFile(artifactBase) {
+    try {
+      const raw = fs.readFileSync(this._manifestFilePath(artifactBase), 'utf8');
+      const m = JSON.parse(raw);
+      if (m && m.version === 1 && m.files && typeof m.files === 'object') return m.files;
+    } catch (e) {}
+    return null;
+  }
+
+  /**
+   * Write one run's integrity manifest to the meta dir (never into
+   * the backup folder). Atomic (temp file + rename), and a failure
+   * here must never fail the backup itself — the run already
+   * succeeded; restore just falls back to unverified copying with
+   * a warning.
+   */
+  _writeManifestFile(artifactBase, manifest) {
+    try {
+      const file = this._manifestFilePath(artifactBase);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      const tmp = file + '.tmp-' + process.pid;
+      fs.writeFileSync(tmp, JSON.stringify(manifest, null, 2));
+      fs.renameSync(tmp, file);
+    } catch (e) {
+      this.log('warn', `Could not write backup manifest: ${e.message}`);
+    }
+  }
+
+  /**
    * Logging
    */
   log(level, message) {
@@ -1991,7 +2244,7 @@ class BackupEngine {
     // instead of the successful result.
     try {
       const content = [
-        `== TechVision Backup Log ==`,
+        `== TechVision Suite Log ==`,
         `Backup: ${this.jobConfig.name}`,
         `Timestamp: ${result.timestamp}`,
         ``,
@@ -2028,5 +2281,12 @@ module.exports = {
   BackupEngine,
   BackupResult,
   BackupState,
+  // Naming + meta-dir helpers (2026-12-02), exported for probes and
+  // for restore.js's lookup parity checks — not part of the run API.
+  deriveSourceBaseName,
+  jobKeyFor,
+  destHashFor,
+  sourceHashFor,
+  manifestFileName,
   zipEncryptedAvailable: () => zipEncryptedAvailable
 };

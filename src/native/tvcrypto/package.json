@@ -1,0 +1,1 @@
+{"description":"TechVision native crypto core (scrypt + AES-256-GCM + HMAC-SHA256). Plain N-API addon, no runtime dependencies. Built with electron-rebuild against the packaged Electron version; see README.md.","gypfile":true,"main":"build/Release/tvcrypto.node","name":"tvcrypto","version":"1.0.0"}

@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:;">
-<title>TechVision Backup</title>
+<title>TechVision Suite</title>
 <link rel="stylesheet" href="styles.css">
 </head>
 <body data-theme="dark">
@@ -57,7 +57,7 @@
         <div class="title-row">
           <button class="back-btn title-back-btn" type="button" id="wizardBackBtn" style="display:none;">‹ Back</button>
           <button class="back-btn title-back-btn" type="button" id="restoreBackBtn" style="display:none;">‹ Back</button>
-          <h1 id="appTitle">TechVision Backup</h1>
+          <h1 id="appTitle">TechVision Suite</h1>
         </div>
         <p id="appSubtitle">Your data, protected — full and incremental backups, fast streaming restore.</p>
       </div>
@@ -296,7 +296,7 @@
         <label class="switch"><input type="checkbox" id="settingLightTheme"><span class="slider"></span></label>
       </div>
       <div class="toggle-row">
-        <div><div class="t-label">Start with Windows</div><div class="t-sub">Launch TechVision Backup automatically when Windows starts.</div></div>
+        <div><div class="t-label">Start with Windows</div><div class="t-sub">Launch TechVision Suite automatically when Windows starts.</div></div>
         <label class="switch"><input type="checkbox" id="settingAutoStart" checked><span class="slider"></span></label>
       </div>
     </div>
@@ -1278,7 +1278,7 @@
     <button class="btn btn-primary" type="button" id="vaultUnlockBtn">Unlock</button>
   </div>
   <button class="btn btn-ghost" type="button" id="vaultResetBtn" style="display:none; margin-top:10px;">I forgot it — create a new master password instead</button>
-  <p style="font-size:12px; color:var(--muted); margin:10px 0 0;">Until the correct master password is entered, the program stays blank: no jobs, history or settings are shown. Scheduled backups will not run while it is locked, and manual runs will ask for the job password instead. If you forgot the master password, use "I forgot it" above to create a new one.</p>
+  <p style="font-size:12px; color:var(--muted); margin:10px 0 0;">Until the correct master password is entered, the program stays blank: no jobs, history or settings are shown. Scheduled backups without a password still run while it is locked, password-protected jobs wait until you unlock, and manual runs will ask for the job password instead. If you forgot the master password, use "I forgot it" above to create a new one.</p>
 </div>
 <div class="backdrop" id="masterKeyBackdrop"></div>
 <div class="confirm-modal" id="masterKeyModal" role="alertdialog" aria-labelledby="masterKeyTitle" style="display:none;">

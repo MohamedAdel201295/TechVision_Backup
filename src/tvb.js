@@ -87,6 +87,15 @@
  * Nothing here is a home-made cipher: AES-256-GCM + scrypt from Node
  * crypto, and zlib deflate for compression. What is proprietary is
  * only the container around them.
+ *
+ * NATIVE CORE (Dec round): scrypt, AES-256-GCM (one-shot + streaming)
+ * and the HMAC-SHA256 index authentication live in the compiled addon
+ * (src/native/tvcrypto), NOT in this file — the shipped app must not
+ * contain readable JS for key derivation, encryption or index auth.
+ * There is deliberately NO JS fallback: if the addon cannot load,
+ * this module throws on first use (fail closed). `crypto` below is
+ * kept only for randomBytes (salt/IV generation) and SHA-256 content
+ * hashes — randomness and integrity checks, not key material.
  */
 'use strict';
 
@@ -97,6 +106,58 @@ const os = require('os');
 const zlib = require('zlib');
 const { pipeline } = require('stream/promises');
 const { Transform } = require('stream');
+
+// Native crypto core (see the header comment). Fail closed when the
+// addon is missing — never fall back to readable-JS crypto.
+let nativeCrypto = null;
+try { nativeCrypto = require('./native/tvcrypto/build/Release/tvcrypto.node'); } catch (e) { nativeCrypto = null; }
+function requireNative() {
+  if (!nativeCrypto) throw new Error('TechVision native crypto module (tvcrypto.node) is missing or failed to load — reinstall the app.');
+  return nativeCrypto;
+}
+
+// Streaming AES-256-GCM over the native addon: a Transform that
+// feeds chunks through a native EVP cipher handle, so the .tvb
+// writer/reader keep streaming (bounded memory, no whole-file
+// buffering) while the cipher itself lives in compiled code.
+// Byte-identical output to Node's crypto Cipher for the same
+// key/IV/plaintext (verified by vector tests, incl. 1-byte chunks).
+class NativeGcmCipher extends Transform {
+  constructor(key, iv) {
+    super();
+    this._handle = requireNative().createCipher(key, iv);
+    this._tag = null;
+  }
+  _transform(chunk, encoding, callback) {
+    try { this.push(requireNative().cipherUpdate(this._handle, chunk)); callback(); }
+    catch (e) { callback(e); }
+  }
+  _flush(callback) {
+    try { this._tag = requireNative().cipherFinal(this._handle); callback(); }
+    catch (e) { callback(e); }
+  }
+  getAuthTag() { return this._tag; }
+}
+class NativeGcmDecipher extends Transform {
+  // getTag is called in _flush, once the whole ciphertext has flowed
+  // (the tag only arrives at the very end — see TagSplit).
+  constructor(key, iv, getTag) {
+    super();
+    this._handle = requireNative().createDecipher(key, iv);
+    this._getTag = getTag;
+  }
+  _transform(chunk, encoding, callback) {
+    try { this.push(requireNative().decipherUpdate(this._handle, chunk)); callback(); }
+    catch (e) { callback(e); }
+  }
+  _flush(callback) {
+    try {
+      requireNative().decipherSetAuthTag(this._handle, this._getTag());
+      requireNative().decipherFinal(this._handle);
+      callback();
+    } catch (e) { callback(e); }
+  }
+}
 
 const TVB_MAGIC = Buffer.from('TVB1', 'ascii');
 const TVB_TRAILER_MAGIC = Buffer.from('TVBX', 'ascii');
@@ -123,7 +184,8 @@ const TVB_SCRYPT_OPTS = { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
 const TVB_SCRYPT_OPTS_LEGACY = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
 
 function deriveTvbKey(password, salt, opts) {
-  return crypto.scryptSync(password, salt, 32, opts || TVB_SCRYPT_OPTS);
+  const o = opts || TVB_SCRYPT_OPTS;
+  return requireNative().scrypt(password, salt, o.N, o.r, o.p, 32);
 }
 
 // Derive the key that verifies this file's index tag. New files use
@@ -178,50 +240,25 @@ function cancelledError() {
 }
 
 // Index authentication (v2/v3): HMAC-SHA256 over (indexOffset ||
-// indexLen || index bytes) under a domain-separated key — the entry
-// cipher key must never double as the MAC key. The label is
-// versioned: v3 authenticates the encrypted blob, v2 the plaintext
-// index, and a tag minted for one can never verify the other.
-function indexMacKey(key, version) {
-  return crypto.createHmac('sha256', key).update(version === TVB_VERSION ? 'tvb-index-auth-v3' : 'tvb-index-auth-v2').digest();
-}
+// indexLen || index bytes) under a domain-separated key. The domain
+// labels ('tvb-index-auth-v3' / 'tvb-index-auth-v2') live inside the
+// native addon, never in JS.
 function indexTag(key, indexOffset, indexLen, indexBuf, version) {
-  const h = crypto.createHmac('sha256', indexMacKey(key, version));
-  const head = Buffer.alloc(12);
-  head.writeBigUInt64LE(BigInt(indexOffset), 0);
-  head.writeUInt32LE(indexLen, 8);
-  h.update(head);
-  h.update(indexBuf);
-  return h.digest();
+  return requireNative().indexTag(key, indexOffset, indexLen, indexBuf, version);
 }
 
 // Index encryption (v3 only): the index key is domain-separated
-// from the content key — HMAC-SHA256 over the backup key with a
-// label that is used nowhere else — so the index key differs from
-// every file-content key even though both come from the same
-// password and salt. The blob layout is iv (12) || ciphertext ||
-// GCM tag (16); the IV rides inside the blob, so the trailer layout
-// (indexOffset/indexLen/tag/magic) does not change.
-function indexEncKey(key) {
-  return crypto.createHmac('sha256', key).update('tvb-index-enc-v3').digest();
-}
+// from the content key (label 'tvb-index-enc-v3', inside the native
+// addon). The blob layout is iv (12) || ciphertext || GCM tag (16).
 function encryptIndexBlob(key, plainIndex) {
-  const iv = crypto.randomBytes(TVB_IV_LEN);
-  const cipher = crypto.createCipheriv('aes-256-gcm', indexEncKey(key), iv);
-  const ciphertext = Buffer.concat([cipher.update(plainIndex), cipher.final()]);
-  return Buffer.concat([iv, ciphertext, cipher.getAuthTag()]);
+  return requireNative().encryptIndexBlob(key, plainIndex);
 }
 function decryptIndexBlob(key, blob) {
   if (!Buffer.isBuffer(blob) || blob.length < TVB_IV_LEN + TVB_TAG_LEN + 4) {
     throw authError('Wrong password or the backup file is damaged.');
   }
-  const iv = blob.subarray(0, TVB_IV_LEN);
-  const tag = blob.subarray(blob.length - TVB_TAG_LEN);
-  const ciphertext = blob.subarray(TVB_IV_LEN, blob.length - TVB_TAG_LEN);
   try {
-    const decipher = crypto.createDecipheriv('aes-256-gcm', indexEncKey(key), iv);
-    decipher.setAuthTag(tag);
-    return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    return requireNative().decryptIndexBlob(key, blob);
   } catch (e) {
     // GCM tag failure: the blob was tampered with after the HMAC
     // was computed, or the key is wrong. Same message as a wrong
@@ -347,7 +384,7 @@ class TvbWriter {
       }
     });
     countOut._stored = 0;
-    const cipher = crypto.createCipheriv('aes-256-gcm', this.key, iv);
+    const cipher = new NativeGcmCipher(this.key, iv);
     // Layered case: the source is a readable stream (the archiver),
     // not a path. The gate below works the same on either — a stream
     // emits readable/error/end/close just like a file stream.
@@ -717,7 +754,7 @@ class TagSplit extends Transform {
 // not verify (wrong password, or bytes tampered with after creation)
 // and a plain Error on a hash/size mismatch or a short read.
 async function decryptEntryStream(fd, entry, key, ws) {
-  const decipher = crypto.createDecipheriv('aes-256-gcm', key, entry.iv);
+  const decipher = new NativeGcmDecipher(key, entry.iv, () => tagSplit.tag);
   const rs = fs.createReadStream(null, { fd: fd, start: entry.dataOffset, end: entry.dataOffset + entry.storedSize - 1, autoClose: false });
   const tagSplit = new TagSplit();
   const hash = crypto.createHash('sha256');
@@ -732,15 +769,11 @@ async function decryptEntryStream(fd, entry, key, ws) {
   const stages = entry.method === 1
     ? [rs, tagSplit, decipher, zlib.createInflate(), hashTee, ws]
     : [rs, tagSplit, decipher, hashTee, ws];
-  // The tag is only known once the whole ciphertext has flowed: set
-  // it on the decipher when the split flushes, before the decipher
-  // finalises. The decipher is a Transform, so its own flush runs
-  // after the tag is set — a wrong tag fails there, not earlier.
-  const origFlush = decipher._flush.bind(decipher);
-  decipher._flush = function (callback) {
-    try { decipher.setAuthTag(tagSplit.tag); } catch (e) { callback(e); return; }
-    origFlush(callback);
-  };
+  // The tag is only known once the whole ciphertext has flowed: the
+  // native decipher sets it in its own _flush (via the getTag
+  // callback above) before finalising — a wrong tag fails there,
+  // not earlier. The decipher is a Transform, so its own flush runs
+  // after the tag is set.
   try {
     await pipeline(stages);
   } catch (e) {
