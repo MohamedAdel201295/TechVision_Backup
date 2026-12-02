@@ -962,6 +962,13 @@ class BackupEngine {
         // running, before the race below awaits this promise — mark
         // the rejection handled now; the race still reports it.
         outputClosed.catch(() => {});
+        // A dead output (disk full) also aborts the archive at once:
+        // archiver's queue would otherwise sit stalled mid-entry
+        // forever, holding the source streams open, even after the
+        // run below fails. Aborting is the same teardown
+        // requestCancel() does, and appends after it only emit a
+        // QUEUECLOSED error the reject above already swallowed.
+        outputClosed.catch(() => { try { archive.abort(); } catch (e) {} });
         output.on('close', () => {
           this.log('info', `Archive created: ${archive.pointer()} bytes`);
         });
@@ -1239,7 +1246,14 @@ class BackupEngine {
         // setup without awaiting it — the file loop drove it.
         const layeredDone = (async () => { await archive.finalize(); await layeredAdd; })();
         layeredDone.catch(() => {});
-        await Promise.race([layeredDone, archiveFailed, this._cancelWait]);
+        // Same sequencing trap as the ZIP branch below: layeredDone
+        // awaits finalize() first, and finalize() never settles once
+        // the .tvb output is dead — but layeredAdd DOES reject with
+        // the writer's TVB_OUTPUT_FAILED (disk full). Race it too,
+        // so a full disk fails the run instead of hanging it. (On
+        // success layeredAdd resolves only after every ZIP byte has
+        // flowed into the writer, which is after the archive ended.)
+        await Promise.race([layeredDone, layeredAdd, archiveFailed, this._cancelWait]);
         if (this._cancelRequested) throw new BackupCancelled();
         if (streamError) {
           // A failed source stream stalled the archiver, so the
@@ -1269,7 +1283,18 @@ class BackupEngine {
         // run at once instead of waiting for the archive to finish.
         const normalPath = (async () => { await archive.finalize(); await outputClosed; })();
         normalPath.catch(() => {});
-        await Promise.race([normalPath, archiveFailed, this._cancelWait]);
+        // A dead destination never settles finalize(): archiver only
+        // resolves it when the ZIP module ends, and the module never
+        // ends once its output is gone (the pipe unpipes silently on
+        // the output's error, so no archiver error fires either).
+        // The output stream itself DOES reject outputClosed with the
+        // ENOSPC error — but normalPath awaits finalize() first, so
+        // without outputClosed in this race the run would hang here
+        // forever on a full disk. Racing it makes the run fail fast
+        // with the disk-full error instead. (On success outputClosed
+        // resolves only after the archive has ended, so racing it
+        // cannot end the run before the ZIP is complete.)
+        await Promise.race([normalPath, outputClosed, archiveFailed, this._cancelWait]);
         // A stop during finalize ends the run here — the archive is
         // aborted by requestCancel and the partial ZIP is deleted by
         // the outer catch, like any other cancellation.
@@ -1596,6 +1621,10 @@ class BackupEngine {
           archive.on('error', reject);
         });
         outputClosed.catch(() => {}); // see the full backup
+        // See the full backup: a dead output aborts the archive at
+        // once, so its queue cannot sit stalled mid-entry holding
+        // the source streams open after the run fails.
+        outputClosed.catch(() => { try { archive.abort(); } catch (e) {} });
         output.on('close', () => {
           this.log('info', `Archive created: ${archive.pointer()} bytes`);
         });
@@ -1901,7 +1930,9 @@ class BackupEngine {
         // backup — same shape, same reason).
         const layeredDone = (async () => { await archive.finalize(); await layeredAddInc; })();
         layeredDone.catch(() => {});
-        await Promise.race([layeredDone, archiveFailed, this._cancelWait]);
+        // See the full backup: layeredAdd must join this race, or a
+        // dead .tvb output (disk full) hangs the run on finalize().
+        await Promise.race([layeredDone, layeredAddInc, archiveFailed, this._cancelWait]);
         if (this._cancelRequested) throw new BackupCancelled();
         if (streamError) {
           try { tvbWriterInc.destroy(); } catch (e) {}
@@ -1920,8 +1951,10 @@ class BackupEngine {
         const normalPath = (async () => { await archive.finalize(); await outputClosed; })();
         normalPath.catch(() => {});
         // The cancel waiter joins the race so a stop during finalize
-        // ends the run at once (see the full backup).
-        await Promise.race([normalPath, archiveFailed, this._cancelWait]);
+        // ends the run at once (see the full backup). outputClosed
+        // joins it too — see the full backup: without it a dead
+        // destination (disk full) hangs the run on finalize() forever.
+        await Promise.race([normalPath, outputClosed, archiveFailed, this._cancelWait]);
         // A stop during finalize ends the run here — the archive is
         // aborted by requestCancel and the partial ZIP is deleted by
         // the outer catch, like any other cancellation.
