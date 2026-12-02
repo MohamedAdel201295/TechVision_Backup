@@ -4280,6 +4280,17 @@
       return res;
     } catch (e) { /* keep the in-memory value; the toggle still works this session */ return null; }
   }
+  // Short failure line for the key-expiry toggle: one line per cause,
+  // never the raw error and never the long admin-console sentence
+  // (that is what made the automatic attempt show a huge red toast).
+  // The full reason stays in the console log only.
+  function keyExpiryFailureLine(err) {
+    var m = String(err || '');
+    if (!vpnAuth()) return 'Key expiry could not be turned off — save an API credential first.';
+    if (m.indexOf('refused') >= 0) return 'Key expiry could not be turned off — the Tailscale credential was refused.';
+    if (m.indexOf('Could not reach the Tailscale API') >= 0 || m.indexOf('did not answer in time') >= 0) return 'Key expiry could not be turned off — the Tailscale API could not be reached.';
+    return 'Key expiry could not be turned off — try again later.';
+  }
   async function disableVpnKeyExpiry(quiet) {
     if (!api || typeof api.vpnDisableKeyExpiry !== 'function') return false;
     try {
@@ -4290,13 +4301,13 @@
         refreshVpnKeyExpiryState();
         return true;
       }
-      // Show the real reason, not the old generic sentence: the failure
-      // used to be invisible (the CLI flag does not exist), which is
-      // exactly why the toggle looked on while nothing had happened.
-      if (!quiet) toast('VPN', 'Could not turn off key expiry automatically: ' + ((r && r.error) || 'unknown error') + ' — you can also turn it off in the Tailscale admin console (Machines → this device → Disable key expiry).', 'error');
+      var reason = (r && r.error) || 'unknown error';
+      if (typeof console !== 'undefined' && console.error) console.error('[vpn] disable key expiry failed:', reason);
+      if (!quiet) toast('VPN', keyExpiryFailureLine(reason), 'error');
       return false;
     } catch (e) {
-      if (!quiet) toast('VPN error', e && e.message ? e.message : 'Could not turn off key expiry.', 'error');
+      if (typeof console !== 'undefined' && console.error) console.error('[vpn] disable key expiry failed:', e && e.message ? e.message : e);
+      if (!quiet) toast('VPN', keyExpiryFailureLine(e && e.message ? e.message : ''), 'error');
       return false;
     }
   }
@@ -4568,7 +4579,7 @@
     if (!vpnKeyExpiryWanted()) return;
     if (settings.vpn && settings.vpn.keyExpiryDisabled === true) return;
     vpnKeyExpiryAttempted = true;
-    await disableVpnKeyExpiry(false);
+    await disableVpnKeyExpiry(true);
   }
 
   // Same idea as populateCloudPeers: the VPN view is re-read on a timer
