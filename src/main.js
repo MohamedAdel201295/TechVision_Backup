@@ -976,6 +976,34 @@ function getHistoryPath() {
   return path.join(app.getPath('userData'), '.techvision', 'jobs', 'history.json');
 }
 
+// Backup metadata (2026-12-02): the engine's per-job/per-destination
+// state file and per-run manifests live here —
+// <userData>/.techvision/backup-meta/ — never in the backup output
+// folder, which holds only the user's files.
+function getBackupMetaDir() {
+  const dir = path.join(app.getPath('userData'), '.techvision', 'backup-meta');
+  try { fs.mkdirSync(dir, { recursive: true }); } catch (e) { console.error('[Main] Could not create backup meta dir:', e.message); }
+  return dir;
+}
+
+// Find the job key (template id, else job name) for a recorded
+// backup path, so a restore can find the run's moved manifest in
+// the meta dir. Returns null when the path is not a recorded run
+// (e.g. the user browsed to a folder by hand) — restore then
+// proceeds without the manifest, with the no-manifest warning.
+function findJobKeyRawForBackup(backupPath) {
+  try {
+    if (!backupPath || !Array.isArray(jobHistory)) return null;
+    const want = path.resolve(backupPath);
+    for (const rec of jobHistory) {
+      if (rec && rec.result && rec.result.backup_path && path.resolve(rec.result.backup_path) === want) {
+        return rec.jobId || rec.name || null;
+      }
+    }
+  } catch (e) {}
+  return null;
+}
+
 // Job paths are stored as plain strings by the wizard
 // (source: "C:\\...", destination: "D:\\..."). Keep them as strings
 // here too — the renderer displays them directly, so an object
@@ -2123,7 +2151,7 @@ async function executeScheduledBackup(job, resolved) {
   notifyJobsUpdated();
   notifyEmail('started', { name: job.name, type: useIncremental ? 'incremental' : 'full', source: job.source, destination: job.destination });
   try {
-    const engine = new BackupEngine(jobConfig);
+    const engine = new BackupEngine(jobConfig, null, { metaDir: getBackupMetaDir() });
     activeEngines.set(jobId, engine);
     engine.logger = true;
     // VSS (2026-11-29): a scheduled run must never pop a UAC prompt
@@ -2361,7 +2389,7 @@ function startScheduler() {
 // same shape the handlers always returned for an immediate run.
 async function runManualBackup(event, jobConfig, jobName, type) {
   const isIncremental = type === 'incremental';
-  const engine = new BackupEngine(jobConfig);
+  const engine = new BackupEngine(jobConfig, null, { metaDir: getBackupMetaDir() });
   // VSS (2026-11-29): a manual run may ask once for administrator
   // rights (one UAC prompt) when a locked file is actually found;
   // with no locked files VSS costs nothing — no snapshot, no prompt.
@@ -2569,13 +2597,14 @@ ipcMain.handle('restore-all', async (event, zipPath, restoreDir, password, optio
   // Entry gate (Problem 5): no saved state before the master password.
   if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
-    const restoreEngine = new RestoreEngine();
+    const restoreEngine = new RestoreEngine({ metaDir: getBackupMetaDir() });
     // Live progress: the engine reports every file it settles
     // (restored, skipped or failed) through onProgress, forwarded
     // to the calling window as 'restore-progress' — the wizard bar
     // shows files done / files total, never a timer.
     const sender = event.sender;
     const result = await restoreEngine.restore_all(zipPath, restoreDir, password || null, Object.assign({}, options || {}, {
+      jobKeyRaw: (options && options.jobKeyRaw) || findJobKeyRawForBackup(zipPath),
       onProgress: (p) => { try { if (sender && !sender.isDestroyed()) sender.send('restore-progress', p); } catch (e) {} },
     }));
     // restore_all reports failures in its result object instead of
@@ -2598,8 +2627,10 @@ ipcMain.handle('restore-single', async (event, zipPath, entryName, destPath, pas
   // Entry gate (Problem 5): no saved state before the master password.
   if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
-    const restoreEngine = new RestoreEngine();
-    const result = await restoreEngine.restoreFile(zipPath, entryName, destPath, password || null, options || {});
+    const restoreEngine = new RestoreEngine({ metaDir: getBackupMetaDir() });
+    const result = await restoreEngine.restoreFile(zipPath, entryName, destPath, password || null, Object.assign({}, options || {}, {
+      jobKeyRaw: (options && options.jobKeyRaw) || findJobKeyRawForBackup(zipPath)
+    }));
     // obs8b fix #1: remember the destination folder (its parent dir)
     // so the startup .tvtmp sweep can cover it on the next launch.
     try { if (typeof destPath === 'string' && destPath) recordRestoreDir(path.dirname(destPath)); } catch (e) {}
@@ -2837,7 +2868,7 @@ ipcMain.handle('zip-get-info', async (event, zipPath, password) => {
   // can reveal its entry names. Without it a v3 file reports no
   // names (indexEncrypted: true) — never the names themselves.
   const { RestoreEngine } = require('./restore.js');
-  const engine = new RestoreEngine();
+  const engine = new RestoreEngine({ metaDir: getBackupMetaDir() });
   try {
     const entries = await engine.getZipInfo(zipPath, password);
     return { success: true, entries, layered: !!(entries && entries.layered), indexEncrypted: !!(entries && entries.indexEncrypted) };
@@ -5956,7 +5987,7 @@ async function runManualJobBackup(job, backupConfig, runType) {
   // the record carries start time (timestamp is the end time).
   const startedAt = new Date().toISOString();
   try {
-    const engine = new BackupEngine(backupConfig);
+    const engine = new BackupEngine(backupConfig, null, { metaDir: getBackupMetaDir() });
     activeEngines.set(runJobId, engine);
     // VSS (2026-11-29): manual Run Now — one UAC prompt at most, and
     // only when a locked file is actually found (see runManualBackup).
@@ -6147,8 +6178,8 @@ ipcMain.handle('job-restore', async (event, jobId) => {
     restoreZipPassword = resolveZipPassword({ id: job.id, zipPasswordEnabled: true });
     if (!restoreZipPassword) return { success: false, error: 'ZIP_PASSWORD_REQUIRED', message: 'This backup is also password-protected (ZIP). Unlock the vault (or enter the ZIP password on the Restore page) and try again.' };
   }
-  const restoreEngine = new RestoreEngine();
-  const result = await restoreEngine.restore_all(job.result.backup_path, restoreDir, restorePassword, { zipPassword: restoreZipPassword });
+  const restoreEngine = new RestoreEngine({ metaDir: getBackupMetaDir() });
+  const result = await restoreEngine.restore_all(job.result.backup_path, restoreDir, restorePassword, { zipPassword: restoreZipPassword, jobKeyRaw: job.jobId || job.name || null });
   // obs8b fix #1: remember the (default) restore dir used here, so
   // the startup .tvtmp sweep can cover it on the next launch.
   if (result && result.success !== false) recordRestoreDir(restoreDir);
