@@ -17,6 +17,9 @@ const net = require('net');
 const crypto = require('crypto');
 const https = require('https');
 const stream = require('stream');
+// Backup Client (Phase 1): server drive enumeration for the
+// read-only Disk Management screen (GET /api/backup/drives).
+const backupDrives = require('./backup-drives.js');
 // Lazy: the app must still open when this package is missing (e.g. a
 // source checkout where `npm install` was not run yet). The server
 // refuses to start with a clear message instead of crashing the app.
@@ -55,6 +58,50 @@ const MAX_JSON_BYTES = 1024 * 1024;
 // Largest single upload the server accepts. A client streaming past
 // this gets a 413 and the partial file is deleted.
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024 * 1024;
+
+// --- Backup Client (Phase 1): Backup permission roles ---
+// One role per Cloud user, independent of the Cloud read/write flag:
+//   'none'     — no Backup access at all (the default for every
+//                 pre-existing user: access is granted explicitly
+//                 by the server admin, never inherited silently).
+//   'viewer'   — read-only: jobs, history, logs, running jobs, drives.
+//   'operator' — Phase 2: create / edit / run / delete (delete is
+//                 allowed for Operator AND Admin by decision).
+//   'admin'    — Phase 2: everything, plus user management and full
+//                 Server Disk Management from the client tab.
+// Phase 1 has NO write endpoints at all, so 'viewer', 'operator'
+// and 'admin' all read exactly the same things — the roles exist
+// now so Phase 2 can enforce them without a migration.
+const BACKUP_ROLES = ['none', 'viewer', 'operator', 'admin'];
+const BACKUP_VIEW_ROLES = ['viewer', 'operator', 'admin'];
+function backupRoleOf(user) {
+  const r = user && typeof user.backupRole === 'string' ? user.backupRole.trim().toLowerCase() : '';
+  return BACKUP_ROLES.indexOf(r) >= 0 ? r : 'none';
+}
+function canBackupView(user) {
+  return BACKUP_VIEW_ROLES.indexOf(backupRoleOf(user)) >= 0;
+}
+
+// Defense in depth: no password value ever leaves the server in a
+// /api/backup/* response. The provider (main.js) already strips
+// them; this strips again — recursively, any key whose name
+// contains "password" — so a future provider change cannot leak
+// one either. Applied to every Backup payload before it is sent.
+// A boolean flag is never a secret: keys like zipPasswordEnabled
+// only say a password EXISTS (the client already shows that), so
+// they survive — only string/object values are stripped.
+function stripPasswordKeys(value) {
+  if (Array.isArray(value)) return value.map(stripPasswordKeys);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const k of Object.keys(value)) {
+      if (/password/i.test(k) && typeof value[k] !== 'boolean') continue;
+      out[k] = stripPasswordKeys(value[k]);
+    }
+    return out;
+  }
+  return value;
+}
 
 function hashPassword(password, saltB64) {
   const salt = saltB64 ? Buffer.from(saltB64, 'base64') : crypto.randomBytes(16);
@@ -323,11 +370,17 @@ class CloudServer {
   //   string, or a () => string getter evaluated at start time — main
   //   passes one reading wireguard.json, the single source of truth).
   //   Used ONLY when accessMode is 'wireguard'; see listenAddress().
+  //   backup: optional Backup Client provider (Phase 1) —
+  //   { listJobs, listHistory, getLogs, listRunning } (functions
+  //   returning sanitized data from the server's own Backup store).
+  //   Absent (e.g. in unit tests that construct the server bare),
+  //   the /api/backup/* endpoints answer 503 instead of crashing.
   constructor(opts) {
     this.cfg = opts.config;
     this.onConfigChange = opts.onConfigChange || (() => {});
     this.log = opts.log || (() => {});
     this.tunnelAddress = (opts && opts.tunnelAddress) || null;
+    this.backup = (opts && opts.backup) || null;
     this.bindAddress = null; // the address start() actually bound on
     this.httpsServer = null;
     this.port = 0;
@@ -479,11 +532,12 @@ class CloudServer {
       const roots = this._userRoots(u);
       return {
         name: u.name, root: roots[0] || u.root, roots, canWrite: !!u.canWrite,
+        backupRole: backupRoleOf(u),
       };
     });
   }
 
-  addUser(name, password, root, canWrite) {
+  addUser(name, password, root, canWrite, backupRole) {
     const clean = String(name || '').trim();
     if (!clean) throw new Error('User name is required.');
     if (typeof password !== 'string' || password.length < 12) {
@@ -497,9 +551,12 @@ class CloudServer {
     if (users.some((u) => u.name === clean)) throw new Error('A user with this name already exists.');
     const { salt, hash } = hashPassword(password);
     const normRoot = path.normalize(root);
-    users.push({ name: clean, passHash: hash, salt, root: normRoot, roots: [normRoot], canWrite: !!canWrite });
+    // Backup role: 'none' unless the admin grants one — pre-existing
+    // users carry no field at all and read as 'none' (backupRoleOf).
+    const role = backupRoleOf({ backupRole: backupRole });
+    users.push({ name: clean, passHash: hash, salt, root: normRoot, roots: [normRoot], canWrite: !!canWrite, backupRole: role });
     this.onConfigChange();
-    return { name: clean, root: normRoot, roots: [normRoot], canWrite: !!canWrite };
+    return { name: clean, root: normRoot, roots: [normRoot], canWrite: !!canWrite, backupRole: role };
   }
 
   // Edit a user: rename, rotate the password, replace the roots
@@ -544,10 +601,18 @@ class CloudServer {
     u.roots = roots;
     u.root = roots[0];
     if (updates && updates.canWrite !== undefined) u.canWrite = !!updates.canWrite;
+    // Backup role (Phase 1): the admin grants / revokes Backup
+    // access here. An invalid or missing value leaves the role
+    // unchanged — it never silently becomes 'none' or 'viewer'.
+    if (updates && updates.backupRole !== undefined && updates.backupRole !== null && updates.backupRole !== '') {
+      const role = String(updates.backupRole).trim().toLowerCase();
+      if (BACKUP_ROLES.indexOf(role) < 0) throw new Error('Unknown Backup role: ' + updates.backupRole);
+      u.backupRole = role;
+    }
     this._revokeSessionsFor(name);
     if (renamed) this._revokeSessionsFor(clean);
     this.onConfigChange();
-    return { name: clean, root: roots[0], roots: roots.slice(), canWrite: !!u.canWrite, renamed, passwordChanged };
+    return { name: clean, root: roots[0], roots: roots.slice(), canWrite: !!u.canWrite, backupRole: backupRoleOf(u), renamed, passwordChanged };
   }
 
   removeUser(name) {
@@ -919,7 +984,10 @@ class CloudServer {
       this._clearLoginFails(ip, 'login');
       const token = crypto.randomBytes(32).toString('hex');
       const roots = this._userRoots(user);
-      this.sessions.set(token, { user: user.name, root: roots[0], roots, canWrite: !!user.canWrite, expiresAt: Date.now() + TOKEN_TTL_MS, createdAt: Date.now() });
+      // The Backup role rides in the session snapshot (like canWrite),
+      // so a role change revokes the session with the user edit and
+      // the next login picks the new role up.
+      this.sessions.set(token, { user: user.name, root: roots[0], roots, canWrite: !!user.canWrite, backupRole: backupRoleOf(user), expiresAt: Date.now() + TOKEN_TTL_MS, createdAt: Date.now() });
       this._audit(ip, user.name, 'login ok', '');
       this._sendJson(res, 200, { token });
       return;
@@ -977,7 +1045,48 @@ class CloudServer {
       if (ddns) addrs.push(ddns);
       const tsName = String(this._serverCfg().tailscaleHostname || '').trim();
       if (tsName) addrs.push(tsName);
-      this._sendJson(res, 200, { name: 'TechVision Cloud', version: 1, user: session.user, root: session.root, roots: session.roots || [session.root], canWrite: session.canWrite, addrs });
+      this._sendJson(res, 200, { name: 'TechVision Cloud', version: 1, user: session.user, root: session.root, roots: session.roots || [session.root], canWrite: session.canWrite, backupRole: session.backupRole || 'none', addrs });
+      return;
+    }
+
+    // --- Backup Client (Phase 1): READ-ONLY endpoints ---
+    // Same HTTPS channel, same Bearer session, same lockout as the
+    // Cloud file API — plus a Backup permission check that is real,
+    // server-side: a user whose backupRole is 'none' gets 403 here
+    // no matter what the client UI shows. There are NO write
+    // endpoints in Phase 1 (no create / edit / delete / run /
+    // restore), so a read-only client cannot change anything even
+    // by hand-crafting requests. Every payload is sanitized
+    // (stripPasswordKeys) before it leaves the server: job and
+    // Master passwords never travel to a client.
+    if (req.method === 'GET' && pathname.startsWith('/api/backup/')) {
+      const section = pathname.slice('/api/backup/'.length);
+      const known = ['jobs', 'history', 'logs', 'running', 'drives'];
+      if (known.indexOf(section) < 0) { this._sendJson(res, 404, { error: 'Unknown endpoint.' }); return; }
+      if (BACKUP_VIEW_ROLES.indexOf(session.backupRole || 'none') < 0) {
+        this._audit(ip, session.user, 'backup denied', pathname + ' — no Backup permission');
+        this._sendJson(res, 403, { error: 'This user has no Backup permission. Ask the server admin to grant Backup access for this user.' });
+        return;
+      }
+      try {
+        if (section === 'drives') {
+          const drives = await backupDrives.listServerDrives();
+          this._sendJson(res, 200, { drives, platform: process.platform });
+          return;
+        }
+        if (!this.backup || typeof this.backup.listJobs !== 'function') {
+          this._sendJson(res, 503, { error: 'Backup service is not available on this server.' });
+          return;
+        }
+        if (section === 'jobs') { this._sendJson(res, 200, { jobs: stripPasswordKeys(this.backup.listJobs()) }); return; }
+        if (section === 'history') { this._sendJson(res, 200, { runs: stripPasswordKeys(this.backup.listHistory()) }); return; }
+        if (section === 'logs') { this._sendJson(res, 200, { lines: this.backup.getLogs() }); return; }
+        if (section === 'running') { this._sendJson(res, 200, { running: stripPasswordKeys(this.backup.listRunning()) }); return; }
+      } catch (e) {
+        this._sendJson(res, 500, { error: 'Could not read backup data.' });
+        return;
+      }
+      this._sendJson(res, 404, { error: 'Unknown endpoint.' });
       return;
     }
 
@@ -1919,4 +2028,4 @@ class CloudServer {
   }
 }
 
-module.exports = { CloudServer, defaultServerConfig, ensureCert, certSans, certCoversHost, certNeedsRegen, certIsCA, fingerprintOfCertPem, hashPassword, verifyPassword, verifyPasswordDetailed, lanIPs, detectPublicIP, MAX_UPLOAD_BYTES };
+module.exports = { CloudServer, defaultServerConfig, ensureCert, certSans, certCoversHost, certNeedsRegen, certIsCA, fingerprintOfCertPem, hashPassword, verifyPassword, verifyPasswordDetailed, lanIPs, detectPublicIP, MAX_UPLOAD_BYTES, BACKUP_ROLES, BACKUP_VIEW_ROLES, backupRoleOf, canBackupView, stripPasswordKeys };

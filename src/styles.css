@@ -1193,3 +1193,16 @@ body[data-theme="light"] .log-box { background: #0f1e2e; }
   #cloudServerPanel .card { padding: 8px 12px; }
   #cloudServerPanel.cloud-server-grid { gap: 8px; }
 }
+
+/* ---------- Backup Client (Phase 1) ---------- */
+.bc-log-list { font-family: monospace; font-size: 12px; line-height: 1.5; max-height: 320px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; }
+.bc-log-list div { padding: 1px 0; border-bottom: 1px solid var(--border); }
+.bc-drive-bar { height: 8px; border-radius: 4px; background: var(--surface-3); overflow: hidden; min-width: 90px; }
+.bc-drive-fill { height: 100%; border-radius: 4px; background: var(--success); }
+.bc-drive-fill.warn { background: var(--warning); }
+.bc-drive-fill.crit { background: var(--danger); }
+.bc-warn-text { color: var(--warning); font-size: 12px; }
+.bc-crit-text { color: var(--danger); font-size: 12px; }
+.bc-note { color: var(--muted); font-size: 13px; margin: 0 0 10px; }
+.bc-table tbody tr { cursor: default; }
+.bc-table tbody tr:hover { background: transparent; }

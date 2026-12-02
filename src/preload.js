@@ -136,6 +136,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   cloudClientDelete: (serverId, relPath) => ipcRenderer.invoke('cloud-client-delete', serverId, relPath),
   cloudClientRename: (serverId, from, to) => ipcRenderer.invoke('cloud-client-rename', serverId, from, to),
   cloudClientCopy: (serverId, from, to) => ipcRenderer.invoke('cloud-client-copy', serverId, from, to),
+  // TechVision Backup Client (Phase 1) — view-only fetch of the
+  // server's jobs / history / logs / running jobs / drives. Connect
+  // and disconnect reuse the Cloud client calls above (same server,
+  // same login, same pinned certificate). There is no write call.
+  backupClientFetch: (serverId, section) => ipcRenderer.invoke('backup-client-fetch', serverId, section),
   // TechVision Cloud — Map network drive
   cloudMapdriveStatus: () => ipcRenderer.invoke('cloud-mapdrive-status'),
   cloudMapdriveMap: (serverId, letter, reconnect) => ipcRenderer.invoke('cloud-mapdrive-map', serverId, letter, reconnect),

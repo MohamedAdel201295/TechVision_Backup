@@ -794,6 +794,7 @@
     var settingsView = $('view-settings');
     var wizView = $('view-wizard');
     var resView = $('view-restore');
+    var bcView = $('view-backup-client');
     if (dash) dash.style.display = name === 'dashboard' ? '' : 'none';
     if (jobsView) jobsView.style.display = name === 'jobs' ? '' : 'none';
     if (logsView) logsView.style.display = name === 'logs' ? '' : 'none';
@@ -803,12 +804,13 @@
     if (settingsView) settingsView.style.display = name === 'settings' ? '' : 'none';
     if (wizView) wizView.style.display = name === 'wizard' ? '' : 'none';
     if (resView) resView.style.display = name === 'restore' ? '' : 'none';
+    if (bcView) bcView.style.display = name === 'backup-client' ? '' : 'none';
     /* One refresh per module, at the top — the same ⟳ icon-button
        pattern as the Tailscale one, shown only while its module is
        active. The settings gear is always visible (the sidebar has
        no Settings item — the gear at the top right is the only way
        in, from any module). */
-    var isBackup = name === 'dashboard' || name === 'jobs' || name === 'logs' || name === 'wizard' || name === 'restore';
+    var isBackup = name === 'dashboard' || name === 'jobs' || name === 'logs' || name === 'wizard' || name === 'restore' || name === 'backup-client';
     var gb2 = $('settingsBtn'); if (gb2) gb2.style.display = '';
     var brb = $('backupTopRefreshBtn'); if (brb) brb.style.display = isBackup ? '' : 'none';
     var crb2 = $('cloudTopRefreshBtn'); if (crb2) crb2.style.display = name === 'cloud' ? '' : 'none';
@@ -906,6 +908,15 @@
       setBackTitle(cloudPanel === 'server' ? 'Cloud — Server' : cloudPanel === 'client' ? 'Cloud — Client' : cloudPanel === 'mapdrive' ? 'Cloud — Map network' : 'Cloud');
       setAppTitle('TechVision Cloud', 'Your own remote drive — share a folder or open one, encrypted.');
       loadCloud();
+    }
+    if (name === 'backup-client') {
+      // Backup Client lives in the Backup sidebar group: Back from
+      // anywhere returns here (lastBackupView), like Dashboard/Jobs.
+      lastBackupView = name;
+      applyModuleUI('backup');
+      setBackTitle('Backup');
+      setAppTitle('Backup Client', 'The server\'s backups, from this computer — view only.');
+      loadBackupClient();
     }
     if (name === 'vpn') {
       lastBackupView = name;
@@ -1725,7 +1736,8 @@
         var h = document.createElement('h3'); h.className = 'job-name'; h.textContent = u.name;
         var meta = document.createElement('div'); meta.className = 'job-meta';
         var roots = (u.roots && u.roots.length) ? u.roots : [u.root];
-        meta.textContent = (u.canWrite ? 'Read + write' : 'Read-only') + ' — ' + roots.join(' · ');
+        var bcRole = u.backupRole === 'viewer' ? 'Viewer' : u.backupRole === 'operator' ? 'Operator' : u.backupRole === 'admin' ? 'Admin' : 'no Backup access';
+        meta.textContent = (u.canWrite ? 'Read + write' : 'Read-only') + ' — ' + roots.join(' · ') + ' — Backup: ' + bcRole;
         meta.title = roots.join('\n');
         var acts = document.createElement('div'); acts.className = 'drawer-actions';
         if (cloudSelectedUser === u.name) {
@@ -1788,6 +1800,7 @@
     var n = $('cloudEditName'); if (n) n.value = u.name;
     var p = $('cloudEditPass'); if (p) p.value = '';
     var w = $('cloudEditCanWrite'); if (w) w.checked = !!u.canWrite;
+    var br = $('cloudEditBackupRole'); if (br) br.value = u.backupRole || 'none';
     var box = $('cloudEditRoots');
     if (box) {
       box.innerHTML = '';
@@ -1890,6 +1903,509 @@
       card.appendChild(body);
       list.appendChild(card);
     });
+  }
+
+  /* ---------- Backup Client (Phase 1): view-only remote Backup ---------- */
+  // The Backup Client tab connects to a Cloud server with the SAME
+  // login, certificate pinning and session as the Cloud Client (the
+  // connect flow below mirrors cloudConnectFlow), then only READS:
+  // jobs, history, logs, running jobs and drives. There is no
+  // create / edit / delete / run / restore anywhere in this tab —
+  // no buttons, no IPC — and the server has no write endpoints in
+  // Phase 1 either, so a hand-crafted request cannot change
+  // anything. Job and Master passwords never come back: the server
+  // strips them before sending, and the client never asks for them.
+  var bcServers = [];        // saved Cloud servers (cloudGetConfig)
+  var bcConn = null;         // { serverId, name, host, port, user, backupRole }
+  var bcSection = 'jobs';    // jobs | history | logs | running | drives
+  var bcPendingProbe = null; // fingerprint waiting for the user to compare
+  var bcData = {};           // section -> server payload (or { error, code })
+  var bcPlatform = null;     // server platform from /api/backup/drives
+  var bcBusy = false;
+  var bcWired = false;
+
+  function bcRoleLabel(role) {
+    if (role === 'viewer') return 'Viewer';
+    if (role === 'operator') return 'Operator';
+    if (role === 'admin') return 'Admin';
+    return 'None';
+  }
+
+  function bcPill(status) {
+    var s = String(status || 'pending').toLowerCase();
+    var cls = s === 'completed' ? 'pill-completed' : s === 'failed' ? 'pill-failed'
+      : s === 'running' ? 'pill-running' : s === 'cancelled' ? 'pill-cancelled'
+      : s === 'template' ? 'pill-template' : 'pill-pending';
+    var el = document.createElement('span');
+    el.className = 'pill ' + cls;
+    el.textContent = s.charAt(0).toUpperCase() + s.slice(1);
+    return el;
+  }
+
+  function bcDrivePill(status) {
+    var el = document.createElement('span');
+    if (status === 'ok') { el.className = 'pill pill-completed'; el.textContent = 'OK'; }
+    else if (status === 'warning') { el.className = 'pill pill-pending'; el.textContent = 'Warning'; }
+    else if (status === 'critical') { el.className = 'pill pill-failed'; el.textContent = 'Critical'; }
+    else { el.className = 'pill pill-template'; el.textContent = 'Unknown'; }
+    return el;
+  }
+
+  function bcEmpty(title, sub) {
+    var d = document.createElement('div');
+    d.className = 'empty-state'; d.style.display = '';
+    var h = document.createElement('h3'); h.textContent = title; d.appendChild(h);
+    if (sub) { var p = document.createElement('p'); p.textContent = sub; d.appendChild(p); }
+    return d;
+  }
+
+  function bcBuildTable(headers, rows) {
+    var wrap = document.createElement('div');
+    wrap.className = 'jobs-table-wrap';
+    var table = document.createElement('table');
+    table.className = 'dash-table bc-table';
+    var thead = document.createElement('thead');
+    var hr = document.createElement('tr');
+    headers.forEach(function (h) { var th = document.createElement('th'); th.textContent = h; hr.appendChild(th); });
+    thead.appendChild(hr); table.appendChild(thead);
+    var tbody = document.createElement('tbody');
+    rows.forEach(function (row) {
+      var tr = document.createElement('tr');
+      row.forEach(function (cell) {
+        var td = document.createElement('td');
+        if (cell && typeof cell === 'object' && cell.nodeType) td.appendChild(cell);
+        else td.textContent = (cell == null || cell === '' ? '—' : String(cell));
+        tr.appendChild(td);
+      });
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+    return wrap;
+  }
+
+  function bcScheduleText(sch) {
+    if (!sch || !sch.enabled) return 'Not scheduled';
+    var type = String(sch.type || '').toLowerCase();
+    var time = sch.time || '';
+    var days = Array.isArray(sch.days) ? sch.days : [];
+    var dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    var dayText = days.length ? ' ' + days.map(function (d) { return dayNames[d] || d; }).join(', ') : '';
+    if (type === 'daily') return 'Daily' + (time ? ' ' + time : '');
+    if (type === 'weekly') return 'Weekly' + dayText + (time ? ' ' + time : '');
+    if (type === 'monthly') return 'Monthly' + (time ? ' ' + time : '');
+    if (type === 'custom') return 'Custom' + dayText + (time ? ' ' + time : '');
+    return 'Scheduled' + (time ? ' ' + time : '');
+  }
+
+  // The drive a job's destination lives on, for the "nearly full"
+  // warning in the Jobs table. Windows: the drive letter. Linux:
+  // the longest mountpoint that is a prefix of the path (so /
+  // matches everything as the fallback).
+  function bcDriveForPath(p) {
+    var drives = (bcData.drives && bcData.drives.drives) || [];
+    if (!p || !drives.length) return null;
+    if (bcPlatform === 'win32') {
+      var m = /^([A-Za-z]):/.exec(String(p));
+      if (!m) return null;
+      var want = m[1].toUpperCase() + ':';
+      for (var i = 0; i < drives.length; i++) {
+        if (String(drives[i].id || drives[i].name || '').toUpperCase() === want) return drives[i];
+      }
+      return null;
+    }
+    var best = null;
+    for (var j = 0; j < drives.length; j++) {
+      var mp = String(drives[j].name || '');
+      if (!mp) continue;
+      if (p === mp || p.indexOf(mp.replace(/\/$/, '') + '/') === 0) {
+        if (!best || mp.length > String(best.name || '').length) best = drives[j];
+      }
+    }
+    return best;
+  }
+
+  function bcSelectedTarget() {
+    var sel = $('bcServerSelect');
+    var id = sel ? sel.value : '';
+    if (!id) return null;
+    for (var i = 0; i < bcServers.length; i++) if (bcServers[i].id === id) return bcServers[i];
+    return null;
+  }
+
+  function bcFillFromSelection() {
+    if (bcConn) return; // the form shows the live connection while connected
+    var saved = bcSelectedTarget();
+    var host = $('bcHost'), port = $('bcPort'), user = $('bcUser'), name = $('bcName');
+    if (saved) {
+      if (host) { host.value = saved.host; host.disabled = true; }
+      if (port) { port.value = String(saved.port || 8443); port.disabled = true; }
+      if (user) { user.value = saved.user || ''; user.disabled = true; }
+      if (name) { name.value = saved.name || ''; name.disabled = true; }
+    } else {
+      if (host) { host.disabled = false; host.value = ''; }
+      if (port) { port.disabled = false; port.value = '8443'; }
+      if (user) { user.disabled = false; user.value = ''; }
+      if (name) { name.disabled = false; name.value = ''; }
+    }
+  }
+
+  function renderBcConnectForm() {
+    var sel = $('bcServerSelect');
+    if (sel) {
+      var cur = sel.value;
+      sel.innerHTML = '';
+      var optNew = document.createElement('option'); optNew.value = ''; optNew.textContent = 'New server…'; sel.appendChild(optNew);
+      bcServers.forEach(function (srv) {
+        var o = document.createElement('option');
+        o.value = srv.id;
+        o.textContent = srv.name + ' — ' + srv.host + ':' + srv.port + ' — ' + (srv.user || '');
+        sel.appendChild(o);
+      });
+      if (bcConn && bcServers.some(function (s) { return s.id === bcConn.serverId; })) sel.value = bcConn.serverId;
+      else if (cur === '' || bcServers.some(function (s) { return s.id === cur; })) sel.value = cur;
+    }
+    var host = $('bcHost'), port = $('bcPort'), user = $('bcUser'), name = $('bcName');
+    if (bcConn) {
+      if (host) { host.value = bcConn.host; host.disabled = true; }
+      if (port) { port.value = String(bcConn.port || 8443); port.disabled = true; }
+      if (user) { user.value = bcConn.user || ''; user.disabled = true; }
+      if (name) { name.value = bcConn.name || ''; name.disabled = true; }
+    } else {
+      bcFillFromSelection();
+    }
+    var conn = $('bcConnectBtn'); if (conn) conn.style.display = bcConn ? 'none' : '';
+    var disc = $('bcDisconnectBtn'); if (disc) disc.style.display = bcConn ? '' : 'none';
+    var ref = $('bcRefreshBtn'); if (ref) ref.style.display = bcConn ? '' : 'none';
+    var tabs = $('bcTabs'); if (tabs) tabs.style.display = (bcConn && bcConn.backupRole !== 'none') ? '' : 'none';
+    var st = $('bcStatus');
+    if (st) st.textContent = bcConn ? ('Connected to ' + bcConn.name + ' as ' + (bcConn.user || '') + '.') : 'Not connected';
+    var rl = $('bcRoleLine');
+    if (rl) {
+      if (bcConn) { rl.style.display = ''; rl.textContent = 'Backup access: ' + bcRoleLabel(bcConn.backupRole) + ' — view only in this version.'; }
+      else rl.style.display = 'none';
+    }
+    var np = $('bcNoPerm');
+    if (np) np.style.display = (bcConn && bcConn.backupRole === 'none') ? '' : 'none';
+    if (!bcPendingProbe) { var fp = $('bcFingerprintBox'); if (fp) fp.style.display = 'none'; }
+  }
+
+  function bcOfferTrust(probe, changed) {
+    bcPendingProbe = { fingerprint: probe.fingerprint, certPem: probe.certPem, changed: !!changed };
+    var ft = $('bcFingerprintText'); if (ft) ft.textContent = probe.fingerprint;
+    var fb = $('bcFingerprintBox'); if (fb) fb.style.display = '';
+    var btn = $('bcConnectBtn'); if (btn) btn.textContent = 'Trust & connect';
+    toast(changed ? 'Server certificate changed' : 'Check the fingerprint',
+      'Compare it with the fingerprint shown on the server, then press Trust & connect.', '');
+  }
+
+  async function bcConnect() {
+    if (bcBusy) return;
+    if (!api || typeof api.cloudClientProbe !== 'function' || typeof api.cloudClientConnect !== 'function') return cloudMissing();
+    var saved = bcSelectedTarget();
+    var host = (($('bcHost') || {}).value || '').trim();
+    var port = parseInt((($('bcPort') || {}).value || '8443'), 10);
+    var user = (($('bcUser') || {}).value || '').trim();
+    var password = (($('bcPass') || {}).value || '');
+    var name = (($('bcName') || {}).value || '').trim() || host;
+    if (!host) { toast('Server address needed', 'Enter the server address.', 'error'); return; }
+    if (!port || port < 1 || port > 65535) { toast('Port needed', 'Port must be between 1 and 65535.', 'error'); return; }
+    if (!user) { toast('User needed', 'Enter the Cloud user name.', 'error'); return; }
+    var btn = $('bcConnectBtn');
+    bcBusy = true;
+    if (btn) { btn.disabled = true; btn.textContent = 'Checking server…'; }
+    try {
+      // WireGuard mode: the tunnel has to be up before probing — a
+      // down tunnel fails fast here instead of waiting out the 15s
+      // probe timeout (same pre-check the Cloud client makes).
+      if (saved && (saved.accessMode || 'normal') === 'wireguard') {
+        var wgCheck = await wgTunnelUpFor(host);
+        if (!wgCheck.ok) { toast('WireGuard tunnel is down', wgCheck.error, 'error'); return; }
+      }
+      // No trusted certificate yet (or the trusted one changed):
+      // probe first (nothing sensitive is sent to probe), then
+      // trust its fingerprint — the same ceremony as the Cloud
+      // client. The renderer never holds the certificate itself:
+      // the probe returns it, and the fingerprint is compared
+      // here before anything else happens.
+      var probe = bcPendingProbe;
+      var certPem = null;
+      if (!probe && (!saved || !saved.fingerprint)) {
+        probe = await api.cloudClientProbe(host, port);
+        if (!probe || !probe.success) { toast('Cannot reach server', (probe && probe.error) || 'Check the address and port.', 'error'); return; }
+        if (saved && saved.fingerprint && probe.fingerprint !== saved.fingerprint) { bcOfferTrust(probe, true); return; }
+        bcOfferTrust(probe, false);
+        return;
+      }
+      if (!probe) {
+        probe = await api.cloudClientProbe(host, port);
+        if (!probe || !probe.success) { toast('Cannot reach server', (probe && probe.error) || 'Check the address and port.', 'error'); return; }
+        if (probe.fingerprint !== saved.fingerprint) { bcOfferTrust(probe, true); return; }
+      }
+      // Trust the probed fingerprint: the user pressed Trust &
+      // connect after comparing it (first trust and changed
+      // certificate alike). Saving stores the fingerprint + pinned
+      // certificate for this server, exactly like the Cloud client.
+      var targetId = saved ? saved.id : null;
+      if (probe && probe.fingerprint !== (saved && saved.fingerprint)) {
+        if (btn) btn.textContent = 'Saving…';
+        var savedRec = await api.cloudClientSave({
+          id: targetId, name: name, host: host, port: port, user: user,
+          fingerprint: probe.fingerprint, certPem: probe.certPem,
+          accessMode: saved ? (saved.accessMode || 'normal') : 'normal',
+          password: password || undefined,
+        });
+        if (!savedRec || !savedRec.success) { toast('Save failed', (savedRec && savedRec.error) || 'Could not save server.', 'error'); return; }
+        targetId = savedRec.id;
+        bcPendingProbe = null;
+        var fb = $('bcFingerprintBox'); if (fb) fb.style.display = 'none';
+      }
+      certPem = probe.certPem;
+      if (!password && !(saved && saved.hasPassword)) { toast('Password needed', 'Enter the password for user ' + user + '.', 'error'); return; }
+      if (btn) btn.textContent = 'Connecting…';
+      var r = await api.cloudClientConnect({
+        serverId: targetId, host: host, port: port, certPem: certPem, user: user, password: password || null,
+      });
+      if (!r || !r.success) {
+        var connErr = (r && r.error) || 'Wrong user name or password.';
+        // The server's certificate changed since this record was
+        // trusted: probe for the new fingerprint and offer to trust
+        // it — never silently accept a different certificate.
+        if (/certificat/i.test(connErr) && saved && saved.fingerprint) {
+          var replacement = null;
+          try { replacement = await api.cloudClientProbe(host, port); } catch (e) {}
+          if (replacement && replacement.success && replacement.fingerprint && replacement.fingerprint !== saved.fingerprint) {
+            bcOfferTrust(replacement, true);
+            return;
+          }
+        }
+        toast('Connection failed', connErr, 'error');
+        return;
+      }
+      var pass = $('bcPass'); if (pass) pass.value = '';
+      bcConn = { serverId: targetId, name: name, host: host, port: port, user: (r.info && r.info.user) || user, backupRole: (r.info && r.info.backupRole) || 'none' };
+      toast('Connected', 'Signed in as ' + bcConn.user + ' — Backup access: ' + bcRoleLabel(bcConn.backupRole) + '.');
+      renderBcConnectForm();
+      // A typed password was just saved on this device, so the
+      // server list must re-render from the reloaded config.
+      await loadBackupClient();
+      if (bcConn.backupRole === 'none') {
+        // Connected, but this user may not see any backups: the
+        // server would refuse every fetch with 403, so say so
+        // here instead of showing empty tables.
+        renderBcConnectForm();
+        return;
+      }
+      bcFetchAll();
+    } catch (e) {
+      toast('Connection failed', e && e.message ? e.message : 'Could not connect.', 'error');
+    } finally {
+      bcBusy = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = bcPendingProbe ? 'Trust & connect' : 'Connect';
+      }
+    }
+  }
+
+  async function bcDisconnect() {
+    if (!bcConn) return;
+    var id = bcConn.serverId;
+    if (api && typeof api.cloudClientDisconnect === 'function') {
+      try { await api.cloudClientDisconnect(id); } catch (e) {}
+    }
+    bcConn = null; bcData = {}; bcPlatform = null; bcPendingProbe = null;
+    ['bcJobsWrap', 'bcHistoryWrap', 'bcLogsWrap', 'bcRunningWrap', 'bcDrivesWrap'].forEach(function (w) {
+      var el = $(w); if (el) el.style.display = 'none';
+    });
+    var btn = $('bcConnectBtn'); if (btn) btn.textContent = 'Connect';
+    renderBcConnectForm();
+    await loadBackupClient();
+  }
+
+  async function bcFetchAll() {
+    if (!bcConn) return;
+    if (!api || typeof api.backupClientFetch !== 'function') return cloudMissing();
+    var sections = ['jobs', 'history', 'logs', 'running', 'drives'];
+    for (var i = 0; i < sections.length; i++) {
+      try {
+        var r = await api.backupClientFetch(bcConn.serverId, sections[i]);
+        if (r && r.success) bcData[sections[i]] = r.data;
+        else bcData[sections[i]] = { error: (r && r.error) || 'Could not load.', code: r && r.code };
+      } catch (e) {
+        bcData[sections[i]] = { error: e && e.message ? e.message : 'Could not load.' };
+      }
+    }
+    var dr = bcData.drives;
+    bcPlatform = dr && dr.platform ? dr.platform : null;
+    // The server refused every section: the role was revoked
+    // mid-session, or the server went away.
+    if (bcData.jobs && bcData.jobs.code === 'nopermission') {
+      toast('No Backup permission', 'This user has no Backup permission. Ask the server admin to grant Backup access for this user.', 'error');
+      if (bcConn) bcConn.backupRole = 'none';
+      renderBcConnectForm();
+      return;
+    }
+    if (bcData.jobs && bcData.jobs.code === 'unreachable') {
+      toast('Server unavailable', 'The server did not answer. Press Refresh to try again.', 'error');
+      var st = $('bcStatus'); if (st) st.textContent = 'Server unavailable — press Refresh to try again.';
+      return;
+    }
+    renderBcSection(bcSection);
+  }
+
+  function bcShowTab(section) {
+    bcSection = section;
+    document.querySelectorAll('[data-bc-tab]').forEach(function (t) {
+      t.classList.toggle('active', t.getAttribute('data-bc-tab') === section);
+    });
+    renderBcSection(section);
+  }
+
+  function renderBcSection(section) {
+    var wraps = { jobs: 'bcJobsWrap', history: 'bcHistoryWrap', logs: 'bcLogsWrap', running: 'bcRunningWrap', drives: 'bcDrivesWrap' };
+    Object.keys(wraps).forEach(function (k) { var el = $(wraps[k]); if (el) el.style.display = k === section ? '' : 'none'; });
+    var wrap = $(wraps[section]);
+    if (!wrap || !bcConn) return;
+    wrap.innerHTML = '';
+    var data = bcData[section];
+    if (!data) { wrap.appendChild(bcEmpty('Loading…', 'Fetching from the server.')); return; }
+    if (data.error) {
+      var err = document.createElement('p'); err.className = 'bc-note'; err.textContent = data.error; wrap.appendChild(err);
+      return;
+    }
+    if (section === 'jobs') renderBcJobs(wrap, data.jobs || []);
+    else if (section === 'history') renderBcHistory(wrap, data.runs || []);
+    else if (section === 'logs') renderBcLogs(wrap, data.lines || []);
+    else if (section === 'running') renderBcRunning(wrap, data.running || []);
+    else if (section === 'drives') renderBcDrives(wrap, data.drives || []);
+  }
+
+  function renderBcJobs(wrap, jobs) {
+    var title = document.createElement('h3');
+    title.style.cssText = 'margin:0 0 4px;font-size:14px;';
+    title.textContent = 'Jobs on the server (' + jobs.length + ')';
+    wrap.appendChild(title);
+    var note = document.createElement('p');
+    note.className = 'bc-note';
+    note.textContent = 'View only — jobs are created, edited and run on the server itself.';
+    wrap.appendChild(note);
+    if (!jobs.length) { wrap.appendChild(bcEmpty('No jobs on the server', 'The server has no backup jobs yet.')); return; }
+    var rows = jobs.map(function (j) {
+      var destCell = document.createElement('span');
+      destCell.textContent = j.destination || '—';
+      var drive = bcDriveForPath(j.destination);
+      if (drive && (drive.status === 'warning' || drive.status === 'critical')) {
+        destCell.appendChild(document.createElement('br'));
+        var warn = document.createElement('div');
+        warn.className = drive.status === 'critical' ? 'bc-crit-text' : 'bc-warn-text';
+        warn.textContent = '⚠ ' + (drive.warning || 'This drive is running low on space.');
+        destCell.appendChild(warn);
+      }
+      return [j.name || 'Unnamed Job', j.source || '—', destCell, bcScheduleText(j.schedule), j.lastRun ? formatDate(j.lastRun) : 'Never', bcPill(j.status)];
+    });
+    wrap.appendChild(bcBuildTable(['Job', 'Source', 'Destination', 'Schedule', 'Last run', 'Status'], rows));
+  }
+
+  function renderBcHistory(wrap, runs) {
+    var title = document.createElement('h3');
+    title.style.cssText = 'margin:0 0 4px;font-size:14px;';
+    title.textContent = 'Run history (' + runs.length + ')';
+    wrap.appendChild(title);
+    if (!runs.length) { wrap.appendChild(bcEmpty('No runs yet', 'No backup has run on the server yet.')); return; }
+    var shown = runs.slice(0, 200);
+    if (runs.length > shown.length) {
+      var note = document.createElement('p');
+      note.className = 'bc-note';
+      note.textContent = 'Showing the newest 200 runs.';
+      wrap.appendChild(note);
+    }
+    var rows = shown.map(function (r) {
+      return [r.jobName || 'Unnamed Job', r.type || 'full', bcPill(r.status), r.files || 0, formatBytes(r.size), formatDuration(r.duration), r.timestamp ? formatDate(r.timestamp) : '—', r.error || '—'];
+    });
+    wrap.appendChild(bcBuildTable(['Job', 'Type', 'Status', 'Files', 'Size', 'Duration', 'When', 'Error'], rows));
+  }
+
+  function renderBcLogs(wrap, lines) {
+    var title = document.createElement('h3');
+    title.style.cssText = 'margin:0 0 4px;font-size:14px;';
+    title.textContent = 'Server log (last ' + lines.length + ' lines)';
+    wrap.appendChild(title);
+    if (!lines.length) { wrap.appendChild(bcEmpty('Log is empty', 'The server has not logged anything yet.')); return; }
+    var list = document.createElement('div');
+    list.className = 'bc-log-list';
+    lines.forEach(function (l) { var d = document.createElement('div'); d.textContent = l; list.appendChild(d); });
+    wrap.appendChild(list);
+  }
+
+  function renderBcRunning(wrap, running) {
+    var title = document.createElement('h3');
+    title.style.cssText = 'margin:0 0 4px;font-size:14px;';
+    title.textContent = 'Running now';
+    wrap.appendChild(title);
+    if (!running.length) { wrap.appendChild(bcEmpty('Nothing running', 'No backup is running on the server right now.')); return; }
+    var rows = running.map(function (r) {
+      return [r.name || 'Unnamed Job', bcPill('running')];
+    });
+    wrap.appendChild(bcBuildTable(['Job', 'Status'], rows));
+  }
+
+  function renderBcDrives(wrap, drives) {
+    var title = document.createElement('h3');
+    title.style.cssText = 'margin:0 0 4px;font-size:14px;';
+    title.textContent = 'Disk Management — server drives (' + drives.length + ')';
+    wrap.appendChild(title);
+    var note = document.createElement('p');
+    note.className = 'bc-note';
+    note.textContent = 'View only. A drive warns when less than 10% or 5 GB is free, and is critical when less than 5% or 1 GB is free.';
+    wrap.appendChild(note);
+    if (!drives.length) { wrap.appendChild(bcEmpty('No drives reported', 'The server could not list its drives.')); return; }
+    var rows = drives.map(function (d) {
+      var used = document.createElement('div');
+      var bar = document.createElement('div'); bar.className = 'bc-drive-bar';
+      var fill = document.createElement('div');
+      fill.className = 'bc-drive-fill' + (d.status === 'critical' ? ' crit' : d.status === 'warning' ? ' warn' : '');
+      fill.style.width = Math.min(100, Math.max(0, d.usedPct || 0)) + '%';
+      bar.appendChild(fill); used.appendChild(bar);
+      var pct = document.createElement('div'); pct.textContent = (d.usedPct || 0) + '% used'; used.appendChild(pct);
+      var st = document.createElement('span');
+      st.appendChild(bcDrivePill(d.status));
+      if (d.warning) {
+        st.appendChild(document.createElement('br'));
+        var w = document.createElement('span');
+        w.className = d.status === 'critical' ? 'bc-crit-text' : 'bc-warn-text';
+        w.textContent = d.warning;
+        st.appendChild(w);
+      }
+      return [d.name + (d.label ? ' (' + d.label + ')' : ''), d.filesystem || '—', formatBytes(d.total), formatBytes(d.free), used, st];
+    });
+    wrap.appendChild(bcBuildTable(['Drive', 'File system', 'Total', 'Free', 'Used', 'Status'], rows));
+  }
+
+  function bcWireOnce() {
+    if (bcWired) return; bcWired = true;
+    var cb = $('bcConnectBtn'); if (cb) cb.addEventListener('click', bcConnect);
+    var db = $('bcDisconnectBtn'); if (db) db.addEventListener('click', bcDisconnect);
+    var rb = $('bcRefreshBtn'); if (rb) rb.addEventListener('click', function () { bcFetchAll(); });
+    var sel = $('bcServerSelect'); if (sel) sel.addEventListener('change', bcFillFromSelection);
+    document.querySelectorAll('[data-bc-tab]').forEach(function (t) {
+      t.addEventListener('click', function () { bcShowTab(t.getAttribute('data-bc-tab')); });
+    });
+  }
+
+  async function loadBackupClient() {
+    bcWireOnce();
+    if (!api || typeof api.cloudGetConfig !== 'function') return;
+    try {
+      var cfg = await api.cloudGetConfig();
+      // Entry gate: while locked the config comes back empty — the
+      // form renders with no saved servers, never the saved ones.
+      bcServers = (cfg && !cfg.locked && cfg.clients) ? cfg.clients : [];
+    } catch (e) {
+      bcServers = [];
+    }
+    renderBcConnectForm();
+    if (bcConn && bcConn.backupRole !== 'none') renderBcSection(bcSection);
   }
 
   /* ---------- Map network drive ---------- */
@@ -5303,6 +5819,7 @@
         if (nav === 'jobs') showView('jobs');
         if (nav === 'dashboard') showView('dashboard');
         if (nav === 'logs') showView('logs');
+        if (nav === 'backup-client') showView('backup-client');
         if (nav === 'cloud') { showCloudPanel('home'); showView('cloud'); }
         if (nav === 'vpn') showView('vpn');
         if (nav === 'wireguard') { showView('wireguard'); showWgPanel('server'); }
@@ -5734,6 +6251,7 @@
           password: ($('cloudEditPass') || {}).value || '',
           roots: roots,
           canWrite: $('cloudEditCanWrite') ? $('cloudEditCanWrite').checked : false,
+          backupRole: ($('cloudEditBackupRole') || {}).value || undefined,
         });
         if (r && r.success) {
           var msg = 'User saved.';

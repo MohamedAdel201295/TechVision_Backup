@@ -197,6 +197,31 @@ async function info(conn) {
   return doJson(conn, 'GET', '/api/info');
 }
 
+// --- Backup Client (Phase 1): read-only server data ---
+// All five calls ride the same pinned agent, session token and
+// 15s timeout as the file calls above — no new TLS code, no new
+// trust logic. The server refuses them (403) for users without a
+// Backup role, and there are no write calls in Phase 1.
+async function backupJobs(conn) {
+  return doJson(conn, 'GET', '/api/backup/jobs');
+}
+
+async function backupHistory(conn) {
+  return doJson(conn, 'GET', '/api/backup/history');
+}
+
+async function backupLogs(conn) {
+  return doJson(conn, 'GET', '/api/backup/logs');
+}
+
+async function backupRunning(conn) {
+  return doJson(conn, 'GET', '/api/backup/running');
+}
+
+async function backupDrives(conn) {
+  return doJson(conn, 'GET', '/api/backup/drives');
+}
+
 async function list(conn, relPath) {
   return doJson(conn, 'GET', '/api/list?path=' + encodeURIComponent(relPath || ''));
 }
@@ -407,4 +432,4 @@ function parseClipboardFiles(buf) {
   return text.split('\0').map((s) => s.trim()).filter((s) => s && (/^[A-Za-z]:[\\/]/.test(s) || s.startsWith('\\\\')));
 }
 
-module.exports = { probeServer, login, logout, info, list, mkdir, remove, rename, copy, download, upload, uploadPaths, parseClipboardFiles, fingerprintOfDer, derToPem, fingerprintOfPem, CERT_MISMATCH_MESSAGE };
+module.exports = { probeServer, login, logout, info, list, mkdir, remove, rename, copy, download, upload, uploadPaths, parseClipboardFiles, fingerprintOfDer, derToPem, fingerprintOfPem, CERT_MISMATCH_MESSAGE, backupJobs, backupHistory, backupLogs, backupRunning, backupDrives };

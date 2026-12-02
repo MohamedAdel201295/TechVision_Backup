@@ -405,10 +405,104 @@ function getCloudServer() {
       // (getWgTunnelAddressStrict). Normal/Tailscale modes never
       // use this address.
       tunnelAddress: () => getWgTunnelAddressStrict(),
+      // Backup Client (Phase 1): the server's /api/backup/*
+      // endpoints read the SERVER's own Backup store through
+      // these functions — same sources the local Jobs/Logs views
+      // read (jobHistory, activeJobs, app.log). All read-only.
+      backup: {
+        listJobs: () => backupClientPublicJobs(),
+        listHistory: () => backupClientPublicHistory(),
+        getLogs: () => readAppLogLines(300),
+        listRunning: () => backupClientPublicRunning(),
+      },
     });
   }
   return cloudServer;
 }
+
+// ---------- TechVision Backup Client (Phase 1) — server-side data ----------
+// Public (client-safe) views of this machine's Backup store, for the
+// Cloud server's /api/backup/* endpoints. Every shape is a whitelist:
+// only the fields a remote viewer needs are copied out, and any key
+// whose name contains "password" is dropped at every level — a job
+// password or the Master Password can never travel to a client,
+// even if a future job field carries one. (The server strips
+// password keys a second time before sending — belt and braces.)
+function backupClientStripPasswords(value) {
+  if (Array.isArray(value)) return value.map(backupClientStripPasswords);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const k of Object.keys(value)) {
+      // A boolean flag is never a secret: zipPasswordEnabled only
+      // says a password EXISTS, so it survives — only string /
+      // object values are stripped.
+      if (/password/i.test(k) && typeof value[k] !== 'boolean') continue;
+      out[k] = backupClientStripPasswords(value[k]);
+    }
+    return out;
+  }
+  return value;
+}
+
+function backupClientPublicJobs() {
+  return (jobHistory || []).map((j) => backupClientStripPasswords({
+    id: j.id || null,
+    name: j.name || 'Unnamed Job',
+    source: j.source || null,
+    destination: j.destination || null,
+    schedule: (j.schedule && typeof j.schedule === 'object')
+      ? { enabled: !!j.schedule.enabled, type: j.schedule.type || null, time: j.schedule.time || null, days: Array.isArray(j.schedule.days) ? j.schedule.days.slice() : null }
+      : { enabled: false },
+    compression: j.compression || null,
+    allowIncremental: !!j.allowIncremental,
+    encryptionEnabled: j.encryptionEnabled === true,
+    zipPasswordEnabled: j.zipPasswordEnabled === true,
+    status: j.status || 'pending',
+    type: j.type || 'full',
+    lastRun: j.timestamp || null,
+    runCount: j.runCount || 0,
+    files: j.files || 0,
+    size: j.size || 0,
+    duration: j.duration || 0,
+  }));
+}
+
+function backupClientPublicHistory() {
+  const runs = [];
+  for (const j of (jobHistory || [])) {
+    for (const r of (j.runs || [])) {
+      runs.push(backupClientStripPasswords({
+        id: r.id || null,
+        jobId: j.id || r.jobId || null,
+        jobName: j.name || 'Unnamed Job',
+        type: r.type || 'full',
+        status: r.status || null,
+        success: !!r.success,
+        source: r.source || j.source || null,
+        destination: r.destination || j.destination || null,
+        timestamp: r.timestamp || null,
+        startedAt: r.startedAt || null,
+        origin: r.origin || null,
+        files: r.files || 0,
+        size: r.size || 0,
+        duration: r.duration || 0,
+        error: r.error || null,
+      }));
+    }
+  }
+  // Newest first — the client shows the latest runs at the top.
+  runs.sort((a, b) => String(b.timestamp || '').localeCompare(String(a.timestamp || '')));
+  return runs;
+}
+
+function backupClientPublicRunning() {
+  return Array.from(activeJobs.values()).map((a) => backupClientStripPasswords({
+    jobId: a.jobId || null,
+    name: a.name || 'Unnamed Job',
+    status: a.status || 'running',
+  }));
+}
+
 // Client sessions live in main only (tokens never reach the renderer):
 // serverId -> { host, port, certPem, token, user, root, canWrite }
 const cloudSessions = new Map();
@@ -1320,6 +1414,17 @@ function appendAppLog(level, message) {
     } catch (e) {}
     fs.appendFileSync(logPath, `[${new Date().toISOString()}] ${String(level).toUpperCase()}: ${message}\n`);
   } catch (e) { /* logging must never break a backup */ }
+}
+
+// Last `limit` non-empty lines of the central app.log, newest last.
+// Throws on a read error — callers decide what that means (the Logs
+// view reports it, the Backup Client endpoint answers 500).
+function readAppLogLines(limit) {
+  const logPath = path.join(app.getPath('userData'), '.techvision', 'app.log');
+  if (!fs.existsSync(logPath)) return [];
+  const content = fs.readFileSync(logPath, 'utf-8');
+  const lines = content.split(/\r?\n/).filter(function (l) { return l.trim().length > 0; });
+  return lines.slice(-limit);
 }
 
 // Last resort: an uncaught exception used to kill the whole app —
@@ -3158,11 +3263,7 @@ ipcMain.handle('logs-get', async () => {
   // Entry gate (Problem 5): no saved state before the master password.
   if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED', lines: [] };
   try {
-    const logPath = path.join(app.getPath('userData'), '.techvision', 'app.log');
-    if (!fs.existsSync(logPath)) return { success: true, lines: [] };
-    const content = fs.readFileSync(logPath, 'utf-8');
-    const lines = content.split(/\r?\n/).filter(function (l) { return l.trim().length > 0; });
-    return { success: true, lines: lines.slice(-500) };
+    return { success: true, lines: readAppLogLines(500) };
   } catch (e) {
     return { success: false, error: e.message, lines: [] };
   }
@@ -3617,7 +3718,7 @@ ipcMain.handle('cloud-user-add', async (event, u) => {
   // Entry gate (Problem 5): no saved state before the master password.
   if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
-    const user = getCloudServer().addUser(u.name, u.password, u.root, u.canWrite);
+    const user = getCloudServer().addUser(u.name, u.password, u.root, u.canWrite, u.backupRole);
     return { success: true, user };
   } catch (e) {
     return { success: false, error: e && e.message ? e.message : String(e) };
@@ -4099,6 +4200,42 @@ ipcMain.handle('cloud-client-list', async (event, serverId, relPath) => {
     // The auto-refresh poller needs to tell "server gone" from
     // "session dead" from "something else", without parsing toasts.
     const code = /Not signed in/i.test(msg) ? 'auth'
+      : /certificate/i.test(msg) ? 'cert'
+      : /Cannot reach the server|did not answer in time|ECONNREFUSED|ENOTFOUND|socket hang up/i.test(msg) ? 'unreachable'
+      : 'other';
+    return { success: false, error: msg, code };
+  }
+});
+
+// ---------- TechVision Backup Client (Phase 1) — read-only fetch ----------
+// One handler for the five read-only Backup sections (jobs, history,
+// logs, running, drives). It reuses the live Cloud session for the
+// server (same login, same pinned cert, same token) — a Backup
+// Client connection IS a Cloud connection. There is deliberately NO
+// write handler here and none in Phase 1: the client cannot create,
+// edit, delete, run or restore anything, and the server refuses
+// writes at the API level too (there are no write endpoints).
+ipcMain.handle('backup-client-fetch', async (event, serverId, section) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+  const conn = cloudSessions.get(serverId);
+  if (!conn) return { success: false, error: 'Not connected to this server. Connect first.', code: 'auth' };
+  const fetchers = {
+    jobs: () => cloudClient.backupJobs(conn),
+    history: () => cloudClient.backupHistory(conn),
+    logs: () => cloudClient.backupLogs(conn),
+    running: () => cloudClient.backupRunning(conn),
+    drives: () => cloudClient.backupDrives(conn),
+  };
+  const fetch = fetchers[String(section || '')];
+  if (!fetch) return { success: false, error: 'Unknown section: ' + String(section || '') };
+  try {
+    const r = await fetch();
+    return { success: true, data: r };
+  } catch (e) {
+    const msg = e && e.message ? e.message : String(e);
+    const code = /no Backup permission/i.test(msg) ? 'nopermission'
+      : /Not signed in/i.test(msg) ? 'auth'
       : /certificate/i.test(msg) ? 'cert'
       : /Cannot reach the server|did not answer in time|ECONNREFUSED|ENOTFOUND|socket hang up/i.test(msg) ? 'unreachable'
       : 'other';

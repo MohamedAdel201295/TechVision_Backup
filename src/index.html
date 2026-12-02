@@ -25,6 +25,7 @@
       <button class="nav-item" type="button" id="navNewJob"><span class="ico">＋</span> Create New Job</button>
       <button class="nav-item" type="button" id="navRestore"><span class="ico">↺</span> Restore</button>
       <button class="nav-item" type="button" data-nav="logs"><span class="ico">≣</span> Logs</button>
+      <button class="nav-item" type="button" data-nav="backup-client"><span class="ico">🖥️</span> Backup Client</button>
     </div>
     <div class="nav-group collapsed" id="navGroupCloud">
       <button class="nav-group-head" type="button" data-group="cloud"><span>Cloud</span><span class="nav-chevron">▾</span></button>
@@ -564,6 +565,16 @@
           <div><div class="t-label">Can write</div><div class="t-sub">Upload, delete, rename.</div></div>
           <label class="switch"><input type="checkbox" id="cloudEditCanWrite" checked><span class="slider"></span></label>
         </div>
+        <div class="field">
+          <label for="cloudEditBackupRole">Backup access</label>
+          <select id="cloudEditBackupRole">
+            <option value="none">None — cannot see backups</option>
+            <option value="viewer">Viewer — see jobs, history, logs and disks</option>
+            <option value="operator">Operator — Viewer, plus create, edit, run and delete (later version)</option>
+            <option value="admin">Admin — everything, plus user and disk management (later version)</option>
+          </select>
+          <div class="hint">Changing this signs the user out at once — they sign in again with the new access.</div>
+        </div>
         <div style="display:flex; gap:8px; margin-top:10px;">
           <button class="btn btn-primary" type="button" id="cloudEditSaveBtn">Save changes</button>
           <button class="btn" type="button" id="cloudEditCancelBtn">Cancel</button>
@@ -704,6 +715,70 @@
       <div id="cloudMapStatus" class="cloud-muted">Not mapped</div>
       </div>
     </div>
+  </div>
+  <div id="view-backup-client" style="display:none;">
+    <div class="view-head">
+      <h2 class="section-title" style="margin:0;">Backup Client — the server's backups, from here</h2>
+      <p style="color:var(--muted); margin:4px 0 0; font-size:13px;">Connect to the Cloud server with your Cloud user and see its backup jobs, history, logs and disks. View only — nothing here can change anything on the server.</p>
+    </div>
+    <div class="card cloud-section" id="bcConnectCard">
+      <div class="cloud-form-grid">
+        <div class="field">
+          <label for="bcServerSelect">Saved server</label>
+          <select id="bcServerSelect"></select>
+          <div class="hint">Pick a server you already saved in the Cloud Client tab, or choose "New server…" below.</div>
+        </div>
+        <div class="field">
+          <label for="bcHost">Server address</label>
+          <input type="text" id="bcHost" placeholder="e.g. 192.168.1.10 or server.ddns.net" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="bcPort">Port</label>
+          <input type="text" id="bcPort" value="8443" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="bcUser">Cloud user</label>
+          <input type="text" id="bcUser" placeholder="e.g. HR" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="bcPass">Password</label>
+          <input type="password" id="bcPass" placeholder="Leave blank to use the saved password" autocomplete="off">
+          <div class="hint">A password you type here is saved on this device after a successful sign-in, like the Cloud Client does.</div>
+        </div>
+        <div class="field">
+          <label for="bcName">Name <span class="optional">(new server only)</span></label>
+          <input type="text" id="bcName" placeholder="e.g. Office server" autocomplete="off">
+        </div>
+      </div>
+      <div id="bcFingerprintBox" style="display:none; margin-top:10px;">
+        <div class="t-label">Server certificate fingerprint (SHA-256)</div>
+        <div id="bcFingerprintText" style="word-break:break-all; font-family:monospace; font-size:12px; margin-top:4px;"></div>
+        <div class="hint">Compare it with the fingerprint shown on the server, then press Trust &amp; connect. If it changes later, this app refuses to connect until you trust the new one.</div>
+      </div>
+      <div style="display:flex; gap:8px; margin-top:12px; flex-wrap:wrap; align-items:center;">
+        <button class="btn btn-primary" type="button" id="bcConnectBtn">Connect</button>
+        <button class="btn btn-danger" type="button" id="bcDisconnectBtn" style="display:none;">Disconnect</button>
+        <button class="btn" type="button" id="bcRefreshBtn" style="display:none;">⟳ Refresh</button>
+        <span id="bcStatus" class="cloud-muted">Not connected</span>
+      </div>
+      <div id="bcRoleLine" class="cloud-muted" style="margin-top:8px; display:none;"></div>
+    </div>
+    <div class="cloud-tabs" role="tablist" id="bcTabs" style="display:none;">
+      <button class="cloud-tab active" type="button" data-bc-tab="jobs">Jobs</button>
+      <button class="cloud-tab" type="button" data-bc-tab="history">History</button>
+      <button class="cloud-tab" type="button" data-bc-tab="logs">Logs</button>
+      <button class="cloud-tab" type="button" data-bc-tab="running">Running now</button>
+      <button class="cloud-tab" type="button" data-bc-tab="drives">Disk Management</button>
+    </div>
+    <div id="bcNoPerm" class="card cloud-section" style="display:none;">
+      <h3 style="margin:0 0 4px;font-size:14px;">No Backup permission</h3>
+      <p class="cloud-muted" style="margin:0;">This Cloud user has no Backup access. Ask the server admin to grant Backup access for this user (Cloud → Server → Edit user).</p>
+    </div>
+    <div id="bcJobsWrap" class="card cloud-section" style="display:none;"></div>
+    <div id="bcHistoryWrap" class="card cloud-section" style="display:none;"></div>
+    <div id="bcLogsWrap" class="card cloud-section" style="display:none;"></div>
+    <div id="bcRunningWrap" class="card cloud-section" style="display:none;"></div>
+    <div id="bcDrivesWrap" class="card cloud-section" style="display:none;"></div>
   </div>
   <div id="view-vpn" style="display:none;">
     <div class="card vpn-hero" id="vpnHero">
