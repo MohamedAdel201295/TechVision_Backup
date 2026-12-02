@@ -54,14 +54,27 @@ Linux links the system OpenSSL explicitly (`-lcrypto` in
 `binding.gyp`): the `.node`'s `DT_NEEDED libcrypto.so.3` is
 searched before the host's global scope, so EVP calls bind to
 system OpenSSL 3.0 even when the host (Electron/BoringSSL)
-exports its own `EVP_*` symbols. On Windows the symbols come
-from `node.lib` / `electron.lib` — **verify on the Windows
-runner**: build, then run the vector test under
-`ELECTRON_RUN_AS_NODE=1 electron test-native-vectors.js`. If
-BoringSSL ever lacks `EVP_PBE_scrypt`, the fallback is to
-implement scrypt in the addon from PBKDF2-HMAC-SHA256 +
-Salsa20/8 ROMix (pure C++, testable against the same vectors)
-— do NOT fall back to JS scrypt.
+exports its own `EVP_*` symbols.
+
+Windows links a STATIC libcrypto instead: `electron.lib`
+exports NO OpenSSL symbols (GitHub Actions run #41: LNK2001
+for all 15 EVP/HMAC/RAND symbols), so `binding.gyp` links
+`<(openssl_root)/lib/libcrypto.lib`, where `openssl_root` is
+the `TV_OPENSSL_ROOT` env var — a directory containing
+`lib/libcrypto.lib` and `include/openssl/evp.h` (the headers
+are installed by the CI "Install OpenSSL headers" step).
+Static means no OpenSSL DLL is shipped; the crypto code lives
+inside the `.node`. If `TV_OPENSSL_ROOT` is unset on Windows
+the build fails with a clear error naming the variable.
+Verify on the Windows runner: build, then run the vector test
+under `ELECTRON_RUN_AS_NODE=1 electron test-native-vectors.js`.
+
+**Pure-C++ fallback:** a pure-C++ (no OpenSSL) version of the
+addon was built in Dec 2026 and abandoned — it is ~20–25x
+slower on encrypted backups (160 MB in ~41–49 s vs ~2 s with
+OpenSSL) — and exists ONLY in staging
+`~/workspace/.tvwork-planb-v2/`; it was never pushed to the
+repo. Do NOT fall back to JS scrypt.
 
 ## Shipping
 
