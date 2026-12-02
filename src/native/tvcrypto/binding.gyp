@@ -38,14 +38,27 @@
           # needs the system libs it references: ws2_32.lib (socket
           # BIOs) and bcrypt.lib (RAND via BCryptGenRandom) — both
           # evidenced in the static lib itself — plus crypt32.lib
-          # per OpenSSL's static-link recipe. Without them the link
-          # fails with unresolved externals.
+          # per OpenSSL's static-link recipe. And the dynamic CRT
+          # import libs: run #42 failed the link with 59x LNK2001
+          # (fatal LNK1120) on __imp_ CRT symbols referenced FROM
+          # libcrypto.lib objects (realloc, getenv, fopen/fread/
+          # fwrite/fseek/ftell, _time64, _gmtime64_s, strtoul,
+          # strcspn/strspn, __stdio_common_vsscanf,
+          # _beginthreadex/_endthreadex, ...). The static lib was
+          # built /MD, so its CRT calls are imports: ucrt.lib covers
+          # the Universal CRT functions, msvcrt.lib covers
+          # _beginthreadex/_endthreadex, and vcruntime.lib completes
+          # the /MD trio. Without them the link fails with unresolved
+          # externals even though there is no LNK2038 mismatch.
           'include_dirs': [ '<(openssl_root)/include' ],
           'libraries': [
             '<(openssl_root)/lib/libcrypto.lib',
             'ws2_32.lib',
             'bcrypt.lib',
             'crypt32.lib',
+            'msvcrt.lib',
+            'ucrt.lib',
+            'vcruntime.lib',
           ],
         }],
       ],
