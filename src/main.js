@@ -3001,6 +3001,12 @@ ipcMain.handle('job-get-config', async (event, jobId) => {
   }
   const jobsDir = path.join(app.getPath('userData'), '.techvision', 'jobs');
   const jobPath = path.join(jobsDir, `${jobId}.json`);
+  // Obs 2 (defence in depth): the id comes from the renderer — resolve
+  // + require inside jobsDir before reading, same isPathInsideDir
+  // pattern as job-save-config (F1). A traversal id (../cloud,
+  // job-../vault, absolute path) must never read a file outside
+  // jobsDir; it returns null exactly like a missing job.
+  if (!isPathInsideDir(jobsDir, jobPath)) return null;
   try {
     if (fs.existsSync(jobPath)) {
       const content = fs.readFileSync(jobPath, 'utf-8');
@@ -3009,6 +3015,9 @@ ipcMain.handle('job-get-config', async (event, jobId) => {
     // Old configs were saved by name (<name>.json), not by id.
     if (typeof jobId === 'string' && jobId.startsWith('job-')) {
       const byName = path.join(jobsDir, `${jobId.slice(4)}.json`);
+      // Obs 2: the by-name fallback is job-controlled too
+      // (job-../../cloud) — same containment check before reading.
+      if (!isPathInsideDir(jobsDir, byName)) return null;
       if (fs.existsSync(byName)) return JSON.parse(fs.readFileSync(byName, 'utf-8'));
     }
     return null;
