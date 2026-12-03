@@ -753,8 +753,8 @@
   }
 
   function syncCloudNav() {
-    document.querySelectorAll('[data-nav="cloud-local"], [data-nav="cloud-server"], [data-nav="cloud-client"], [data-nav="cloud-mapdrive"]').forEach(function (b) { b.classList.remove('active'); });
-    if (cloudPanel === 'local' || cloudPanel === 'server' || cloudPanel === 'client' || cloudPanel === 'mapdrive') {
+    document.querySelectorAll('[data-nav="cloud-server"], [data-nav="cloud-client"], [data-nav="cloud-mapdrive"]').forEach(function (b) { b.classList.remove('active'); });
+    if (cloudPanel === 'server' || cloudPanel === 'client' || cloudPanel === 'mapdrive') {
       var btn = document.querySelector('[data-nav="cloud-' + cloudPanel + '"]');
       if (btn) btn.classList.add('active');
     }
@@ -775,7 +775,7 @@
     var resView = $('view-restore');
     if (resView && resView.style.display !== 'none') { showView(wizardReturnView || 'dashboard'); return; }
     var cloudView = $('view-cloud');
-    if (cloudView && cloudView.style.display !== 'none' && (cloudPanel === 'local' || cloudPanel === 'server' || cloudPanel === 'client' || cloudPanel === 'mapdrive')) { showCloudPanel('home'); return; }
+    if (cloudView && cloudView.style.display !== 'none' && (cloudPanel === 'server' || cloudPanel === 'client' || cloudPanel === 'mapdrive')) { showCloudPanel('home'); return; }
     showView('dashboard');
   }
 
@@ -1361,7 +1361,7 @@
   var cloudCfg = null;           // last cloud-get-config result
   var cloudSelectedUser = null;  // server user whose card is selected (shows Delete + Edit)
   var cloudEditingUser = null;   // server user open in the Edit form, if any
-  var cloudPanel = 'home';       // 'home' | 'local' | 'server' | 'client' | 'mapdrive'
+  var cloudPanel = 'home';       // 'home' | 'server' | 'client' | 'mapdrive'
   var wgPanel = 'server';        // 'server' | 'nat' — WireGuard tabs
   var cloudSelected = null;      // saved server record being connected to
   var cloudPendingProbe = null;  // { fingerprint, certPem, changed } awaiting trust
@@ -1392,7 +1392,6 @@
       }
       renderCloudOpenMode();
       renderCloudHome();
-      if (cloudPanel === 'local') renderCloudLocal();
       if (cloudPanel === 'server') renderCloudServer();
       if (cloudPanel === 'client') renderCloudClientList();
       if (cloudPanel === 'mapdrive') renderMapdrivePanel();
@@ -1427,11 +1426,9 @@
     // The "your own remote drive" intro belongs to the Cloud home only —
     // inside Server/Client it is just a repeated sentence above the panel.
     var ht = $('cloudViewHeadText'); if (ht) ht.style.display = panel === 'home' ? '' : 'none';
-    var lp = $('cloudLocalPanel'); if (lp) lp.style.display = panel === 'local' ? '' : 'none';
     var sp = $('cloudServerPanel'); if (sp) sp.style.display = panel === 'server' ? '' : 'none';
     var cp = $('cloudClientPanel'); if (cp) cp.style.display = panel === 'client' ? '' : 'none';
     var mp = $('cloudMapPanel'); if (mp) mp.style.display = panel === 'mapdrive' ? '' : 'none';
-    if (panel === 'local') renderCloudLocal();
     if (panel === 'server') renderCloudServer();
     if (panel === 'mapdrive') renderMapdrivePanel();
     if (panel === 'client') {
@@ -1452,7 +1449,7 @@
       var ov = document.querySelector('[data-nav="cloud"]');
       if (ov) ov.classList.add('active');
     }
-    setBackTitle(panel === 'local' ? 'Cloud — Local' : panel === 'server' ? 'Cloud — Server' : panel === 'client' ? 'Cloud — Client' : panel === 'mapdrive' ? 'Cloud — Map network' : 'Cloud');
+    setBackTitle(panel === 'server' ? 'Cloud — Server' : panel === 'client' ? 'Cloud — Client' : panel === 'mapdrive' ? 'Cloud — Map network' : 'Cloud');
   }
 
   function renderCloudHome() {
@@ -1465,17 +1462,6 @@
     }
     var sp = $('cloudServerModePort'); if (sp) sp.textContent = String(s.port || 8443);
     var su = $('cloudServerModeUsers'); if (su) su.textContent = String((s.users || []).length);
-    var lb = $('cloudLocalModeBadge');
-    if (lb) {
-      // Local is the shared listener on the LAN, not the Cloud app
-      // alone: the badge says Running while EITHER app serves (the
-      // Backup server shares this address, port and certificate).
-      var listening = !!(s.bindInfo && s.bindInfo.listenAddress);
-      lb.textContent = listening ? 'Running' : 'Stopped';
-      lb.className = 'pill ' + (listening ? 'pill-completed' : 'pill-pending');
-    }
-    var la = $('cloudLocalModeAddr'); if (la) la.textContent = (s.lanIPs && s.lanIPs.length) ? s.lanIPs[0] : '—';
-    var lpo = $('cloudLocalModePort'); if (lpo) lpo.textContent = String(s.port || 8443);
     var cb = $('cloudClientModeBadge');
     var _liveCount = Object.keys(cloudConns).length;
     if (cb) {
@@ -1765,38 +1751,6 @@
       return 'Listening on 0.0.0.0:' + p + ' — the Cloud server ' + gateText(bindInfo.cloudMode) + '; the Backup server ' + gateText(bindInfo.backupMode) + '.';
     }
     return 'Listening on ' + bindInfo.listenAddress + ':' + p + ' — the Cloud server ' + gateText(bindInfo.cloudMode) + '; the Backup server ' + gateText(bindInfo.backupMode) + '.';
-  }
-
-  /* Local tab (Phase 2): the same-network way into this computer's
-     own server — LAN address + port + fingerprint, straight from
-     the server config (no new endpoint: the Local tab reads what
-     cloud-get-config already returns). */
-  function renderCloudLocal() {
-    if (!cloudCfg) return;
-    var s = cloudCfg.server || {};
-    // Local is the shared listener on the LAN, not the Cloud app
-    // alone: Running while EITHER app serves (the Backup server
-    // shares this address, port and certificate). Showing the
-    // Cloud app's pill here would say Stopped while the Backup
-    // server is answering on the LAN.
-    var listening = !!(s.bindInfo && s.bindInfo.listenAddress);
-    var pill = $('cloudLocalPill');
-    if (pill) {
-      pill.textContent = listening ? 'Running' : 'Stopped';
-      pill.className = 'pill ' + (listening ? 'pill-completed' : 'pill-pending');
-    }
-    var ips = (s.lanIPs && s.lanIPs.length) ? s.lanIPs : (cloudDetectedAddresses && cloudDetectedAddresses.lanIPs) || [];
-    var addr = $('cloudLocalAddr'); if (addr) addr.textContent = ips.length ? ips.join(', ') : '—';
-    var port = $('cloudLocalPort'); if (port) port.textContent = String(s.port || 8443);
-    var info = $('cloudLocalInfo');
-    if (info) {
-      info.textContent = listening
-        ? (ips.length ? ('Running — open it from any computer on the same network at ' + ips[0] + ':' + (s.port || 8443)) : 'Running — detect your addresses to see the LAN address.')
-        : 'Not running — start the Cloud or Backup server first.';
-    }
-    var fp = $('cloudLocalFingerprint'); if (fp) fp.textContent = s.fingerprint || '—';
-    var bl = $('cloudLocalBindLine'); if (bl) bl.textContent = bindListenText(s.bindInfo, s.port, s.bindInfo && s.bindInfo.listenerLanOnly);
-    var btn = $('cloudLocalConnectBtn'); if (btn) btn.disabled = !listening || !ips.length;
   }
 
   function renderCloudServer() {
@@ -7285,7 +7239,6 @@
         // (No 'wireguard-nat' item: it was a duplicate shortcut to the
         // same Site-to-Site panel — removed in round 2 #2.)
         if (nav === 'cloud-server') { showCloudPanel('server'); setModule('cloud'); }
-        if (nav === 'cloud-local') { showCloudPanel('local'); setModule('cloud'); }
         if (nav === 'cloud-client') { showCloudPanel('client'); setModule('cloud'); }
         if (nav === 'cloud-mapdrive') { showCloudPanel('mapdrive'); setModule('cloud'); }
       });
@@ -7590,33 +7543,6 @@
     if (crb) crb.addEventListener('click', function () { playManualRefreshAnim(); loadCloud(); });
     var cms = $('cloudModeServer');
     if (cms) cms.addEventListener('click', function () { showCloudPanel('server'); });
-    var cml = $('cloudModeLocal');
-    if (cml) cml.addEventListener('click', function () { showCloudPanel('local'); });
-    var clc = $('cloudLocalConnectBtn');
-    if (clc) clc.addEventListener('click', function () {
-      // Open the Client tab prefilled for this server on the LAN:
-      // Local mode + the first LAN address + the shared port. The
-      // user still types their own user + password there.
-      var s = (cloudCfg && cloudCfg.server) || {};
-      var ips = (s.lanIPs && s.lanIPs.length) ? s.lanIPs : (cloudDetectedAddresses && cloudDetectedAddresses.lanIPs) || [];
-      if (!ips.length) { toast('No LAN address yet', 'Detect your addresses first — there is no LAN address to connect to.', 'error'); return; }
-      setClientAccess('local');
-      var h = $('cloudClientHost'); if (h) h.value = ips[0];
-      var p = $('cloudClientPort'); if (p) p.value = String(s.port || 8443);
-      showCloudPanel('client');
-    });
-    var cld = $('cloudLocalDetectBtn');
-    if (cld) cld.addEventListener('click', async function () {
-      if (!api || typeof api.cloudDetectIP !== 'function') return cloudMissing();
-      try {
-        cld.disabled = true; cld.textContent = 'Detecting…';
-        cloudDetectedAddresses = await api.cloudDetectIP();
-        await loadCloud();
-      } catch (e) { toast('Detect error', e && e.message ? e.message : 'Could not detect addresses.', 'error'); }
-      finally { cld.disabled = false; cld.textContent = 'Detect my addresses'; }
-    });
-    var cls = $('cloudLocalServerBtn');
-    if (cls) cls.addEventListener('click', function () { showCloudPanel('server'); });
     var cmc = $('cloudModeClient');
     if (cmc) cmc.addEventListener('click', function () { showCloudPanel('client'); });
     var css = $('cloudServerStartBtn');

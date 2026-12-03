@@ -31,7 +31,6 @@
     <div class="nav-group collapsed" id="navGroupCloud">
       <button class="nav-group-head" type="button" data-group="cloud"><span>Cloud</span><span class="nav-chevron">▾</span></button>
       <button class="nav-item" type="button" data-nav="cloud"><span class="ico">☁</span> Overview</button>
-      <button class="nav-item" type="button" data-nav="cloud-local"><span class="ico">🏠</span> Local</button>
       <button class="nav-item" type="button" data-nav="cloud-server"><span class="ico">🖥️</span> Server</button>
       <button class="nav-item" type="button" data-nav="cloud-client"><span class="ico">💻</span> Client</button>
       <button class="nav-item" type="button" data-nav="cloud-mapdrive"><span class="ico">🗺️</span> Map network</button>
@@ -428,21 +427,11 @@
     </div>
     <div class="cloud-tabs" role="tablist">
       <button class="cloud-tab active" type="button" data-cloud-tab="home">Overview</button>
-      <button class="cloud-tab" type="button" data-cloud-tab="local">Local</button>
       <button class="cloud-tab" type="button" data-cloud-tab="server">Server</button>
       <button class="cloud-tab" type="button" data-cloud-tab="client">Client</button>
       <button class="cloud-tab" type="button" data-cloud-tab="mapdrive">Map network</button>
     </div>
     <div class="cloud-modes" id="cloudModes">
-      <button class="cloud-mode-card" type="button" id="cloudModeLocal">
-        <div class="cloud-mode-top"><span class="cloud-mode-ico">🏠</span><span class="pill pill-pending" id="cloudLocalModeBadge">Stopped</span></div>
-        <div class="cloud-mode-title">Local</div>
-        <div class="cloud-mode-sub">Open this computer's server from the same network — no internet, no VPN.</div>
-        <dl class="cloud-facts">
-          <div><dt>LAN address</dt><dd id="cloudLocalModeAddr">—</dd></div>
-          <div><dt>Port</dt><dd id="cloudLocalModePort">8443</dd></div>
-        </dl>
-      </button>
       <button class="cloud-mode-card" type="button" id="cloudModeServer">
         <div class="cloud-mode-top"><span class="cloud-mode-ico">🖥️</span><span class="pill pill-pending" id="cloudServerModeBadge">Stopped</span></div>
         <div class="cloud-mode-title">Server</div>
@@ -462,35 +451,6 @@
           <div><dt>Saved servers</dt><dd id="cloudClientModeCount">0</dd></div>
         </dl>
       </button>
-    </div>
-    <!-- Local (Phase 2, 2026-12-03): the same-network way into this
-         computer's own server — direct from the program itself, no
-         Tailscale, no WireGuard, no internet. It shows the server's
-         LAN address + port (and fingerprint) and opens the Client
-         tab prefilled with that address, so a computer on the same
-         network reaches the server in one click. -->
-    <div id="cloudLocalPanel" style="display:none;">
-      <div class="card cloud-section cloud-server-status">
-        <div class="cloud-status-row">
-          <span class="pill pill-pending" id="cloudLocalPill">Stopped</span>
-          <span id="cloudLocalInfo" class="cloud-muted">Not running</span>
-        </div>
-        <div class="cloud-facts-grid">
-          <div class="cloud-fact"><div class="t-label">LAN address</div><div class="cloud-fact-value" id="cloudLocalAddr">—</div></div>
-          <div class="cloud-fact"><div class="t-label">Port</div><div class="cloud-fact-value" id="cloudLocalPort">8443</div></div>
-          <div class="cloud-fact"><div class="t-label">Protocol</div><div class="cloud-fact-value">HTTPS</div></div>
-        </div>
-        <div class="hint" id="cloudLocalBindLine" style="margin-top:8px;"></div>
-        <div class="cloud-facts-grid" style="margin-top:8px;">
-          <div class="cloud-fact"><div class="t-label">Server fingerprint (SHA-256)</div><div class="cloud-fact-value" id="cloudLocalFingerprint" style="word-break:break-all; font-size:12px;">—</div></div>
-        </div>
-        <p class="cloud-muted" style="margin:10px 0 0; font-size:13px;">This is your own server, on this network: any computer on the same network opens it with the LAN address + port above. No Tailscale, no WireGuard, no internet and no port forwarding — the server never leaves the network.</p>
-        <div style="display:flex; gap:8px; margin-top:12px; flex-wrap:wrap;">
-          <button class="btn btn-primary" type="button" id="cloudLocalConnectBtn">Connect as a client</button>
-          <button class="btn btn-ghost" type="button" id="cloudLocalDetectBtn">Detect my addresses</button>
-          <button class="btn btn-ghost" type="button" id="cloudLocalServerBtn">Server settings</button>
-        </div>
-      </div>
     </div>
     <div id="cloudServerPanel" class="cloud-server-grid" style="display:none;">
       <div class="card cloud-section cloud-server-status">
