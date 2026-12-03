@@ -2178,14 +2178,16 @@ class BackupEngine {
         if (lst.isSymbolicLink()) {
           // Resolve the target to decide: directory link -> skip
           // (prevents loops and escaping the source tree); file link
-          // -> back up the target's content under the link's name.
+          // -> skipped too (F5), like the directory case — the
+          // engine used to back up the target's content under the
+          // link's name, following the link out of the source tree.
           let targetIsDir = false;
           try { targetIsDir = fs.statSync(fullPath).isDirectory(); } catch (e) { targetIsDir = false; }
           if (targetIsDir) {
             this.log('warn', `Skipped symlinked directory: ${fullPath}`);
             continue;
           }
-          files.push(fullPath);
+          this.log('warn', `Skipped symlinked file: ${fullPath}`);
           continue;
         }
 
