@@ -1206,3 +1206,15 @@ body[data-theme="light"] .log-box { background: #0f1e2e; }
 .bc-note { color: var(--muted); font-size: 13px; margin: 0 0 10px; }
 .bc-table tbody tr { cursor: default; }
 .bc-table tbody tr:hover { background: transparent; }
+
+/* ---------- Backup Client (Phase 2) ---------- */
+.bc-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.bc-explorer-list { max-height: 300px; overflow-y: auto; border: 1px solid var(--border); border-radius: 6px; margin-bottom: 10px; }
+.bc-explorer-row { display: block; width: 100%; text-align: left; padding: 7px 10px; background: none; border: none; border-bottom: 1px solid var(--border); color: var(--text); cursor: pointer; font-size: 13px; }
+.bc-explorer-row:hover { background: var(--surface-3); }
+.bc-explorer-row:last-child { border-bottom: none; }
+.bc-conflict { background: var(--warning-bg); color: var(--warning); border: 1px solid var(--warning); border-radius: 6px; padding: 10px 12px; font-size: 13px; margin-bottom: 10px; white-space: pre-wrap; }
+.bc-progress { min-width: 140px; }
+.bc-progress-bar { height: 8px; border-radius: 4px; background: var(--surface-3); overflow: hidden; }
+.bc-progress-fill { height: 100%; border-radius: 4px; background: var(--info); }
+.bc-progress-text { font-size: 12px; color: var(--muted); margin-top: 3px; }

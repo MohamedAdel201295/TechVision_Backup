@@ -159,7 +159,17 @@ function doJson(conn, method, apiPath, body) {
         if (tooBig) return reject(new Error('Server response is too large.'));
         let obj = {};
         try { obj = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch (e) { /* keep {} */ }
-        if (res.statusCode >= 400) return reject(new Error((obj && obj.error) || ('Server error ' + res.statusCode)));
+        // Phase 2: the caller may need the status and the body, not
+        // just the message — a 409 edit conflict carries the current
+        // job, a 501 disk op carries "unsupported". Attach them to
+        // the error (additive: existing callers only read .message).
+        if (res.statusCode >= 400) {
+          const err = new Error((obj && obj.error) || ('Server error ' + res.statusCode));
+          err.status = res.statusCode;
+          err.data = obj;
+          if (obj && obj.message) err.serverMessage = obj.message;
+          return reject(err);
+        }
         resolve(obj);
       });
     });
@@ -220,6 +230,61 @@ async function backupRunning(conn) {
 
 async function backupDrives(conn) {
   return doJson(conn, 'GET', '/api/backup/drives');
+}
+
+// --- Backup Client (Phase 2): writes + explore + audit + disks ---
+// Same pinned agent / session / timeout as the reads above. The
+// server refuses forbidden commands with 403 and stale edits with
+// 409 (the current job rides on the error as err.data.job —
+// backupUpdateJob surfaces it instead of throwing, so the UI can
+// show "changed by someone else, review before saving").
+async function backupExplore(conn, relPath) {
+  return doJson(conn, 'GET', '/api/backup/explore?path=' + encodeURIComponent(relPath || ''));
+}
+
+async function backupGetJob(conn, jobId) {
+  return doJson(conn, 'GET', '/api/backup/jobs/' + encodeURIComponent(jobId));
+}
+
+async function backupCreateJob(conn, job) {
+  return doJson(conn, 'POST', '/api/backup/jobs', job);
+}
+
+async function backupUpdateJob(conn, jobId, job) {
+  try {
+    return await doJson(conn, 'PUT', '/api/backup/jobs/' + encodeURIComponent(jobId), job);
+  } catch (e) {
+    if (e && e.status === 409) return { conflict: true, error: e.message, job: (e.data && e.data.job) || null };
+    throw e;
+  }
+}
+
+async function backupDeleteJob(conn, jobId) {
+  return doJson(conn, 'DELETE', '/api/backup/jobs/' + encodeURIComponent(jobId));
+}
+
+async function backupRunJob(conn, jobId) {
+  return doJson(conn, 'POST', '/api/backup/jobs/' + encodeURIComponent(jobId) + '/run');
+}
+
+async function backupStopJob(conn, jobId) {
+  return doJson(conn, 'POST', '/api/backup/jobs/' + encodeURIComponent(jobId) + '/stop');
+}
+
+async function backupRestoreJob(conn, jobId, destination) {
+  return doJson(conn, 'POST', '/api/backup/jobs/' + encodeURIComponent(jobId) + '/restore', { destination });
+}
+
+async function backupAudit(conn) {
+  return doJson(conn, 'GET', '/api/backup/audit');
+}
+
+async function backupDisks(conn) {
+  return doJson(conn, 'GET', '/api/backup/disks');
+}
+
+async function backupDiskOp(conn, op, body) {
+  return doJson(conn, 'POST', '/api/backup/disks/' + encodeURIComponent(op), body || {});
 }
 
 async function list(conn, relPath) {
@@ -432,4 +497,4 @@ function parseClipboardFiles(buf) {
   return text.split('\0').map((s) => s.trim()).filter((s) => s && (/^[A-Za-z]:[\\/]/.test(s) || s.startsWith('\\\\')));
 }
 
-module.exports = { probeServer, login, logout, info, list, mkdir, remove, rename, copy, download, upload, uploadPaths, parseClipboardFiles, fingerprintOfDer, derToPem, fingerprintOfPem, CERT_MISMATCH_MESSAGE, backupJobs, backupHistory, backupLogs, backupRunning, backupDrives };
+module.exports = { probeServer, login, logout, info, list, mkdir, remove, rename, copy, download, upload, uploadPaths, parseClipboardFiles, fingerprintOfDer, derToPem, fingerprintOfPem, CERT_MISMATCH_MESSAGE, backupJobs, backupHistory, backupLogs, backupRunning, backupDrives, backupExplore, backupGetJob, backupCreateJob, backupUpdateJob, backupDeleteJob, backupRunJob, backupStopJob, backupRestoreJob, backupAudit, backupDisks, backupDiskOp };

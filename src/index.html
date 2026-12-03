@@ -719,7 +719,7 @@
   <div id="view-backup-client" style="display:none;">
     <div class="view-head">
       <h2 class="section-title" style="margin:0;">Backup Client — the server's backups, from here</h2>
-      <p style="color:var(--muted); margin:4px 0 0; font-size:13px;">Connect to the Cloud server with your Cloud user and see its backup jobs, history, logs and disks. View only — nothing here can change anything on the server.</p>
+      <p style="color:var(--muted); margin:4px 0 0; font-size:13px;">Connect to the Cloud server with your Cloud user and manage its backup jobs, history, logs and disks. What you can do depends on your Backup role: Viewer reads only, Operator can create, edit, run, stop, delete and restore, Admin can also read the Audit Log and manage the server's disks. Everything runs on the server — never on this machine.</p>
     </div>
     <div class="card cloud-section" id="bcConnectCard">
       <div class="cloud-form-grid">
@@ -769,6 +769,7 @@
       <button class="cloud-tab" type="button" data-bc-tab="logs">Logs</button>
       <button class="cloud-tab" type="button" data-bc-tab="running">Running now</button>
       <button class="cloud-tab" type="button" data-bc-tab="drives">Disk Management</button>
+      <button class="cloud-tab" type="button" data-bc-tab="audit" id="bcAuditTab" style="display:none;">Audit Log</button>
     </div>
     <div id="bcNoPerm" class="card cloud-section" style="display:none;">
       <h3 style="margin:0 0 4px;font-size:14px;">No Backup permission</h3>
@@ -779,6 +780,150 @@
     <div id="bcLogsWrap" class="card cloud-section" style="display:none;"></div>
     <div id="bcRunningWrap" class="card cloud-section" style="display:none;"></div>
     <div id="bcDrivesWrap" class="card cloud-section" style="display:none;"></div>
+    <div id="bcAuditWrap" class="card cloud-section" style="display:none;"></div>
+  </div>
+  <!-- Backup Client (Phase 2): job form, server folder picker, restore, confirm, disk ops -->
+  <div class="backdrop" id="bcBackdrop" style="display:none;"></div>
+  <div class="confirm-modal" id="bcJobModal" role="dialog" aria-labelledby="bcJobTitle" style="display:none; max-width:640px;">
+    <h3 id="bcJobTitle">New backup job (on the server)</h3>
+    <p class="bc-note">This job is created on the server. Source and destination are folders on the server — never on this machine.</p>
+    <div id="bcJobConflict" class="bc-conflict" style="display:none;"></div>
+    <div class="field">
+      <label for="bcJobName">Job name</label>
+      <input type="text" id="bcJobName" placeholder="e.g. HR files" autocomplete="off">
+    </div>
+    <div class="field">
+      <label for="bcJobSource">Source folder (on the server)</label>
+      <div style="display:flex; gap:8px;">
+        <input type="text" id="bcJobSource" placeholder="Pick from the server…" autocomplete="off" style="flex:1;">
+        <button class="btn" type="button" id="bcJobBrowseSource">Browse…</button>
+      </div>
+    </div>
+    <div class="field">
+      <label for="bcJobDest">Destination folder (on the server)</label>
+      <div style="display:flex; gap:8px;">
+        <input type="text" id="bcJobDest" placeholder="Pick from the server…" autocomplete="off" style="flex:1;">
+        <button class="btn" type="button" id="bcJobBrowseDest">Browse…</button>
+      </div>
+    </div>
+    <div class="cloud-form-grid">
+      <div class="field">
+        <label for="bcJobCompression">Compression</label>
+        <select id="bcJobCompression">
+          <option value="standard">Standard</option>
+          <option value="advanced">Advanced</option>
+          <option value="none">None — files stored as-is</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>&nbsp;</label>
+        <label style="font-weight:normal;"><input type="checkbox" id="bcJobIncremental"> Allow incremental (changed files only after the first run)</label>
+      </div>
+    </div>
+    <div class="field">
+      <label style="font-weight:normal;"><input type="checkbox" id="bcJobSchedEnabled"> Schedule this job</label>
+    </div>
+    <div id="bcJobSchedFields" style="display:none;">
+      <div class="cloud-form-grid">
+        <div class="field">
+          <label for="bcJobSchedFreq">How often</label>
+          <select id="bcJobSchedFreq">
+            <option value="Daily">Daily</option>
+            <option value="Weekly">Weekly</option>
+            <option value="Monthly">Monthly</option>
+            <option value="Custom">Custom days</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="bcJobSchedTime">Time (24-hour)</label>
+          <input type="text" id="bcJobSchedTime" value="02:00" autocomplete="off">
+        </div>
+      </div>
+      <div class="field" id="bcJobSchedDays" style="display:none;">
+        <label>Days</label>
+        <div id="bcJobSchedDaysRow"></div>
+      </div>
+    </div>
+    <div class="field">
+      <label style="font-weight:normal;"><input type="checkbox" id="bcJobEnc"> Encrypt the backup (TechVision-only AES-256-GCM)</label>
+    </div>
+    <div id="bcJobEncFields" style="display:none;">
+      <div class="cloud-form-grid">
+        <div class="field">
+          <label for="bcJobEncPw">Backup password</label>
+          <input type="password" id="bcJobEncPw" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="bcJobEncPw2">Confirm backup password</label>
+          <input type="password" id="bcJobEncPw2" autocomplete="off">
+        </div>
+      </div>
+      <p class="bc-note" id="bcJobEncHint">The password is sent once over the secure channel and stored in the server's vault. It is never shown again.</p>
+    </div>
+    <div class="field">
+      <label style="font-weight:normal;"><input type="checkbox" id="bcJobZip"> Protect the ZIP with a password</label>
+    </div>
+    <div id="bcJobZipFields" style="display:none;">
+      <div class="cloud-form-grid">
+        <div class="field">
+          <label for="bcJobZipPw">ZIP password</label>
+          <input type="password" id="bcJobZipPw" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="bcJobZipPw2">Confirm ZIP password</label>
+          <input type="password" id="bcJobZipPw2" autocomplete="off">
+        </div>
+      </div>
+    </div>
+    <div class="confirm-actions">
+      <button class="btn btn-primary" type="button" id="bcJobSave">Save job</button>
+      <button class="btn btn-ghost" type="button" id="bcJobCancel">Cancel</button>
+    </div>
+  </div>
+  <div class="confirm-modal" id="bcExplorerModal" role="dialog" aria-labelledby="bcExplorerTitle" style="display:none; max-width:640px;">
+    <h3 id="bcExplorerTitle">Pick a folder on the server</h3>
+    <p class="bc-note" id="bcExplorerNote">Only folders on the server are shown — never this machine's folders.</p>
+    <div style="display:flex; gap:8px; margin-bottom:8px;">
+      <input type="text" id="bcExplorerPath" autocomplete="off" style="flex:1;" readonly>
+      <button class="btn" type="button" id="bcExplorerUp">↑ Up</button>
+    </div>
+    <div id="bcExplorerList" class="bc-explorer-list"></div>
+    <div class="confirm-actions">
+      <button class="btn btn-primary" type="button" id="bcExplorerPick">Use this folder</button>
+      <button class="btn btn-ghost" type="button" id="bcExplorerCancel">Cancel</button>
+    </div>
+  </div>
+  <div class="confirm-modal" id="bcRestoreModal" role="dialog" aria-labelledby="bcRestoreTitle" style="display:none; max-width:560px;">
+    <h3 id="bcRestoreTitle">Restore on the server</h3>
+    <p class="bc-note" id="bcRestoreText">The backup is restored to a folder on the server itself. Nothing is downloaded to this machine.</p>
+    <div class="field">
+      <label for="bcRestoreDest">Restore to (folder on the server)</label>
+      <div style="display:flex; gap:8px;">
+        <input type="text" id="bcRestoreDest" placeholder="Pick from the server…" autocomplete="off" style="flex:1;">
+        <button class="btn" type="button" id="bcRestoreBrowse">Browse…</button>
+      </div>
+    </div>
+    <div class="confirm-actions">
+      <button class="btn btn-primary" type="button" id="bcRestoreGo">Restore</button>
+      <button class="btn btn-ghost" type="button" id="bcRestoreCancel">Cancel</button>
+    </div>
+  </div>
+  <div class="confirm-modal" id="bcConfirmModal" role="alertdialog" aria-labelledby="bcConfirmTitle" style="display:none; max-width:520px;">
+    <h3 id="bcConfirmTitle">Are you sure?</h3>
+    <p id="bcConfirmText"></p>
+    <div class="confirm-actions">
+      <button class="btn btn-danger" type="button" id="bcConfirmOk">Yes, do it</button>
+      <button class="btn btn-ghost" type="button" id="bcConfirmCancel">Cancel</button>
+    </div>
+  </div>
+  <div class="confirm-modal" id="bcDiskModal" role="dialog" aria-labelledby="bcDiskTitle" style="display:none; max-width:560px;">
+    <h3 id="bcDiskTitle">Disk operation</h3>
+    <p class="bc-note" id="bcDiskText"></p>
+    <div id="bcDiskBody"></div>
+    <div class="confirm-actions">
+      <button class="btn btn-danger" type="button" id="bcDiskGo">Do it</button>
+      <button class="btn btn-ghost" type="button" id="bcDiskCancel">Cancel</button>
+    </div>
   </div>
   <div id="view-vpn" style="display:none;">
     <div class="card vpn-hero" id="vpnHero">

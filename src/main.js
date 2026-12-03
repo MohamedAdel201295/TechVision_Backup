@@ -409,12 +409,25 @@ function getCloudServer() {
       // endpoints read the SERVER's own Backup store through
       // these functions — same sources the local Jobs/Logs views
       // read (jobHistory, activeJobs, app.log). All read-only.
+      // Phase 2 adds the write side: create / edit / delete / run
+      // / stop / restore, executed here on the server's own engine
+      // and job store, so a remote run is identical to a local one.
       backup: {
         listJobs: () => backupClientPublicJobs(),
         listHistory: () => backupClientPublicHistory(),
         getLogs: () => readAppLogLines(300),
         listRunning: () => backupClientPublicRunning(),
+        getJob: (id) => backupClientGetJob(id),
+        createJob: (config, passwords) => backupClientCreateJob(config, passwords),
+        updateJob: (id, config, rev, passwords) => backupClientUpdateJob(id, config, rev, passwords),
+        deleteJob: (id) => backupClientDeleteJob(id),
+        runJob: (id) => backupClientRunJob(id),
+        stopJob: (id) => backupClientStopJob(id),
+        restoreJob: (id, destination) => backupClientRestoreJob(id, destination),
       },
+      // Phase 2: the persistent Backup Audit Log lives next to
+      // cloud.json (backup-audit.json).
+      backupAuditFile: path.join(app.getPath('userData'), '.techvision', 'backup-audit.json'),
     });
   }
   return cloudServer;
@@ -450,13 +463,25 @@ function backupClientPublicJobs() {
     name: j.name || 'Unnamed Job',
     source: j.source || null,
     destination: j.destination || null,
+    // Phase 2 fix (found while wiring the client edit form): the
+    // public shape reported `type: j.schedule.type`, but the local
+    // schedule shape carries `frequency` ('Daily' | 'Weekly' |
+    // 'Monthly' | 'Custom') — so type was always null and the
+    // client Jobs table could never show the frequency. Report
+    // `frequency` (and keep `type` as an alias for old clients).
+    // `rev` is the edit-conflict revision: bumped on every save.
+    rev: (typeof j.rev === 'number' ? j.rev : 0),
+    updatedAt: j.updatedAt || null,
     schedule: (j.schedule && typeof j.schedule === 'object')
-      ? { enabled: !!j.schedule.enabled, type: j.schedule.type || null, time: j.schedule.time || null, days: Array.isArray(j.schedule.days) ? j.schedule.days.slice() : null }
+      ? { enabled: !!j.schedule.enabled, frequency: j.schedule.frequency || null, type: j.schedule.frequency || null, time: j.schedule.time || null, days: Array.isArray(j.schedule.days) ? j.schedule.days.slice() : null }
       : { enabled: false },
     compression: j.compression || null,
+    compress: j.compress !== undefined ? !!j.compress : undefined,
     allowIncremental: !!j.allowIncremental,
     encryptionEnabled: j.encryptionEnabled === true,
     zipPasswordEnabled: j.zipPasswordEnabled === true,
+    includePatterns: Array.isArray(j.includePatterns) ? j.includePatterns.slice() : undefined,
+    excludePatterns: Array.isArray(j.excludePatterns) ? j.excludePatterns.slice() : undefined,
     status: j.status || 'pending',
     type: j.type || 'full',
     lastRun: j.timestamp || null,
@@ -464,6 +489,7 @@ function backupClientPublicJobs() {
     files: j.files || 0,
     size: j.size || 0,
     duration: j.duration || 0,
+    lastBackupPath: (j.result && j.result.backup_path) || null,
   }));
 }
 
@@ -496,11 +522,299 @@ function backupClientPublicHistory() {
 }
 
 function backupClientPublicRunning() {
-  return Array.from(activeJobs.values()).map((a) => backupClientStripPasswords({
+  // Phase 2: each running backup carries its live progress (see
+  // recordRunProgress), and server-side restores in flight ride
+  // along as kind 'restore' so the client sees them the same way.
+  const runs = Array.from(activeJobs.values()).map((a) => backupClientStripPasswords({
+    kind: 'backup',
     jobId: a.jobId || null,
     name: a.name || 'Unnamed Job',
     status: a.status || 'running',
+    progress: a.progress || null,
   }));
+  for (const r of activeRestores.values()) {
+    runs.push(backupClientStripPasswords({
+      kind: 'restore',
+      restoreId: r.id,
+      jobId: r.jobId || null,
+      name: r.name || 'Unnamed Job',
+      status: r.status || 'running',
+      progress: r.progress || null,
+      destination: r.destination || null,
+      files: r.files || 0,
+      error: r.error || null,
+    }));
+  }
+  return runs;
+}
+
+// Full (edit-form) view of one job: the template as saved on disk,
+// with its revision — the client wizard edits from this, never from
+// the summary list. Passwords are stripped by the caller (the
+// server strips again before sending); the flags stay so the form
+// can show "a password is set" without ever seeing the value.
+function backupClientGetJob(id) {
+  const job = (jobHistory || []).find((j) => j.id === id) || null;
+  if (!job) return null;
+  const tpl = normalizeJobObject(Object.assign({}, job, { loaded: true }));
+  if (!tpl) return null;
+  tpl.rev = (typeof job.rev === 'number' ? job.rev : 0);
+  tpl.updatedAt = job.updatedAt || null;
+  return tpl;
+}
+
+// The vault key the SERVER side may use for job passwords: the
+// unlocked Master Password key when the gate is open, else the
+// scheduler key (set when the master password was entered once
+// since app start). Null means the vault cannot be written — a
+// password job created from a client then fails with a clear
+// VAULT_LOCKED error instead of saving a job whose password is
+// lost. Same fallback resolveBackupPassword already uses.
+function serverVaultKey() {
+  return vaultKey || schedulerVaultKey || null;
+}
+
+// ---------- Backup Client (Phase 2) — provider: writes ----------
+// These run the server's own engine and job store, so a remote run
+// is identical to a local one. They all refuse while the server's
+// Master Password gate is closed (SERVER_LOCKED): the in-memory job
+// store only exists while unlocked, and a parallel locked-mode store
+// would bypass the gate's deliberate blanking and go stale against
+// the scheduler's lockedSchedules. The client shows the message and
+// the user unlocks on the server machine — the normal serving state
+// is unlocked (the plan: password jobs run "after first unlock on
+// the server itself"). Stop is the exception: it needs no job store
+// and no vault key — a run in flight keeps its engine while locked,
+// and stopping it must work (the local Stop button has no gate
+// check either).
+const SERVER_LOCKED_MESSAGE = 'The server\'s Master Password gate is locked. Unlock it on the server machine first, then try again.';
+function backupClientGateCheck() {
+  if (!isGateOpen()) return { error: 'SERVER_LOCKED', message: SERVER_LOCKED_MESSAGE };
+  return null;
+}
+
+function backupClientCreateJob(config, passwords) {
+  const gate = backupClientGateCheck();
+  if (gate) return Promise.resolve(gate);
+  const pw = passwords || {};
+  const key = serverVaultKey();
+  if ((config.encryptionEnabled || config.zipPasswordEnabled) && !key) {
+    return Promise.resolve({ error: 'SERVER_LOCKED', message: SERVER_LOCKED_MESSAGE });
+  }
+  const id = 'job-' + Date.now().toString(36) + '-' + require('crypto').randomBytes(4).toString('hex');
+  if ((jobHistory || []).some((j) => j.id === id)) return Promise.resolve({ error: 'Could not create the job. Try again.' });
+  const cfg = Object.assign({}, config, { id: id });
+  return saveJobTemplate(cfg).then((saved) => {
+    if (!saved || !saved.success) return { error: (saved && saved.error) || 'Could not save the job.' };
+    if (cfg.encryptionEnabled && pw.encryptionPassword) {
+      try { vault.storeJobPassword(app.getPath('userData'), key, id, pw.encryptionPassword); }
+      catch (e) { return { error: 'Job saved, but the backup password could not be stored: ' + e.message }; }
+    }
+    if (cfg.zipPasswordEnabled && pw.zipPassword) {
+      try { vault.storeSecret(app.getPath('userData'), key, 'job-zip-password:' + id, pw.zipPassword); }
+      catch (e) { return { error: 'Job saved, but the ZIP password could not be stored: ' + e.message }; }
+    }
+    return { job: backupClientGetJob(id) };
+  });
+}
+
+function backupClientUpdateJob(id, config, rev, passwords) {
+  const gate = backupClientGateCheck();
+  if (gate) return Promise.resolve(gate);
+  const job = (jobHistory || []).find((j) => j.id === id);
+  if (!job) return Promise.resolve({ error: 'Job not found.' });
+  const currentRev = (typeof job.rev === 'number' ? job.rev : 0);
+  if (rev !== currentRev) return Promise.resolve({ conflict: true, job: backupClientGetJob(id) });
+  const pw = passwords || {};
+  const key = serverVaultKey();
+  const wasEncrypted = job.encryptionEnabled === true;
+  const wasZip = job.zipPasswordEnabled === true;
+  // A password job keeps its stored password unless a new one is
+  // explicitly given — but an enabled flag with NO stored password
+  // anywhere is a broken job: refuse before saving, so the edit
+  // cannot silently create one.
+  if (config.encryptionEnabled && !pw.encryptionPassword) {
+    if (!key) return Promise.resolve({ error: 'SERVER_LOCKED', message: SERVER_LOCKED_MESSAGE });
+    if (!vault.hasJobPassword(app.getPath('userData'), key, id)) {
+      return Promise.resolve({ error: 'This job is encrypted but no backup password is saved for it. Enter a new backup password.' });
+    }
+  }
+  if (config.zipPasswordEnabled && !pw.zipPassword) {
+    if (!key) return Promise.resolve({ error: 'SERVER_LOCKED', message: SERVER_LOCKED_MESSAGE });
+    if (!vault.hasSecret(app.getPath('userData'), key, 'job-zip-password:' + id)) {
+      return Promise.resolve({ error: 'This job has a ZIP password but none is saved for it. Enter a new ZIP password.' });
+    }
+  }
+  const cfg = Object.assign({}, config, { id: id });
+  // The server keeps the stored patterns when an update omits the
+  // pattern keys (validateBackupJobConfig leaves them out of the
+  // config): carry them here, so the saved template keeps them too
+  // instead of dropping the keys. An explicit [] is a real clear
+  // and passes through untouched (the key is present).
+  if (cfg.includePatterns === undefined) cfg.includePatterns = Array.isArray(job.includePatterns) ? job.includePatterns.slice() : [];
+  if (cfg.excludePatterns === undefined) cfg.excludePatterns = Array.isArray(job.excludePatterns) ? job.excludePatterns.slice() : [];
+  return saveJobTemplate(cfg).then((saved) => {
+    if (!saved || !saved.success) return { error: (saved && saved.error) || 'Could not save the job.' };
+    try {
+      if (config.encryptionEnabled && pw.encryptionPassword) vault.storeJobPassword(app.getPath('userData'), key, id, pw.encryptionPassword);
+      if (!config.encryptionEnabled && wasEncrypted) vault.removeJobPassword(app.getPath('userData'), key, id);
+      if (config.zipPasswordEnabled && pw.zipPassword) vault.storeSecret(app.getPath('userData'), key, 'job-zip-password:' + id, pw.zipPassword);
+      if (!config.zipPasswordEnabled && wasZip) vault.removeSecret(app.getPath('userData'), key, 'job-zip-password:' + id);
+    } catch (e) {
+      return { error: 'Job saved, but the password could not be updated: ' + e.message };
+    }
+    return { job: backupClientGetJob(id) };
+  });
+}
+
+function backupClientDeleteJob(id) {
+  const gate = backupClientGateCheck();
+  if (gate) return gate;
+  // deleteJobById is shared with the local Jobs view: template +
+  // history + waiting + schedule all go (delete means delete).
+  // Vault passwords are left alone, exactly as a local delete
+  // leaves them — they are keyed by the deleted job's id and are
+  // never returned to any client.
+  return deleteJobById(id);
+}
+
+async function backupClientRunJob(id) {
+  const gate = backupClientGateCheck();
+  if (gate) return gate;
+  const job = (jobHistory || []).find((j) => j.id === id);
+  if (!job) return { error: 'Job not found.' };
+  const jobName = job.name || 'Unnamed Job';
+  // Same pre-flight as the local job-run-backup handler: never run
+  // the same job twice, resolve removable drives first, resolve
+  // passwords from the vault. The run itself starts in the
+  // background (fire-and-forget): the HTTP call returns at once
+  // with { started / queued } and the client polls /api/backup/
+  // running for live progress — a run outlasts the 15s client
+  // timeout, so awaiting it here would always fail the call.
+  if (isJobActiveOrQueued(jobName, job.id)) {
+    return { error: 'ALREADY_RUNNING', message: 'A backup of "' + jobName + '" is already running.' };
+  }
+  const src = await driveResolver.resolvePathAsync(jobPathValue(job.source), job.sourceDriveMatch || job.sourceVolumeLabel || null);
+  const dst = await driveResolver.resolvePathAsync(jobPathValue(job.destination), job.destinationDriveMatch || job.destinationVolumeLabel || null);
+  if (!jobHistory.includes(job)) return { error: 'Job was deleted or changed before the backup started.' };
+  const missing = !src.found ? { which: 'source', res: src } : ((!dst.found && dst.drivePresent === false) ? { which: 'destination', res: dst } : null);
+  if (missing) {
+    const errText = (missing.which === 'source' ? 'Source' : 'Destination') + ' drive not found: ' + missing.res.path + ' — plug the disk back in and run again.';
+    appendAppLog('error', 'Manual backup "' + jobName + '" FAILED: ' + errText);
+    return { error: 'SOURCE_DRIVE_NOT_FOUND', message: errText };
+  }
+  const backupConfig = {
+    name: job.name,
+    source: src.remapped ? src.path : job.source,
+    destination: dst.remapped ? dst.path : job.destination,
+    compression: job.compression,
+    compress: job.compress,
+    encryptionEnabled: job.encryptionEnabled === true,
+    zipPasswordEnabled: job.zipPasswordEnabled === true,
+    allowIncremental: job.allowIncremental,
+    includePatterns: job.includePatterns,
+    excludePatterns: job.excludePatterns,
+    id: job.id,
+    options: job.options || {}
+  };
+  if (backupConfig.encryptionEnabled) {
+    const p = resolveBackupPassword(backupConfig);
+    if (!p) return { error: 'ENCRYPTION_PASSWORD_REQUIRED', message: 'This backup is encrypted and no password is saved on the server. Unlock the vault on the server machine and try again.' };
+    backupConfig.encryptionPassword = p;
+  }
+  if (backupConfig.zipPasswordEnabled) {
+    const zp = resolveZipPassword(backupConfig);
+    if (!zp) return { error: 'ZIP_PASSWORD_REQUIRED', message: 'This backup has a ZIP password and none is saved on the server. Unlock the vault on the server machine and try again.' };
+    backupConfig.zipPassword = zp;
+  }
+  const useIncremental = backupConfig.allowIncremental === true && (job.runCount > 0 || (job.runs && job.runs.length > 0));
+  const runType = useIncremental ? 'incremental' : 'full';
+  if (isJobActiveOrQueued(jobName, job.id)) {
+    return { error: 'ALREADY_RUNNING', message: 'A backup of "' + jobName + '" is already running.' };
+  }
+  if (isBackupRunning() || backupQueue.length) {
+    enqueueBackup({ kind: 'manual-job', job: job, backupConfig: backupConfig, runType: runType });
+    return { started: false, queued: true, name: jobName, runType: runType };
+  }
+  runManualJobBackup(job, backupConfig, runType).catch((e) => {
+    console.error('[BackupClient] Remote run failed:', e && e.message ? e.message : e);
+  });
+  return { started: true, queued: false, name: jobName, runType: runType };
+}
+
+function backupClientStopJob(id) {
+  // No gate check (see the note on backupClientGateCheck): stopping
+  // reuses the existing cancellation path exactly.
+  return stopJobById(id);
+}
+
+async function backupClientRestoreJob(id, destination) {
+  const gate = backupClientGateCheck();
+  if (gate) return gate;
+  const job = (jobHistory || []).find((j) => j.id === id);
+  if (!job) return { error: 'Job not found.' };
+  const jobName = job.name || 'Unnamed Job';
+  const backupPath = job.result && job.result.backup_path;
+  if (!backupPath) return { error: 'This job has no backup to restore yet. Run it first.' };
+  if (!fs.existsSync(backupPath)) return { error: 'The backup file is missing on the server: ' + backupPath };
+  let restorePassword = null;
+  if (job.encryptionEnabled === true) {
+    restorePassword = resolveBackupPassword({ id: job.id, encryptionEnabled: true });
+    if (!restorePassword) return { error: 'ENCRYPTION_PASSWORD_REQUIRED', message: 'This backup is encrypted and no password is saved on the server. Unlock the vault on the server machine and try again.' };
+  }
+  let restoreZipPassword = null;
+  if (job.zipPasswordEnabled === true) {
+    restoreZipPassword = resolveZipPassword({ id: job.id, zipPasswordEnabled: true });
+    if (!restoreZipPassword) return { error: 'ZIP_PASSWORD_REQUIRED', message: 'This backup also has a ZIP password and none is saved on the server. Unlock the vault on the server machine and try again.' };
+  }
+  // The restore runs in the background on the SERVER (same engine
+  // as a local restore) and reports into activeRestores, so the
+  // client polls its progress — a restore outlasts the 15s client
+  // timeout, so awaiting it here would always fail the call. The
+  // destination is a folder ON THE SERVER: nothing is ever sent to
+  // the employee's machine.
+  const restoreId = 'restore-' + Date.now().toString(36) + '-' + require('crypto').randomBytes(4).toString('hex');
+  const rec = {
+    id: restoreId, jobId: job.id, name: jobName, status: 'running',
+    destination: destination, startedAt: new Date().toISOString(),
+    progress: { pct: 0, filesDone: 0, filesTotal: 0, currentFile: '' },
+    files: 0, error: null,
+  };
+  activeRestores.set(restoreId, rec);
+  const engine = new RestoreEngine({ metaDir: getBackupMetaDir() });
+  engine.restore_all(backupPath, destination, restorePassword, {
+    zipPassword: restoreZipPassword,
+    // The engine keys the moved manifest by the raw id the run used
+    // (backupConfig.id = job.id) — pass the id, not the name, or the
+    // restore finds no manifest and restores unverified.
+    jobKeyRaw: job.id || job.name || null,
+    onProgress: (p) => {
+      const r = activeRestores.get(restoreId);
+      if (!r || !p) return;
+      r.progress = {
+        pct: (p.filesTotal > 0 && typeof p.filesDone === 'number') ? Math.round(100 * p.filesDone / p.filesTotal) : (r.progress && r.progress.pct) || 0,
+        filesDone: p.filesDone || 0,
+        filesTotal: p.filesTotal || 0,
+        currentFile: p.currentFile || '',
+      };
+    },
+  }).then((result) => {
+    const r = activeRestores.get(restoreId);
+    if (!r) return;
+    if (result && result.success === false) {
+      r.status = 'failed';
+      r.error = (result.errors && result.errors[0]) || 'Restore failed.';
+    } else {
+      r.status = 'completed';
+      r.files = (result && result.files_restored) || 0;
+      r.progress = { pct: 100, filesDone: r.files, filesTotal: r.files, currentFile: '' };
+      try { recordRestoreDir(destination); } catch (e) {}
+    }
+  }).catch((e) => {
+    const r = activeRestores.get(restoreId);
+    if (r) { r.status = 'failed'; r.error = e && e.message ? e.message : String(e); }
+  });
+  return { started: true, restoreId: restoreId, name: jobName };
 }
 
 // Client sessions live in main only (tokens never reach the renderer):
@@ -907,7 +1221,33 @@ const activeJobs = new Map();
 // scheduled path, after the record in the manual paths) so a
 // finished run never stays registered.
 const activeEngines = new Map();
+// Backup Client (Phase 2): server-side restores in flight, keyed by
+// restore id. Same shape idea as activeJobs (status + progress), so
+// the client's Running tab shows a restore's live progress too.
+// Finished restores stay here (status completed/failed) until the
+// next one starts, so a client polling after the run still sees the
+// outcome instead of an empty list.
+const activeRestores = new Map();
 let jobHistory = [];
+
+// Backup Client (Phase 2): record one engine progress tick on the
+// matching activeJobs entry, so the server's /api/backup/running
+// payload carries live progress (pct, files, bytes) and the client
+// can poll it. Additive only: local flows never read a.progress
+// except the Jobs details bar, which already handles its absence.
+function recordRunProgress(runKey, p) {
+  const a = activeJobs.get(runKey);
+  if (!a || !p || typeof p !== 'object') return;
+  a.progress = {
+    pct: typeof p.pct === 'number' ? p.pct : 0,
+    phase: p.phase || '',
+    currentFile: p.currentFile || '',
+    filesDone: p.filesDone || 0,
+    filesTotal: p.filesTotal || 0,
+    bytesDone: p.bytesDone || 0,
+    bytesTotal: p.bytesTotal || 0,
+  };
+}
 // Locked-gate schedules (2026-12-02): job templates loaded from disk
 // while the Master Password gate is closed, so password-less scheduled
 // jobs can run on time. A SEPARATE list from jobHistory, never merged
@@ -1182,6 +1522,12 @@ function normalizeJobObject(job, defaultType = 'full') {
     error: job.error || null,
     runCount: job.runCount ?? (Array.isArray(job.runs) ? job.runs.length : 0),
     loaded: job.loaded || false,
+    // Backup Client (Phase 2): the edit-conflict revision, bumped
+    // on every save. Survives load/save like lastScheduledRun — a
+    // restart must not reset it to 0, or two editors could both
+    // pass with the same stale rev.
+    rev: (typeof job.rev === 'number' ? job.rev : 0),
+    updatedAt: job.updatedAt || null,
     // Name of the template file this job was loaded from, when it
     // was loaded from one (set by loadStoredJobs / job-save-config).
     // Delete uses it to remove the job's own file BY NAME instead of
@@ -1321,6 +1667,11 @@ function mergeJobEntries(entries) {
       // persist write failed once) must never rewind the job.
       if (entry.lastScheduledRun && (!job.lastScheduledRun || entry.lastScheduledRun > job.lastScheduledRun)) job.lastScheduledRun = entry.lastScheduledRun;
       if (entry.templateFile) job.templateFile = entry.templateFile;
+      // Backup Client (Phase 2): the edit revision survives a
+      // restart the same way — keep the NEWEST rev, so a template
+      // merged after its run records never rewinds it.
+      if (typeof entry.rev === 'number' && entry.rev > (job.rev || 0)) job.rev = entry.rev;
+      if (entry.updatedAt && (!job.updatedAt || entry.updatedAt > job.updatedAt)) job.updatedAt = entry.updatedAt;
       if (!job.runs.length) {
         job.status = entry.status || 'pending';
         job.type = 'template';
@@ -2304,6 +2655,10 @@ async function executeScheduledBackup(job, resolved) {
     // is created only when the app itself already runs elevated;
     // otherwise locked files are skipped, as before.
     engine.vssProvider = createVssProvider({ interactive: false });
+    // Backup Client (Phase 2): a scheduled run reports live
+    // progress into its activeJobs entry too, so the client sees
+    // it — the scheduled path never had an onProgress before.
+    engine.onProgress = (p) => { recordRunProgress(jobId, p); };
     const result = useIncremental ? await engine.run_incremental_backup() : await engine.run_full_backup();
     const jobRecord = {
       id: jobId, name: job.name, type: useIncremental ? 'incremental' : 'full',
@@ -2551,6 +2906,7 @@ async function runManualBackup(event, jobConfig, jobName, type) {
   // carries the job id/name so the Jobs details progress bar can
   // match the event to the running job (dictation #2).
   engine.onProgress = (p) => {
+    recordRunProgress(jobId, p);
     try { if (event.sender && !event.sender.isDestroyed()) event.sender.send('backup-progress', Object.assign({}, p, { jobId: jobConfig.id || null, jobName })); } catch (e) {}
   };
 
@@ -3115,9 +3471,15 @@ ipcMain.handle('get-drives', async () => {
   try { return await driveResolver.listDrives(); } catch (e) { return []; }
 });
 
-ipcMain.handle('job-save-config', async (event, jobConfig) => {
-  // Entry gate (Problem 5): no saved state before the master password.
-  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+// Save a job template to disk + the in-memory list. Shared by the
+// local wizard (job-save-config) and the Backup Client provider
+// (backupClientCreateJob / backupClientUpdateJob) — one code path
+// for both, so a remote save can never drift from a local one.
+// The caller must already have validated the config; password
+// values are stripped here again, belt and braces. Every save
+// bumps the edit-conflict revision (rev) and stamps updatedAt.
+// Returns { success, path, error }.
+async function saveJobTemplate(jobConfig) {
   // A job password must never reach disk in a job file: strip every
   // password field before writing, whatever the caller sent.
   if (jobConfig) {
@@ -3158,6 +3520,27 @@ ipcMain.handle('job-save-config', async (event, jobConfig) => {
     const prev = jobHistory.find(j => j.id === fileId);
     if (prev && prev.lastScheduledRun) jobConfig.lastScheduledRun = prev.lastScheduledRun;
   }
+  // Same idea for include/exclude patterns: a re-save (edit) must
+  // not wipe them — an update that omits the pattern keys (or the
+  // local wizard, which never sends excludePatterns at all) carries
+  // no patterns, so without this an edit would silently clear them.
+  // Carry over the in-memory values when the config has none. An
+  // explicit [] is a real clear and is never overwritten here (the
+  // key is present, so this does not run).
+  if (jobConfig.includePatterns === undefined) {
+    const prevP = jobHistory.find(j => j.id === fileId);
+    if (prevP && Array.isArray(prevP.includePatterns)) jobConfig.includePatterns = prevP.includePatterns.slice();
+  }
+  if (jobConfig.excludePatterns === undefined) {
+    const prevP = jobHistory.find(j => j.id === fileId);
+    if (prevP && Array.isArray(prevP.excludePatterns)) jobConfig.excludePatterns = prevP.excludePatterns.slice();
+  }
+  // Backup Client (Phase 2): every save bumps the edit-conflict
+  // revision. The previous in-memory value wins over a rev the
+  // caller carried — a caller must never set the next rev itself.
+  const prevForRev = jobHistory.find(j => j.id === fileId);
+  jobConfig.rev = (prevForRev && typeof prevForRev.rev === 'number' ? prevForRev.rev : (typeof jobConfig.rev === 'number' ? jobConfig.rev : 0)) + 1;
+  jobConfig.updatedAt = new Date().toISOString();
   try {
     // Atomic write: a torn job file used to load as a corrupt template
     // (or fail to load at all) after a crash mid-save.
@@ -3222,6 +3605,12 @@ ipcMain.handle('job-save-config', async (event, jobConfig) => {
     console.error(`[Main] Failed to save job config:`, e.message);
     return { success: false, error: e.message };
   }
+}
+
+ipcMain.handle('job-save-config', async (event, jobConfig) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+  return saveJobTemplate(jobConfig);
 });
 
 ipcMain.handle('job-list-stored', async () => {
@@ -4240,6 +4629,51 @@ ipcMain.handle('backup-client-fetch', async (event, serverId, section) => {
       : /Cannot reach the server|did not answer in time|ECONNREFUSED|ENOTFOUND|socket hang up/i.test(msg) ? 'unreachable'
       : 'other';
     return { success: false, error: msg, code };
+  }
+});
+
+// ---------- TechVision Backup Client (Phase 2) — write commands ----------
+// One handler for every mutating Backup Client command. The server
+// enforces the Backup role on each one (403 for a forbidden role,
+// 409 for a stale edit, 501 for disk mutation on a non-Windows
+// server) — the renderer only carries the command and shows the
+// answer. A 409 from updateJob arrives as a normal result (with the
+// current job), never as a throw, so the UI can show the conflict.
+ipcMain.handle('backup-client-command', async (event, serverId, action, payload) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+  const conn = cloudSessions.get(serverId);
+  if (!conn) return { success: false, error: 'Not connected to this server. Connect first.', code: 'auth' };
+  const p = (payload && typeof payload === 'object') ? payload : {};
+  const commands = {
+    explore: () => cloudClient.backupExplore(conn, p.path || ''),
+    getJob: () => cloudClient.backupGetJob(conn, p.jobId),
+    createJob: () => cloudClient.backupCreateJob(conn, p.job || {}),
+    updateJob: () => cloudClient.backupUpdateJob(conn, p.jobId, p.job || {}),
+    deleteJob: () => cloudClient.backupDeleteJob(conn, p.jobId),
+    runJob: () => cloudClient.backupRunJob(conn, p.jobId),
+    stopJob: () => cloudClient.backupStopJob(conn, p.jobId),
+    restoreJob: () => cloudClient.backupRestoreJob(conn, p.jobId, p.destination),
+    audit: () => cloudClient.backupAudit(conn),
+    disks: () => cloudClient.backupDisks(conn),
+    diskOp: () => cloudClient.backupDiskOp(conn, p.op, p.body || {}),
+  };
+  const cmd = commands[String(action || '')];
+  if (!cmd) return { success: false, error: 'Unknown command: ' + String(action || '') };
+  try {
+    const r = await cmd();
+    if (r && r.conflict) return { success: false, conflict: true, error: r.error || 'This job was changed by someone else.', job: r.job || null, code: 'conflict' };
+    return { success: true, data: r };
+  } catch (e) {
+    const msg = (e && e.serverMessage) || (e && e.message ? e.message : String(e));
+    const code = /SERVER_LOCKED/i.test(msg) ? 'serverlocked'
+      : /no Backup permission|may not/i.test(msg) ? 'nopermission'
+      : /Not signed in/i.test(msg) ? 'auth'
+      : /certificate/i.test(msg) ? 'cert'
+      : /Cannot reach the server|did not answer in time|ECONNREFUSED|ENOTFOUND|socket hang up/i.test(msg) ? 'unreachable'
+      : (e && e.status === 501) ? 'unsupported'
+      : 'other';
+    return { success: false, error: msg, code: code };
   }
 });
 
@@ -6188,6 +6622,7 @@ async function runManualJobBackup(job, backupConfig, runType) {
     // progress bar matches it to the selected job. Same payload
     // shape as the manual runs, plus the identity.
     engine.onProgress = (p) => {
+      recordRunProgress(runJobId, p);
       try { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('backup-progress', Object.assign({}, p, { jobId: job.id || null, jobName })); } catch (e) {}
     };
     engine.logger = true;
@@ -6315,7 +6750,12 @@ ipcMain.handle('job-run-backup', async (event, jobId) => {
 // through the engine's cancel flag, deletes the partial artifact
 // and records the run as 'cancelled'. Stopping a job that is not
 // running is NOT_RUNNING, not an error.
-ipcMain.handle('job-stop-backup', async (event, jobId) => {
+// Stop a running backup. Shared by the local Stop button
+// (job-stop-backup) and the Backup Client provider
+// (backupClientStopJob) — one code path, so a remote stop cancels
+// through the exact same engine cancel flag as a local one.
+// Returns { success, stopped, error }. NOT_RUNNING is not an error.
+function stopJobById(jobId) {
   let name = null;
   if (jobId) {
     const job = jobHistory.find((j) => j.id === jobId);
@@ -6331,6 +6771,10 @@ ipcMain.handle('job-stop-backup', async (event, jobId) => {
   }
   if (!stopped) return { success: false, error: 'NOT_RUNNING' };
   return { success: true, stopped: stopped };
+}
+
+ipcMain.handle('job-stop-backup', async (event, jobId) => {
+  return stopJobById(jobId);
 });
 
 ipcMain.handle('job-restore', async (event, jobId) => {
@@ -6377,9 +6821,17 @@ ipcMain.handle('job-restore', async (event, jobId) => {
   return { success: result.success, files_restored: result.files_restored || 0, errors: result.errors || [] };
 });
 
-ipcMain.handle('job-delete', async (event, jobId) => {
-  // Entry gate (Problem 5): no saved state before the master password.
-  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+// Delete a job completely (template + history + waiting + schedule)
+// — delete means delete. Shared by the local Jobs view (job-delete)
+// and the Backup Client provider (backupClientDeleteJob): one code
+// path, so a remote delete removes exactly what a local delete
+// removes. Returns { success, error }. Note the local handler
+// gates on the Master Password, and
+// the provider re-checks the gate too (backupClientDeleteJob
+// refuses with SERVER_LOCKED while the gate is closed) — delete is
+// gate-refused like the other writes; only Stop is exempt, because
+// it needs no job store and no vault key.
+function deleteJobById(jobId) {
   // Round 2 #13: the template file is NOT always named after the
   // job's id or name. job-save-config names it <fileId>.json where
   // fileId is the id the wizard generated — but a job folded from
@@ -6504,6 +6956,12 @@ ipcMain.handle('job-delete', async (event, jobId) => {
     saveWaitingState(); notifyJobsUpdated(); return { success: true };
   }
   return { success: false, error: 'Job not found' };
+}
+
+ipcMain.handle('job-delete', async (event, jobId) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+  return deleteJobById(jobId);
 });
 
 function promptRestoreDir() {

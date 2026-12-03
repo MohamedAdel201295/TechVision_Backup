@@ -19,7 +19,10 @@ const https = require('https');
 const stream = require('stream');
 // Backup Client (Phase 1): server drive enumeration for the
 // read-only Disk Management screen (GET /api/backup/drives).
+// Backup Client (Phase 2): full Server Disk Management
+// (backup-disks.js) and the Audit Log.
 const backupDrives = require('./backup-drives.js');
+const backupDisks = require('./backup-disks.js');
 // Lazy: the app must still open when this package is missing (e.g. a
 // source checkout where `npm install` was not run yet). The server
 // refuses to start with a clear message instead of crashing the app.
@@ -55,6 +58,113 @@ const LOCKOUT_MS = 10 * 60 * 1000;
 const DAV_AUTH_CACHE_TTL_MS = 5 * 60 * 1000;
 const DAV_AUTH_CACHE_MAX = 128;
 const MAX_JSON_BYTES = 1024 * 1024;
+const MAX_AUDIT_ENTRIES = 1000;
+
+// --- Backup Client (Phase 2): job-config validation ---
+// The server never trusts a client-built job: every field is
+// validated here before the provider sees it. Returns { error } or
+// { config, passwords } where config is the whitelisted job shape
+// (no password values in it) and passwords carries the two optional
+// job passwords separately, so they can be stored in the server
+// vault without ever being written to a job file or a log.
+// `isUpdate` relaxes the password rule: editing a password job
+// keeps its stored password unless a new one is explicitly given.
+// It also relaxes the pattern rule the same way: an update that
+// omits a pattern key keeps the stored patterns (key-absent means
+// "keep", only a present key — even an empty one — replaces them).
+// Schedule shape is the local one (see job-wizard.js / the
+// scheduler in main.js): { enabled, frequency: Daily | Weekly |
+// Monthly | Custom, time: 'HH:MM', days: [0..6] for Custom }.
+// `type` is accepted as an alias for `frequency` (the Phase 1
+// public job shape reported it as `type`).
+const BACKUP_COMPRESSIONS = ['none', 'standard', 'advanced'];
+const BACKUP_FREQUENCIES = ['Daily', 'Weekly', 'Monthly', 'Custom'];
+function validateBackupJobConfig(body, isUpdate) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return { error: 'Job is required.' };
+  const name = String(body.name == null ? '' : body.name).trim();
+  if (!name) return { error: 'Job name is required.' };
+  if (name.length > 128) return { error: 'Job name must be at most 128 characters.' };
+  const source = String(body.source == null ? '' : body.source).trim();
+  const destination = String(body.destination == null ? '' : body.destination).trim();
+  if (!source) return { error: 'Source folder is required.' };
+  if (!destination) return { error: 'Destination folder is required.' };
+  if (!path.isAbsolute(source)) return { error: 'Source must be an absolute path on the server.' };
+  if (!destination || !path.isAbsolute(destination)) return { error: 'Destination must be an absolute path on the server.' };
+  if (path.normalize(source) === path.normalize(destination)) return { error: 'Source and destination must be different folders.' };
+  const compression = String(body.compression == null || body.compression === '' ? 'standard' : body.compression).trim().toLowerCase();
+  if (BACKUP_COMPRESSIONS.indexOf(compression) < 0) return { error: 'Compression must be one of: none, standard, advanced.' };
+  const scheduleIn = (body.schedule && typeof body.schedule === 'object') ? body.schedule : {};
+  const enabled = !!scheduleIn.enabled;
+  let frequency = 'Daily';
+  if (scheduleIn.frequency !== undefined && scheduleIn.frequency !== null && String(scheduleIn.frequency) !== '') {
+    frequency = String(scheduleIn.frequency).trim();
+  } else if (scheduleIn.type !== undefined && scheduleIn.type !== null && String(scheduleIn.type) !== '') {
+    frequency = String(scheduleIn.type).trim();
+  }
+  const freqNorm = BACKUP_FREQUENCIES.find((f) => f.toLowerCase() === frequency.toLowerCase());
+  if (!freqNorm) return { error: 'Schedule frequency must be one of: Daily, Weekly, Monthly, Custom.' };
+  const time = String(scheduleIn.time == null || scheduleIn.time === '' ? '02:00' : scheduleIn.time).trim();
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) return { error: 'Schedule time must be HH:MM (24-hour).' };
+  let days = [];
+  if (Array.isArray(scheduleIn.days)) {
+    days = scheduleIn.days.map((d) => Number(d)).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6);
+    if (days.length !== scheduleIn.days.length) return { error: 'Schedule days must be numbers 0 (Sunday) to 6 (Saturday).' };
+  }
+  if (enabled && freqNorm === 'Custom' && !days.length) return { error: 'A custom schedule needs at least one day selected.' };
+  const patterns = (v, what) => {
+    if (v === undefined || v === null) return [];
+    if (!Array.isArray(v)) return { error: what + ' must be a list.' };
+    if (v.length > 50) return { error: what + ' must have at most 50 entries.' };
+    for (const p of v) {
+      if (typeof p !== 'string' || !p.trim() || p.length > 256) return { error: what + ' entries must be non-empty text (max 256 characters).' };
+    }
+    return v.map((p) => p.trim());
+  };
+  // Update semantics for patterns: a key the update OMITS entirely
+  // keeps the job's stored patterns — the provider merges the config
+  // over the stored job, so a config without the key leaves them
+  // alone. Only a key that is PRESENT replaces them, so an explicit
+  // [] still clears. Without this, every edit from a client that
+  // does not send patterns (the Backup Client form has no pattern
+  // fields) silently wiped them. Creates always get both keys
+  // (empty when omitted). Key-absent is NOT the same as
+  // key-present-empty: never treat a missing key as "clear".
+  const incPresent = body.includePatterns !== undefined;
+  const excPresent = body.excludePatterns !== undefined;
+  const inc = patterns(body.includePatterns, 'Include patterns');
+  if (inc && inc.error) return { error: inc.error };
+  const exc = patterns(body.excludePatterns, 'Exclude patterns');
+  if (exc && exc.error) return { error: exc.error };
+  const encryptionEnabled = body.encryptionEnabled === true;
+  const zipPasswordEnabled = body.zipPasswordEnabled === true;
+  const passwords = {};
+  if (typeof body.encryptionPassword === 'string' && body.encryptionPassword) passwords.encryptionPassword = body.encryptionPassword;
+  if (typeof body.zipPassword === 'string' && body.zipPassword) passwords.zipPassword = body.zipPassword;
+  if (!isUpdate) {
+    if (encryptionEnabled && !passwords.encryptionPassword) return { error: 'This job is encrypted: a backup password is required.' };
+    if (encryptionEnabled && passwords.encryptionPassword.length < 1) return { error: 'This job is encrypted: a backup password is required.' };
+    if (zipPasswordEnabled && !passwords.zipPassword) return { error: 'This job has a ZIP password: enter one.' };
+  }
+  if (passwords.encryptionPassword !== undefined && passwords.encryptionPassword.length > 256) return { error: 'Backup password is too long.' };
+  if (passwords.zipPassword !== undefined && passwords.zipPassword.length > 256) return { error: 'ZIP password is too long.' };
+  const config = {
+    name: name,
+    source: path.normalize(source),
+    destination: path.normalize(destination),
+    compression: compression,
+    compress: compression !== 'none',
+    allowIncremental: body.allowIncremental === true,
+    encryptionEnabled: encryptionEnabled,
+    zipPasswordEnabled: zipPasswordEnabled,
+    schedule: { enabled: enabled, frequency: freqNorm, time: time, days: days },
+  };
+  // Pattern keys are added only when present (or on create, where
+  // they default to []): an update that omits a key leaves it out
+  // of the config, so the stored patterns survive the merge.
+  if (incPresent || !isUpdate) config.includePatterns = inc;
+  if (excPresent || !isUpdate) config.excludePatterns = exc;
+  return { config: config, passwords: passwords };
+}
 // Largest single upload the server accepts. A client streaming past
 // this gets a 413 and the partial file is deleted.
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024 * 1024;
@@ -74,6 +184,11 @@ const MAX_UPLOAD_BYTES = 10 * 1024 * 1024 * 1024;
 // now so Phase 2 can enforce them without a migration.
 const BACKUP_ROLES = ['none', 'viewer', 'operator', 'admin'];
 const BACKUP_VIEW_ROLES = ['viewer', 'operator', 'admin'];
+// Phase 2: who may CHANGE things. Viewer is view-only; Operator
+// does everything except user management and full Disk Management
+// (but CAN delete, by approved decision); Admin does everything.
+const BACKUP_WRITE_ROLES = ['operator', 'admin'];
+const BACKUP_ADMIN_ROLES = ['admin'];
 function backupRoleOf(user) {
   const r = user && typeof user.backupRole === 'string' ? user.backupRole.trim().toLowerCase() : '';
   return BACKUP_ROLES.indexOf(r) >= 0 ? r : 'none';
@@ -375,12 +490,18 @@ class CloudServer {
   //   returning sanitized data from the server's own Backup store).
   //   Absent (e.g. in unit tests that construct the server bare),
   //   the /api/backup/* endpoints answer 503 instead of crashing.
+  //   backupAuditFile (Phase 2): absolute path of the persistent
+  //   Backup Audit Log file (backup-audit.json, next to cloud.json).
+  //   When unset the audit log lives in memory only — a bare
+  //   test server still records, but nothing survives a restart.
   constructor(opts) {
     this.cfg = opts.config;
     this.onConfigChange = opts.onConfigChange || (() => {});
     this.log = opts.log || (() => {});
     this.tunnelAddress = (opts && opts.tunnelAddress) || null;
     this.backup = (opts && opts.backup) || null;
+    this.backupAuditFile = (opts && opts.backupAuditFile) || null;
+    this._backupAuditMemory = []; // used when no audit file is configured
     this.bindAddress = null; // the address start() actually bound on
     this.httpsServer = null;
     this.port = 0;
@@ -412,6 +533,90 @@ class CloudServer {
     // forge log lines.
     const safe = (v) => String(v == null ? '' : v).replace(/[\r\n]+/g, ' ');
     this.log('info', `[Cloud] ${safe(user) || '-'} @ ${safe(ip) || '-'}: ${safe(action)}${detail ? ' — ' + safe(detail) : ''}`);
+  }
+
+  // --- Backup Client (Phase 2): persistent Audit Log ---
+  // Every Backup Client command is recorded: who, their Backup
+  // role, what, which job, when, and the result. The entries live
+  // in backup-audit.json (capped at 1000, oldest dropped) so they
+  // survive a server restart; an Admin reads them back through
+  // GET /api/backup/audit. NO password value ever goes in: callers
+  // pass only names, ids, paths and results — never a request body.
+  _readBackupAuditFile() {
+    if (!this.backupAuditFile) return this._backupAuditMemory.slice();
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.backupAuditFile, 'utf8'));
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (e) { return []; }
+  }
+  _writeBackupAuditFile(entries) {
+    if (!this.backupAuditFile) { this._backupAuditMemory = entries.slice(); return; }
+    try {
+      const dir = path.dirname(this.backupAuditFile);
+      fs.mkdirSync(dir, { recursive: true });
+      const tmp = this.backupAuditFile + '.tmp-' + process.pid;
+      fs.writeFileSync(tmp, JSON.stringify(entries, null, 2));
+      fs.renameSync(tmp, this.backupAuditFile);
+    } catch (e) { this._backupAuditMemory = entries.slice(); }
+  }
+  _backupAuditAppend(entry) {
+    const safe = (v) => String(v == null ? '' : v).replace(/[\r\n]+/g, ' ').slice(0, 500);
+    const rec = {
+      ts: new Date().toISOString(),
+      user: safe(entry.user),
+      role: safe(entry.role),
+      action: safe(entry.action),
+      jobId: entry.jobId ? safe(entry.jobId) : null,
+      jobName: entry.jobName ? safe(entry.jobName) : null,
+      result: safe(entry.result),
+      detail: entry.detail ? safe(entry.detail) : null,
+    };
+    const entries = this._readBackupAuditFile();
+    entries.push(rec);
+    while (entries.length > MAX_AUDIT_ENTRIES) entries.shift();
+    this._writeBackupAuditFile(entries);
+    return rec;
+  }
+  readBackupAudit(limit) {
+    const entries = this._readBackupAuditFile();
+    const n = Number(limit) > 0 ? Math.min(Number(limit), MAX_AUDIT_ENTRIES) : 500;
+    return entries.slice(-n).reverse();
+  }
+
+  // --- Backup Client (Phase 2): is this absolute server path one
+  // this session may use as a backup source / destination / restore
+  // target? Admin may use any absolute path on the server (that is
+  // what "browse all server drives" means). Operator / Viewer are
+  // jailed to their Cloud root(s): the resolved path must sit inside
+  // one of them, symlinks included (realpath on both sides). A path
+  // that does not exist yet (a new destination folder) is judged by
+  // its nearest existing ancestor — the folder itself is created by
+  // the backup engine, so "does not exist" must not mean "refused".
+  // Design decision (coordinator's call, recorded here): browsing
+  // is jailed to the user's Cloud root(s) for Operator/Viewer;
+  // Admin may browse all server drives.
+  _backupPathAllowed(session, absPath) {
+    if (!absPath || !path.isAbsolute(String(absPath))) return false;
+    if (session && session.backupRole === 'admin') return true;
+    const roots = (session && session.roots) || (session && session.root ? [session.root] : []);
+    if (!roots.length) return false;
+    let probe = path.normalize(String(absPath));
+    while (!fs.existsSync(probe)) {
+      const parent = path.dirname(probe);
+      if (parent === probe) return false;
+      probe = parent;
+    }
+    let realProbe;
+    try { realProbe = fs.realpathSync(probe); } catch (e) { return false; }
+    const remainder = path.relative(probe, path.normalize(String(absPath)));
+    const resolved = remainder ? path.join(realProbe, remainder) : realProbe;
+    for (const root of roots) {
+      let realRoot;
+      try { realRoot = fs.realpathSync(root); } catch (e) { continue; }
+      const prefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
+      if (resolved === realRoot || resolved.startsWith(prefix)) return true;
+    }
+    return false;
   }
 
   _serverCfg() {
@@ -1049,41 +1254,304 @@ class CloudServer {
       return;
     }
 
-    // --- Backup Client (Phase 1): READ-ONLY endpoints ---
+    // --- Backup Client (Phase 2): full control endpoints ---
     // Same HTTPS channel, same Bearer session, same lockout as the
     // Cloud file API — plus a Backup permission check that is real,
-    // server-side: a user whose backupRole is 'none' gets 403 here
-    // no matter what the client UI shows. There are NO write
-    // endpoints in Phase 1 (no create / edit / delete / run /
-    // restore), so a read-only client cannot change anything even
-    // by hand-crafting requests. Every payload is sanitized
-    // (stripPasswordKeys) before it leaves the server: job and
-    // Master passwords never travel to a client.
-    if (req.method === 'GET' && pathname.startsWith('/api/backup/')) {
+    // server-side, on EVERY command: a forbidden command is refused
+    // here with a clear error, never just hidden by the client UI.
+    //   Viewer   — reads only (jobs, history, logs, running, drives,
+    //              explore, one job). Any write gets 403.
+    //   Operator — reads + create / edit / run / stop / delete /
+    //              restore. Delete IS allowed for Operator (approved
+    //              decision 2). No user management, no Disk
+    //              Management mutations.
+    //   Admin    — everything, plus the Audit Log read and full
+    //              Server Disk Management (decision 6).
+    //   none     — 403 on every /api/backup/* endpoint.
+    // Every payload is sanitized (stripPasswordKeys) before it
+    // leaves the server: job and Master passwords never travel to
+    // a client. Every write (allowed or refused) is written to the
+    // persistent Audit Log — with names/ids/paths only, never a
+    // password value.
+    if (pathname.startsWith('/api/backup/')) {
       const section = pathname.slice('/api/backup/'.length);
-      const known = ['jobs', 'history', 'logs', 'running', 'drives'];
-      if (known.indexOf(section) < 0) { this._sendJson(res, 404, { error: 'Unknown endpoint.' }); return; }
-      if (BACKUP_VIEW_ROLES.indexOf(session.backupRole || 'none') < 0) {
-        this._audit(ip, session.user, 'backup denied', pathname + ' — no Backup permission');
-        this._sendJson(res, 403, { error: 'This user has no Backup permission. Ask the server admin to grant Backup access for this user.' });
-        return;
-      }
-      try {
-        if (section === 'drives') {
-          const drives = await backupDrives.listServerDrives();
-          this._sendJson(res, 200, { drives, platform: process.platform });
-          return;
+      const parts = section.split('/').filter((p) => p !== '');
+      const role = session.backupRole || 'none';
+      const auditCmd = (action, jobId, jobName, result, detail) => {
+        this._backupAuditAppend({ user: session.user, role: role, action: action, jobId: jobId || null, jobName: jobName || null, result: result, detail: detail || null });
+      };
+      const needRole = (allowed, what) => {
+        if (allowed.indexOf(role) < 0) {
+          this._audit(ip, session.user, 'backup denied', pathname + ' — role ' + role + ' may not ' + what);
+          auditCmd('denied: ' + what, null, null, 'refused', pathname + ' (role ' + role + ')');
+          this._sendJson(res, 403, { error: 'This user may not ' + what + '. Backup access: ' + role + '.' });
+          return false;
         }
-        if (!this.backup || typeof this.backup.listJobs !== 'function') {
+        return true;
+      };
+      const needProvider = (method) => {
+        if (!this.backup || typeof this.backup[method] !== 'function') {
           this._sendJson(res, 503, { error: 'Backup service is not available on this server.' });
+          return false;
+        }
+        return true;
+      };
+      const readBody = async () => {
+        try { const b = await this._readJsonBody(req); return (b && typeof b === 'object' && !Array.isArray(b)) ? b : {}; }
+        catch (e) { this._sendJson(res, 400, { error: e.message }); return null; }
+      };
+      try {
+        // --- GET: explore (server folder browser) ---
+        // ?path= is RELATIVE to the user's Cloud roots for
+        // Operator/Viewer ('' = the virtual root, first segment =
+        // the root's display name — same semantics as /api/list),
+        // and an ABSOLUTE server path for Admin ('' = the server's
+        // drives). Every returned entry is stat'ed under the
+        // re-resolved directory, never the lexical one.
+        if (req.method === 'GET' && parts[0] === 'explore') {
+          if (!needRole(BACKUP_VIEW_ROLES, 'browse server folders')) return;
+          const rel = u.searchParams.get('path') || '';
+          if (role === 'admin') {
+            if (!rel) {
+              const drives = await backupDrives.listServerDrives();
+              const entries = drives.map((d) => ({ name: String(d.name || d.id), path: String(d.name || d.id), isDir: true, size: d.total || 0, free: d.free || 0, mtime: 0, label: d.label || '' }));
+              this._sendJson(res, 200, { path: '', entries: entries, canBrowseAll: true, absPath: null });
+              return;
+            }
+            if (!path.isAbsolute(rel)) { this._sendJson(res, 400, { error: 'Path must be an absolute path on the server.' }); return; }
+            let real;
+            try { real = fs.realpathSync(rel); } catch (e) { this._sendJson(res, 404, { error: 'Folder not found.' }); return; }
+            if (!fs.existsSync(real) || !fs.statSync(real).isDirectory()) { this._sendJson(res, 404, { error: 'Folder not found.' }); return; }
+            const entries = fs.readdirSync(real, { withFileTypes: true }).map((e) => {
+              let size = 0, mtime = 0, isDir = e.isDirectory();
+              try { const st = fs.statSync(path.join(real, e.name)); size = st.size; mtime = st.mtimeMs; isDir = st.isDirectory(); } catch (_) {}
+              return { name: e.name, path: path.join(real, e.name), isDir: isDir, size: size, mtime: mtime };
+            });
+            entries.sort((a, b) => (a.isDir === b.isDir ? a.name.localeCompare(b.name) : (a.isDir ? -1 : 1)));
+            this._sendJson(res, 200, { path: rel, entries: entries, canBrowseAll: true, absPath: real });
+            return;
+          }
+          const resolved = this._resolveUserPath(session.roots || [session.root], rel);
+          if (resolved === null) { this._sendJson(res, 404, { error: 'Folder not found.' }); return; }
+          if (resolved.isVirtualRoot) {
+            const names = this._rootDisplayNames(session.roots || [session.root]);
+            const entries = (session.roots || [session.root]).map((r, i) => {
+              let mtime = 0;
+              try { mtime = fs.statSync(r).mtimeMs; } catch (_) {}
+              return { name: names[i], path: names[i], absPath: r, isDir: true, size: 0, mtime: mtime };
+            });
+            this._sendJson(res, 200, { path: rel, entries: entries, canBrowseAll: false, isVirtualRoot: true, absPath: null });
+            return;
+          }
+          const openTarget = this._resolveAtOpen(resolved.root, resolved.target);
+          if (openTarget === null || !fs.existsSync(openTarget) || !fs.statSync(openTarget).isDirectory()) {
+            this._sendJson(res, 404, { error: 'Folder not found.' }); return;
+          }
+          const entries = fs.readdirSync(openTarget, { withFileTypes: true }).map((e) => {
+            let size = 0, mtime = 0, isDir = e.isDirectory();
+            try { const st = fs.statSync(path.join(openTarget, e.name)); size = st.size; mtime = st.mtimeMs; isDir = st.isDirectory(); } catch (_) {}
+            return { name: e.name, path: (rel ? rel + '/' : '') + e.name, absPath: path.join(openTarget, e.name), isDir: isDir, size: size, mtime: mtime };
+          });
+          entries.sort((a, b) => (a.isDir === b.isDir ? a.name.localeCompare(b.name) : (a.isDir ? -1 : 1)));
+          this._sendJson(res, 200, { path: rel, entries: entries, canBrowseAll: false, absPath: resolved.target });
           return;
         }
-        if (section === 'jobs') { this._sendJson(res, 200, { jobs: stripPasswordKeys(this.backup.listJobs()) }); return; }
-        if (section === 'history') { this._sendJson(res, 200, { runs: stripPasswordKeys(this.backup.listHistory()) }); return; }
-        if (section === 'logs') { this._sendJson(res, 200, { lines: this.backup.getLogs() }); return; }
-        if (section === 'running') { this._sendJson(res, 200, { running: stripPasswordKeys(this.backup.listRunning()) }); return; }
+
+        // --- GET: audit log (Admin only) ---
+        if (req.method === 'GET' && parts[0] === 'audit' && parts.length === 1) {
+          if (!needRole(BACKUP_ADMIN_ROLES, 'read the Audit Log')) return;
+          this._sendJson(res, 200, { entries: this.readBackupAudit(500) });
+          return;
+        }
+
+        // --- GET: full disk inventory (view roles may read) ---
+        if (req.method === 'GET' && parts[0] === 'disks' && parts.length === 1) {
+          if (!needRole(BACKUP_VIEW_ROLES, 'view disk management')) return;
+          const disks = await backupDisks.listServerDisks();
+          this._sendJson(res, 200, disks);
+          return;
+        }
+
+        // --- POST: disk mutations (Admin only) ---
+        if (req.method === 'POST' && parts[0] === 'disks' && parts.length === 2) {
+          const op = parts[1];
+          const ops = ['letter', 'extend', 'shrink', 'create', 'format'];
+          if (ops.indexOf(op) < 0) { this._sendJson(res, 404, { error: 'Unknown endpoint.' }); return; }
+          if (!needRole(BACKUP_ADMIN_ROLES, 'manage server disks')) return;
+          const body = await readBody();
+          if (body === null) return;
+          let result;
+          if (op === 'letter') result = await backupDisks.setDriveLetter(body.volume, body.letter);
+          else if (op === 'extend') result = await backupDisks.extendVolume(body.volume, body.sizeMB);
+          else if (op === 'shrink') result = await backupDisks.shrinkVolume(body.volume, body.sizeMB);
+          else if (op === 'create') result = await backupDisks.createVolume(body.diskNumber, body.sizeMB, body.letter, body.filesystem, body.label);
+          else result = await backupDisks.formatVolume(body.volume, body.filesystem, body.label, body.quick);
+          if (result && result.supported === false) {
+            auditCmd('disk ' + op, null, null, 'unsupported', String(body.volume || body.diskNumber || ''));
+            this._sendJson(res, 501, { error: result.error });
+            return;
+          }
+          if (!result || !result.ok) {
+            auditCmd('disk ' + op, null, null, 'failed', String(body.volume || body.diskNumber || ''));
+            this._sendJson(res, 400, { error: (result && result.error) || 'Disk operation failed.' });
+            return;
+          }
+          auditCmd('disk ' + op, null, null, 'ok', String(body.volume || body.diskNumber || ''));
+          this._audit(ip, session.user, 'backup disk ' + op, String(body.volume || body.diskNumber || ''));
+          this._sendJson(res, 200, { ok: true, driveLetter: result.driveLetter || null });
+          return;
+        }
+
+        // --- GET: one job (for the edit form) ---
+        if (req.method === 'GET' && parts[0] === 'jobs' && parts.length === 2) {
+          if (!needRole(BACKUP_VIEW_ROLES, 'view backup jobs')) return;
+          if (!needProvider('getJob')) return;
+          const job = await this.backup.getJob(parts[1]);
+          if (!job) { this._sendJson(res, 404, { error: 'Job not found.' }); return; }
+          this._sendJson(res, 200, { job: stripPasswordKeys(job) });
+          return;
+        }
+
+        // --- POST: create a job ---
+        if (req.method === 'POST' && parts[0] === 'jobs' && parts.length === 1) {
+          if (!needRole(BACKUP_WRITE_ROLES, 'create backup jobs')) return;
+          const body = await readBody();
+          if (body === null) return;
+          const v = validateBackupJobConfig(body, false);
+          if (v.error) { auditCmd('create job', null, String(body.name || ''), 'refused', v.error); this._sendJson(res, 400, { error: v.error }); return; }
+          if (!this._backupPathAllowed(session, v.config.source)) {
+            auditCmd('create job', null, v.config.name, 'refused', 'source outside allowed folders');
+            this._sendJson(res, 403, { error: 'Source folder is outside the folders this user may back up.' }); return;
+          }
+          if (!this._backupPathAllowed(session, v.config.destination)) {
+            auditCmd('create job', null, v.config.name, 'refused', 'destination outside allowed folders');
+            this._sendJson(res, 403, { error: 'Destination folder is outside the folders this user may use.' }); return;
+          }
+          if (!needProvider('createJob')) return;
+          const r = await this.backup.createJob(v.config, v.passwords);
+          if (r && r.error) {
+            auditCmd('create job', null, v.config.name, 'failed', r.error);
+            this._sendJson(res, 400, { error: r.error, message: r.message }); return;
+          }
+          auditCmd('create job', r.job && r.job.id, v.config.name, 'ok', null);
+          this._audit(ip, session.user, 'backup create job', v.config.name);
+          this._sendJson(res, 200, { job: stripPasswordKeys(r.job) });
+          return;
+        }
+
+        // --- PUT: edit a job (revision-checked) ---
+        if (req.method === 'PUT' && parts[0] === 'jobs' && parts.length === 2) {
+          if (!needRole(BACKUP_WRITE_ROLES, 'edit backup jobs')) return;
+          const body = await readBody();
+          if (body === null) return;
+          if (body.rev === undefined || body.rev === null || !Number.isInteger(Number(body.rev))) {
+            this._sendJson(res, 400, { error: 'A job revision (rev) is required to edit. Reload the job and try again.' }); return;
+          }
+          const v = validateBackupJobConfig(body, true);
+          if (v.error) { auditCmd('edit job', parts[1], String(body.name || ''), 'refused', v.error); this._sendJson(res, 400, { error: v.error }); return; }
+          if (!this._backupPathAllowed(session, v.config.source)) {
+            auditCmd('edit job', parts[1], v.config.name, 'refused', 'source outside allowed folders');
+            this._sendJson(res, 403, { error: 'Source folder is outside the folders this user may back up.' }); return;
+          }
+          if (!this._backupPathAllowed(session, v.config.destination)) {
+            auditCmd('edit job', parts[1], v.config.name, 'refused', 'destination outside allowed folders');
+            this._sendJson(res, 403, { error: 'Destination folder is outside the folders this user may use.' }); return;
+          }
+          if (!needProvider('updateJob')) return;
+          const r = await this.backup.updateJob(parts[1], v.config, Number(body.rev), v.passwords);
+          if (r && r.conflict) {
+            auditCmd('edit job', parts[1], v.config.name, 'conflict', 'stale rev ' + body.rev);
+            this._sendJson(res, 409, { error: 'This job was changed by someone else since you opened it. Review the current job before saving.', job: stripPasswordKeys(r.job) });
+            return;
+          }
+          if (r && r.error) {
+            auditCmd('edit job', parts[1], v.config.name, 'failed', r.error);
+            this._sendJson(res, 400, { error: r.error, message: r.message }); return;
+          }
+          auditCmd('edit job', parts[1], v.config.name, 'ok', null);
+          this._audit(ip, session.user, 'backup edit job', v.config.name);
+          this._sendJson(res, 200, { job: stripPasswordKeys(r.job) });
+          return;
+        }
+
+        // --- DELETE: delete a job (Operator and Admin) ---
+        if (req.method === 'DELETE' && parts[0] === 'jobs' && parts.length === 2) {
+          if (!needRole(BACKUP_WRITE_ROLES, 'delete backup jobs')) return;
+          if (!needProvider('deleteJob')) return;
+          const cur = (typeof this.backup.getJob === 'function') ? await this.backup.getJob(parts[1]) : null;
+          const r = await this.backup.deleteJob(parts[1]);
+          if (r && r.error) {
+            auditCmd('delete job', parts[1], cur && cur.name, 'failed', r.error);
+            this._sendJson(res, 400, { error: r.error, message: r.message }); return;
+          }
+          auditCmd('delete job', parts[1], cur && cur.name, 'ok', null);
+          this._audit(ip, session.user, 'backup delete job', (cur && cur.name) || parts[1]);
+          this._sendJson(res, 200, { ok: true });
+          return;
+        }
+
+        // --- POST: run now / stop / restore (on the server) ---
+        if (req.method === 'POST' && parts[0] === 'jobs' && parts.length === 3 && (parts[2] === 'run' || parts[2] === 'stop' || parts[2] === 'restore')) {
+          const verb = parts[2];
+          if (!needRole(BACKUP_WRITE_ROLES, verb + ' backup jobs')) return;
+          const body = verb === 'restore' ? await readBody() : {};
+          if (body === null) return;
+          if (verb === 'restore') {
+            const dest = String(body.destination == null ? '' : body.destination).trim();
+            if (!dest || !path.isAbsolute(dest)) { this._sendJson(res, 400, { error: 'Restore destination must be an absolute path on the server.' }); return; }
+            if (!this._backupPathAllowed(session, dest)) {
+              auditCmd('restore job', parts[1], null, 'refused', 'destination outside allowed folders');
+              this._sendJson(res, 403, { error: 'Restore destination is outside the folders this user may use.' }); return;
+            }
+          }
+          const method = verb === 'run' ? 'runJob' : verb === 'stop' ? 'stopJob' : 'restoreJob';
+          if (!needProvider(method)) return;
+          const cur = (typeof this.backup.getJob === 'function') ? await this.backup.getJob(parts[1]) : null;
+          const r = verb === 'restore'
+            ? await this.backup.restoreJob(parts[1], String(body.destination).trim())
+            : await this.backup[method](parts[1]);
+          if (r && r.error) {
+            auditCmd(verb + ' job', parts[1], cur && cur.name, 'failed', r.error);
+            this._sendJson(res, 400, { error: r.error, message: r.message }); return;
+          }
+          if (r && r.conflict) {
+            auditCmd(verb + ' job', parts[1], cur && cur.name, 'conflict', 'job changed');
+            this._sendJson(res, 409, { error: 'This job changed. Reload it and try again.', job: stripPasswordKeys(r.job) });
+            return;
+          }
+          auditCmd(verb + ' job', parts[1], cur && cur.name, 'ok', verb === 'restore' ? String(body.destination) : null);
+          this._audit(ip, session.user, 'backup ' + verb + ' job', (cur && cur.name) || parts[1]);
+          this._sendJson(res, 200, stripPasswordKeys(r));
+          return;
+        }
+
+        // --- GET: the Phase 1 read sections ---
+        if (req.method === 'GET' && parts.length === 1) {
+          const section = parts[0];
+          const known = ['jobs', 'history', 'logs', 'running', 'drives'];
+          if (known.indexOf(section) < 0) { this._sendJson(res, 404, { error: 'Unknown endpoint.' }); return; }
+          if (BACKUP_VIEW_ROLES.indexOf(role) < 0) {
+            this._audit(ip, session.user, 'backup denied', pathname + ' — no Backup permission');
+            auditCmd('denied: view', null, null, 'refused', pathname + ' (role ' + role + ')');
+            this._sendJson(res, 403, { error: 'This user has no Backup permission. Ask the server admin to grant Backup access for this user.' });
+            return;
+          }
+          if (section === 'drives') {
+            const drives = await backupDrives.listServerDrives();
+            this._sendJson(res, 200, { drives, platform: process.platform });
+            return;
+          }
+          if (!this.backup || typeof this.backup.listJobs !== 'function') {
+            this._sendJson(res, 503, { error: 'Backup service is not available on this server.' });
+            return;
+          }
+          if (section === 'jobs') { this._sendJson(res, 200, { jobs: stripPasswordKeys(this.backup.listJobs()) }); return; }
+          if (section === 'history') { this._sendJson(res, 200, { runs: stripPasswordKeys(this.backup.listHistory()) }); return; }
+          if (section === 'logs') { this._sendJson(res, 200, { lines: this.backup.getLogs() }); return; }
+          if (section === 'running') { this._sendJson(res, 200, { running: stripPasswordKeys(this.backup.listRunning()) }); return; }
+        }
       } catch (e) {
-        this._sendJson(res, 500, { error: 'Could not read backup data.' });
+        this._sendJson(res, 500, { error: 'Could not complete the backup request.' });
         return;
       }
       this._sendJson(res, 404, { error: 'Unknown endpoint.' });
@@ -2028,4 +2496,4 @@ class CloudServer {
   }
 }
 
-module.exports = { CloudServer, defaultServerConfig, ensureCert, certSans, certCoversHost, certNeedsRegen, certIsCA, fingerprintOfCertPem, hashPassword, verifyPassword, verifyPasswordDetailed, lanIPs, detectPublicIP, MAX_UPLOAD_BYTES, BACKUP_ROLES, BACKUP_VIEW_ROLES, backupRoleOf, canBackupView, stripPasswordKeys };
+module.exports = { CloudServer, defaultServerConfig, ensureCert, certSans, certCoversHost, certNeedsRegen, certIsCA, fingerprintOfCertPem, hashPassword, verifyPassword, verifyPasswordDetailed, lanIPs, detectPublicIP, MAX_UPLOAD_BYTES, BACKUP_ROLES, BACKUP_VIEW_ROLES, BACKUP_WRITE_ROLES, BACKUP_ADMIN_ROLES, backupRoleOf, canBackupView, stripPasswordKeys, validateBackupJobConfig };
