@@ -168,8 +168,8 @@ jobs:
           files: dist/*
           fail_on_unmatched_files: false
 
-      - name: Publish a dev Release (manual run from dev only)
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev'
+      - name: Publish a dev Release (manual run from dev or dev2 only)
+        if: github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/dev2')
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-dev-${{ github.run_number }}
