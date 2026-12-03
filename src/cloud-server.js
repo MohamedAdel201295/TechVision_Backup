@@ -38,6 +38,9 @@ const TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
 const TOKEN_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_LOGIN_FAILS = 5;
 const LOCKOUT_MS = 10 * 60 * 1000;
+// Cloud Audit Log cap (Phase 4): same as the Backup audit's
+// (backup-server.js) — 1000 entries, oldest dropped.
+const MAX_AUDIT_ENTRIES = 1000;
 // DAV auth cache: a correct Basic credential is re-verified with a
 // full scrypt (~50 ms) on EVERY DAV request, and a player open/play
 // is dozens of requests — so seconds accumulate. The cache remembers
@@ -294,18 +297,19 @@ function lanIPs() {
 }
 
 // LAN-only gate (Phase 3, 2026-12-03 — Mohamed: Local = LAN ONLY).
-// The two apps share ONE listener on one bind (0.0.0.0, or the tunnel
-// address when an app is in WireGuard mode), so Local cannot be
-// enforced by binding: the listener cannot hold a different bind per
-// app, and binding one LAN address would break multi-interface
-// machines. Instead each app refuses non-LAN sources at its own
-// door (_localSourceAllowed, called from _handle): an app in Local
-// mode answers only to clients on one of this machine's LAN subnets.
-// What counts as LAN: an IPv4 address in the same subnet as one of
-// this machine's non-internal interfaces (netmask-compared, so a
-// second interface's subnet counts too). NOT LAN: the rest of
-// 127.0.0.0/8, Tailscale 100.x, WireGuard tunnel addresses, public
-// IPs, and any IPv6 address except the single loopback ::1.
+// The two apps share ONE listener on one bind (0.0.0.0), so a mode
+// can never be enforced by binding: the listener cannot hold a
+// different bind per app, and binding one LAN address would break
+// multi-interface machines. Instead each app refuses wrong-network
+// sources at its own door (_sourceAllowed, called from _handle,
+// Phase 4 — the Phase 3 Local rule widened to all four modes):
+// an app in Local mode answers only to clients on one of this
+// machine's LAN subnets. What counts as LAN: an IPv4 address in
+// the same subnet as one of this machine's non-internal interfaces
+// (netmask-compared, so a second interface's subnet counts too).
+// NOT LAN: the rest of 127.0.0.0/8, Tailscale 100.x, WireGuard
+// tunnel addresses, public IPs, and any IPv6 address except the
+// single loopback ::1.
 // LOOPBACK: exactly 127.0.0.1 is allowed, because in-app flows need
 // it — the media proxy fetches upstream DAV with the saved record's
 // host (cloud-media-proxy.js), and a saved client record may point
@@ -348,13 +352,150 @@ function lanSubnets() {
 }
 
 function isLanSource(ip) {
+  return isInLanSubnets(ip, lanSubnets());
+}
+
+// The same LAN test against an explicit subnet list (the pure gate
+// below takes its networks as an argument so tests can drive it
+// without interfaces). Behaviour is isLanSource's: loopback
+// 127.0.0.1 / ::1 counts, the rest of 127.0.0.0/8 does not.
+function isInLanSubnets(ip, subnets) {
   let v = String(ip || '').trim().toLowerCase().replace(/^::ffff:/, '');
   if (v === '127.0.0.1' || v === '::1') return true;
   const n = _ipv4Int(v);
   if (n === null) return false;
   if (n >>> 24 === 127) return false; // the rest of 127.0.0.0/8
-  for (const s of lanSubnets()) {
+  for (const s of (subnets || [])) {
     if (((n & s.mask) >>> 0) === s.network) return true;
+  }
+  return false;
+}
+
+// Per-app access gate (Phase 4, 2026-12-03 — WG mode independence).
+// The two apps share ONE listener on 0.0.0.0:8443, so the modes can
+// no longer be enforced by the bind. Each app instead refuses
+// wrong-network clients at its own door, per request, from the
+// mode it is in right now — the gate reads the mode live, so a
+// mode switch re-gates at once with no restart. One helper serves
+// both apps and every route that bypasses _handle (the WG-join
+// routes call _sourceAllowed too); the media-proxy upstream fetch
+// passes through the same _handle, so it is gated like any client.
+//
+// normalizeAccessMode: trim + lowercase; a known mode, or null
+// for anything unrecognized or empty. Null FAILS CLOSED at the
+// gate (refuse + log) — it never silently becomes Normal. A
+// missing field (null/undefined) is NOT null here: the caller
+// substitutes the app's own default ('normal' Cloud, 'local'
+// Backup), because the app itself defines the mode then; only a
+// present-but-garbage value fails closed.
+//
+// The rule, per mode — BOTH socket ends are checked, because the
+// source alone cannot see which local address the client aimed
+// at (a connection to 127.0.0.2 carries source 127.0.0.1; Phase
+// 3). The source is always the SOCKET address, never
+// X-Forwarded-For or any header.
+//   local     = both ends on one of this machine's LAN subnets
+//               (netmask-compared, isInLanSubnets).
+//   normal    = any source, any destination.
+//   tailscale = source in the tailnet range 100.64.0.0/10 (the
+//               same range as vpn.js isTailscaleIpv4) AND the
+//               destination one of this machine's own Tailscale
+//               addresses (tailscaleIPs(), from the live
+//               interfaces). A tailnet client can only reach the
+//               machine's Tailscale IP by being on the tailnet.
+//   wireguard = source in the tunnel /24 (the /24 of the
+//               configured tunnel address) AND the destination
+//               exactly the tunnel address. No tunnel address
+//               configured means no tunnel client can pass.
+// LOOPBACK: exactly 127.0.0.1 / ::1 satisfies EITHER end in
+// every mode — it is the same machine (the media proxy fetches
+// upstream DAV with a saved record's host, which may be
+// 127.0.0.1, and saved localhost records connect that way).
+// 127.0.0.2 and the rest of 127/8 satisfy nothing.
+// IPv6 other than ::1 satisfies nothing (the listener is IPv4).
+function normalizeAccessMode(v) {
+  const m = String(v == null ? '' : v).trim().toLowerCase();
+  if (m === 'local' || m === 'normal' || m === 'tailscale' || m === 'wireguard') return m;
+  return null;
+}
+
+function _normIp(ip) {
+  return String(ip || '').trim().toLowerCase().replace(/^::ffff:/, '');
+}
+
+function isLoopbackIp(ip) {
+  const v = _normIp(ip);
+  return v === '127.0.0.1' || v === '::1';
+}
+
+// Inside Tailscale's CGNAT range 100.64.0.0/10 — the same
+// definition as vpn.js isTailscaleIpv4 (kept local here so the
+// server does not depend on the VPN module).
+function isTailscaleIp(ip) {
+  const p = _normIp(ip).split('.');
+  if (p.length !== 4) return false;
+  const nums = p.map((x) => Number(x));
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  return nums[0] === 100 && nums[1] >= 64 && nums[1] <= 127;
+}
+
+// This machine's own Tailscale addresses: non-internal interface
+// addresses in 100.64.0.0/10. Empty when Tailscale is down or
+// absent — a Tailscale-mode app then admits loopback only
+// (fail-closed), which is right: no tailnet client can reach
+// the machine without the interface anyway.
+// Caveat, stated plainly: a LAN that itself uses 100.64.0.0/10
+// as its subnet would list its addresses here, so a machine on
+// that same LAN segment could pass the destination check. That
+// is same-LAN trust (it could already reach a Local-mode app),
+// never a remote client; the source must still be 100.64/10.
+function tailscaleIPs() {
+  const out = [];
+  try {
+    const ifs = os.networkInterfaces();
+    for (const name of Object.keys(ifs)) {
+      for (const a of ifs[name] || []) {
+        if (a.family === 'IPv4' && !a.internal && isTailscaleIp(a.address)) out.push(a.address);
+      }
+    }
+  } catch (e) {}
+  return out;
+}
+
+function _inTunnel24(ip, tunnelAddress) {
+  const a = _ipv4Int(_normIp(ip));
+  const b = _ipv4Int(_normIp(tunnelAddress));
+  if (a === null || b === null) return false;
+  return ((a & 0xFFFFFF00) >>> 0) === ((b & 0xFFFFFF00) >>> 0);
+}
+
+// Pure gate decision (exported for tests): `mode` is the
+// NORMALIZED mode (null = unknown -> refuse). `nets` carries the
+// live networks: { lanSubnets, tailscaleIPs, tunnelAddress }.
+function sourceAllowedForMode(mode, srcIp, dstIp, nets) {
+  if (!mode) return false;
+  if (mode === 'normal') return true;
+  const src = _normIp(srcIp);
+  const dst = _normIp(dstIp);
+  const n = nets || {};
+  if (mode === 'local') {
+    return isInLanSubnets(src, n.lanSubnets) && isInLanSubnets(dst, n.lanSubnets);
+  }
+  if (mode === 'tailscale') {
+    return (isLoopbackIp(src) || isTailscaleIp(src))
+      && (isLoopbackIp(dst) || (n.tailscaleIPs || []).indexOf(dst) >= 0);
+  }
+  if (mode === 'wireguard') {
+    const tun = _normIp(n.tunnelAddress);
+    // No tunnel address configured: no tunnel client can pass, but
+    // loopback still satisfies BOTH ends (same machine — the media
+    // proxy and same-machine clients must keep working even while
+    // the tunnel is down). A loopback source to a non-loopback
+    // destination still fails, because the destination end is not
+    // satisfied by anything.
+    if (!tun) return isLoopbackIp(src) && isLoopbackIp(dst);
+    return (isLoopbackIp(src) || _inTunnel24(src, tun))
+      && (isLoopbackIp(dst) || dst === tun);
   }
   return false;
 }
@@ -389,14 +530,12 @@ class CloudServer {
   //   tunnelAddress: the WireGuard server tunnel address (a bare IPv4
   //   string, or a () => string getter evaluated at start time — main
   //   passes one reading wireguard.json, the single source of truth).
-  //   Used ONLY when an active app is in 'wireguard' mode; see
-  //   _combinedBindAddress() (the shared listener binds the tunnel
-  //   address ONLY then — Normal / Tailscale / Local all bind
-  //   0.0.0.0. That bind is NOT the whole story for Local: a Local
-  //   app refuses non-LAN sources at its own door (LAN-only gate,
-  //   Phase 3 — see _localSourceAllowed), so DDNS / Tailscale
-  //   clients reach a Normal app the way they always did, but never
-  //   a Local one.
+  //   Used ONLY when an active app is in 'wireguard' mode: the
+  //   per-app gate admits tunnel sources only then (see
+  //   _sourceAllowed), the cert carries it as an IP SAN, and a
+  //   WG-mode app with no tunnel address refuses to start (see
+  //   _validateWgModes). The listener itself always binds
+  //   0.0.0.0 (Phase 4) — the tunnel address is no longer a bind.
   //   backupApp: the Backup server app — a BackupServer instance,
   //   or a () => BackupServer lazy getter (main passes the getter:
   //   the Backup server is created after the Cloud server, so the
@@ -407,12 +546,20 @@ class CloudServer {
   //   is on, so the Backup app keeps working while the Cloud app
   //   is stopped. A bare server (no backupApp, e.g. unit tests)
   //   answers 503 for the Backup routes instead of crashing.
+  //   cloudAuditFile: absolute path of the persistent Cloud Audit
+  //   Log file (cloud-audit.json, next to cloud.json) — the
+  //   counterpart of the Backup server's backup-audit.json, so
+  //   Cloud lockouts and Cloud mode switches are recorded for
+  //   the admin instead of living in app.log only (Phase 4).
+  //   When unset the audit log lives in memory only.
   constructor(opts) {
     this.cfg = opts.config;
     this.onConfigChange = opts.onConfigChange || (() => {});
     this.log = opts.log || (() => {});
     this.tunnelAddress = (opts && opts.tunnelAddress) || null;
     this.backupAppOpt = (opts && opts.backupApp) || null;
+    this.cloudAuditFile = (opts && opts.cloudAuditFile) || null;
+    this._cloudAuditMemory = []; // used when no audit file is configured
     // The Cloud app's own on/off switch, live (not the saved config
     // flag): the listener stays up while EITHER app is on, so the
     // Cloud app being off no longer means the socket is down.
@@ -460,53 +607,39 @@ class CloudServer {
     };
   }
 
-  // Which app forces the shared listener's bind, from the modes of
-  // the apps that are actually on. 'cloud' / 'backup' = that app is
-  // on in WireGuard mode, so the listener binds the tunnel address
-  // only — and the OTHER app inherits that bind (one listener, one
-  // bind: the two apps cannot hold different effective binds).
-  // 'both' = both are on in WireGuard mode. null = no app forces a
-  // tunnel bind (the listener binds 0.0.0.0). The modes are read
-  // live, so a mode switch is reflected at once — and cloudAppOn
-  // must reflect reality (see start()/restartListener()), or a
-  // failed Cloud start would keep forcing the tunnel bind here.
-  // Security: forcedBy describes the EFFECTIVE bind, not the
-  // intended one. After a failed restart the listener stays up on
-  // the old bind (0.0.0.0) while the saved mode already says
-  // wireguard — reporting forcedBy 'cloud' then would claim a
-  // tunnel-only bind that does not exist, i.e. over-state the
-  // restriction. When the listener is actually on 0.0.0.0 nothing
-  // forces a tunnel bind. When the listener is down (bindAddress
-  // null) the mode-derived value stands: it is the bind the next
-  // start would demand.
+  // Which app forces the shared listener's bind: NONE, any more.
+  // Phase 4 (2026-12-03): the listener ALWAYS binds 0.0.0.0, so
+  // the two apps' modes are independent — a WireGuard-mode app no
+  // longer drags the other app onto the tunnel address (that was
+  // the Phase 2 constraint this phase removes). WireGuard
+  // isolation is now app-layer, not socket-level: a WG-mode app
+  // refuses non-tunnel clients at its own door (_sourceAllowed),
+  // and a LAN client CAN complete TCP + TLS to it before being
+  // refused 403 — it never reaches login or data. forcedBy is
+  // kept (always null) so the server pages' shape does not
+  // change. cloudMode / backupMode are the NORMALIZED modes
+  // ('unknown' when the saved value is present but garbage — the
+  // gate then refuses everything for that app). The modes are
+  // read live, so a mode switch is reflected at once.
   bindInfo() {
-    const cloudMode = String((this._serverCfg().accessMode) || 'normal');
-    const b = this._getBackupApp();
-    const backupMode = (b && typeof b.accessMode === 'function') ? b.accessMode() : 'local';
     const backupOn = this._backupAppOn();
-    const cloudWg = this.cloudAppOn && cloudMode === 'wireguard';
-    const backupWg = backupOn && backupMode === 'wireguard';
-    const forcedBy = (this.bindAddress === '0.0.0.0') ? null
-      : (cloudWg && backupWg) ? 'both' : cloudWg ? 'cloud' : backupWg ? 'backup' : null;
-    // LAN-only (Phase 3): per-app Local restriction, mode-based, so
-    // the server pages can show it. lanOnly says the app's MODE is
-    // Local (its requests are LAN-gated at the door — see
-    // _localSourceAllowed); listenerLanOnly says the LISTENER as a
-    // whole only serves Local apps right now (every ON app is in
-    // Local mode and at least one app is on) — that is what the
-    // Local tab's bind line reports, since the tab describes the
-    // shared listener, not one app. The Cloud mode is normalized
-    // (trim + lowercase) here, as the Backup side already does in
-    // accessMode(): a hand-edited ' Local ' is still LAN-gated
-    // (fail-closed direction). The BIND itself still uses the raw
-    // Cloud mode string (Phase 2 report-only item 5, untouched).
-    const cloudLocal = cloudMode.trim().toLowerCase() === 'local';
+    const cloudMode = this._displayMode('cloud');
+    const backupMode = this._displayMode('backup');
+    // Per-app Local restriction, mode-based, so the server pages
+    // can show it. lanOnly says the app's MODE is Local (its
+    // requests are LAN-gated at the door — see _sourceAllowed);
+    // listenerLanOnly says the LISTENER as a whole only serves
+    // Local apps right now (every ON app is in Local mode and at
+    // least one app is on) — that is what the Local tab's bind
+    // line reports, since the tab describes the shared listener,
+    // not one app.
+    const cloudLocal = cloudMode === 'local';
     const backupLocal = backupMode === 'local';
     const anyOn = !!(this.cloudAppOn || backupOn);
     const listenerLanOnly = anyOn && (!this.cloudAppOn || cloudLocal) && (!backupOn || backupLocal);
     return {
       listenAddress: this.bindAddress,
-      forcedBy: forcedBy,
+      forcedBy: null,
       cloudMode: cloudMode,
       backupMode: backupMode,
       cloudOn: !!this.cloudAppOn,
@@ -516,47 +649,100 @@ class CloudServer {
     };
   }
 
-  // This app's access mode, normalized (trim + lowercase). The
-  // Cloud config string is normalized here only — the bind decision
-  // still uses the raw string (Phase 2 item 5, untouched).
-  _localMode(app) {
+  // The RAW saved mode string for an app (may be undefined when
+  // the field is absent). The gate normalizes it itself — never
+  // trust a display normalizer for a security decision.
+  _rawMode(app) {
     if (app === 'backup') {
       const b = this._getBackupApp();
-      return (b && typeof b.accessMode === 'function') ? b.accessMode() : 'local';
+      return (b && typeof b.rawAccessMode === 'function') ? b.rawAccessMode() : undefined;
     }
-    return String((this._serverCfg().accessMode) || 'normal').trim().toLowerCase();
+    return this._serverCfg().accessMode;
   }
 
-  // LAN-only gate (Phase 3): true when this request may reach the
-  // named app. An app NOT in Local mode is unaffected (always
-  // true); an app in Local mode admits only LAN clients — refused
-  // requests never reach login, auth, DAV or any endpoint, so a
-  // non-LAN client cannot even learn whether a user exists. The
-  // gate runs AFTER the app's on/off check in _handle, so an off
-  // app still answers 503 (not 403) as before.
-  // BOTH ends of the socket are checked, because the source alone
-  // cannot see which local address the client aimed at: a client
-  // on this machine connecting to 127.0.0.2 carries source
-  // 127.0.0.1 (the kernel picks the primary loopback address), so
-  // a source-only check would still let "login via 127.0.0.2"
-  // through. The destination must therefore ALSO be the LAN (or
-  // exactly 127.0.0.1): a connection aimed at 127.0.0.2, a public
-  // IP, a 100.x address or a tunnel address is refused even when
-  // its source looks local. Legitimate flows all aim at a LAN
-  // address or 127.0.0.1 (LAN clients, the media proxy upstream,
-  // saved localhost records), so none of them trips the
-  // destination check.
-  _localSourceAllowed(req, app) {
-    if (this._localMode(app) !== 'local') return true;
+  // This app's access mode for the GATE, normalized (trim +
+  // lowercase). A missing field falls back to the app's own
+  // default ('normal' Cloud, 'local' Backup); a present but
+  // unrecognized or empty value returns null — the gate then
+  // FAILS CLOSED (refuse + log), it never falls through to
+  // Normal. This closes the Phase 2 report-only item 5: a
+  // hand-edited 'WIREGUARD' now gates as WireGuard (tunnel
+  // sources only) instead of binding 0.0.0.0 fail-open.
+  _gateMode(app) {
+    const raw = this._rawMode(app);
+    if (raw == null) return app === 'backup' ? 'local' : 'normal';
+    return normalizeAccessMode(raw);
+  }
+
+  // The mode for DISPLAY (bindInfo, server pages): the gate mode,
+  // or 'unknown' when the saved value is present but garbage.
+  _displayMode(app) {
+    const m = this._gateMode(app);
+    return m === null ? 'unknown' : m;
+  }
+
+  // Per-app access gate (Phase 4 — replaces the Phase 3 Local-only
+  // _localSourceAllowed, same placement, wider rule): true when
+  // this request may reach the named app. Refused requests never
+  // reach login, auth, DAV or any endpoint, so a wrong-network
+  // client cannot even learn whether a user exists. The gate runs
+  // AFTER the app's on/off check in _handle, so an off app still
+  // answers 503 (not 403) as before. An unrecognized mode fails
+  // closed and is logged (a misconfiguration must be loud).
+  _sourceAllowed(req, app) {
+    const mode = this._gateMode(app);
+    if (mode === null) {
+      try { this.log('warn', `[Cloud] Refused request to the ${app} app: unrecognized access mode ${JSON.stringify(this._rawMode(app))} — failing closed.`); } catch (_) {}
+      return false;
+    }
     const sock = req.socket || {};
-    return isLanSource(this._clientIP(req)) && isLanSource(sock.localAddress || '');
+    const nets = { lanSubnets: lanSubnets(), tailscaleIPs: tailscaleIPs(), tunnelAddress: this._tunnelAddress() };
+    return sourceAllowedForMode(mode, this._clientIP(req), sock.localAddress || '', nets);
+  }
+
+  // The refusal text for a gate 403, per the app's (normalized)
+  // mode. Unknown mode gets a generic text — the detail is in
+  // the log line _sourceAllowed writes.
+  _gateRefusalMessage(app) {
+    const mode = this._gateMode(app);
+    if (mode === 'local') return 'This server only accepts clients on the same network (Local mode).';
+    if (mode === 'tailscale') return 'This server only accepts clients on the Tailscale network (Tailscale mode).';
+    if (mode === 'wireguard') return 'This server only accepts clients inside the WireGuard tunnel (WireGuard mode).';
+    if (mode === null) return 'This server cannot verify its access mode — refusing the request.';
+    return 'This server only accepts clients on its configured network.';
+  }
+
+  // Whether any ON app is in WireGuard mode (normalized). Used
+  // by the listener start path: the cert must carry the tunnel
+  // address as an IP SAN whenever a WG-mode app is on, even
+  // though the bind itself is 0.0.0.0 now (Phase 4).
+  _anyWgModeOn() {
+    if (this.cloudAppOn && this._gateMode('cloud') === 'wireguard') return true;
+    if (this._backupAppOn() && this._gateMode('backup') === 'wireguard') return true;
+    return false;
+  }
+
+  // Start-time backstop for WireGuard mode: an ON app in WG mode
+  // with NO tunnel address configured refuses to start, exactly
+  // as the old tunnel-only bind did (fail closed, loud error) —
+  // the UI's mode-switch pre-validation (main.js) should catch
+  // this first, but a hand-edited config at auto-start must not
+  // silently run a WG-mode app that can admit no tunnel client.
+  // Called BEFORE anything is stopped or changed, so a failed
+  // start leaves a working listener up.
+  _validateWgModes() {
+    if (this._anyWgModeOn() && !this._tunnelAddress()) {
+      throw new Error('WireGuard mode needs a tunnel address to listen on — set the WireGuard server address first.');
+    }
   }
 
   // The Cloud app's on/off flag, resynced to reality: false whenever
   // the listener is down. A failed start/restart must not leave the
-  // flag true — a stale true poisons _combinedBindAddress (a failed
-  // Cloud WireGuard start would keep forcing the tunnel bind for
-  // the Backup app). Idempotent: a no-op when the listener is up.
+  // flag true — a stale true used to poison _combinedBindAddress
+  // (a failed Cloud WireGuard start kept forcing the tunnel bind
+  // for the Backup app); the bind is 0.0.0.0 now, but the flag
+  // still drives status().running, so it must stay truthful.
+  // Idempotent: a no-op when the listener is up.
   syncCloudAppFlag() {
     if (this.cloudAppOn && !this.httpsServer) this.cloudAppOn = false;
   }
@@ -566,6 +752,76 @@ class CloudServer {
     // forge log lines.
     const safe = (v) => String(v == null ? '' : v).replace(/[\r\n]+/g, ' ');
     this.log('info', `[Cloud] ${safe(user) || '-'} @ ${safe(ip) || '-'}: ${safe(action)}${detail ? ' — ' + safe(detail) : ''}`);
+  }
+
+  // --- Cloud Audit Log (Phase 4) ---
+  // The persistent admin audit for the Cloud app — the counterpart
+  // of the Backup server's backup-audit.json, same entry shape
+  // { ts, user, role, action, jobId, jobName, result, detail },
+  // same cap (1000, oldest dropped), same atomic write. It
+  // records the events an admin must find after the fact without
+  // digging through app.log: login lockouts (creation only, not
+  // every 429) and access-mode switches. Read back through
+  // readCloudAudit (local admin only, via the cloud-get-audit
+  // IPC). NO password value ever goes in: callers pass only
+  // names, modes and results — never a request body.
+  _readCloudAuditFile() {
+    if (!this.cloudAuditFile) return this._cloudAuditMemory.slice();
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.cloudAuditFile, 'utf8'));
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (e) { return []; }
+  }
+  _writeCloudAuditFile(entries) {
+    if (!this.cloudAuditFile) { this._cloudAuditMemory = entries.slice(); return; }
+    try {
+      const dir = path.dirname(this.cloudAuditFile);
+      fs.mkdirSync(dir, { recursive: true });
+      const tmp = this.cloudAuditFile + '.tmp-' + process.pid;
+      fs.writeFileSync(tmp, JSON.stringify(entries, null, 2));
+      fs.renameSync(tmp, this.cloudAuditFile);
+    } catch (e) { this._cloudAuditMemory = entries.slice(); }
+  }
+  _cloudAuditAppend(entry) {
+    const safe = (v) => String(v == null ? '' : v).replace(/[\r\n]+/g, ' ').slice(0, 500);
+    const rec = {
+      ts: new Date().toISOString(),
+      user: safe(entry.user),
+      role: safe(entry.role),
+      action: safe(entry.action),
+      jobId: entry.jobId ? safe(entry.jobId) : null,
+      jobName: entry.jobName ? safe(entry.jobName) : null,
+      result: safe(entry.result),
+      detail: entry.detail ? safe(entry.detail) : null,
+    };
+    const entries = this._readCloudAuditFile();
+    entries.push(rec);
+    while (entries.length > MAX_AUDIT_ENTRIES) entries.shift();
+    this._writeCloudAuditFile(entries);
+    return rec;
+  }
+  readCloudAudit(limit) {
+    const entries = this._readCloudAuditFile();
+    const n = Number(limit) > 0 ? Math.min(Number(limit), MAX_AUDIT_ENTRIES) : 500;
+    return entries.slice(-n).reverse();
+  }
+
+  // Record an access-mode switch in both audit channels (app.log
+  // via _audit, persistent file via _cloudAuditAppend). Called
+  // from main.js after the save — the switch is a local-admin
+  // action, so the actor is 'admin' and the IP is 'local'. The
+  // modes passed are the normalized ones.
+  auditModeSwitch(oldMode, newMode, result, detail) {
+    const change = String(oldMode) + ' -> ' + String(newMode);
+    this._audit('local', 'admin', 'mode changed', change + (detail ? ' — ' + detail : ''));
+    this._cloudAuditAppend({ user: 'admin', role: 'admin', action: 'mode changed', jobId: null, jobName: null, result: result || 'ok', detail: change + (detail ? ' — ' + detail : '') });
+  }
+
+  // Does this server have a WireGuard tunnel address configured?
+  // (Public accessor for main.js mode-switch validation — the
+  // getter itself is _tunnelAddress.)
+  hasTunnelAddress() {
+    return !!this._tunnelAddress();
   }
 
 
@@ -839,10 +1095,10 @@ class CloudServer {
   // returned by the strict getter main passes at construction (null
   // when unset). There is deliberately NO fallback to the WireGuard
   // module's own default server address (10.0.0.1) here: that default
-  // is a WireGuard-side value, and binding/listening on it when
+  // is a WireGuard-side value, and gating/advertising it when
   // nothing configured it would advertise an address no tunnel
   // holds. Null means "no tunnel address available" — in WG mode
-  // _combinedBindAddress() then refuses to start (fail-closed)
+  // _validateWgModes() then refuses to start (fail-closed)
   // instead of silently falling back to any default.
   _tunnelAddress() {
     let addr = null;
@@ -857,28 +1113,33 @@ class CloudServer {
   // it routes /api/backup/* to the Backup app and everything else
   // to the Cloud app, and it stays up while EITHER app is on.
   //
-  // BIND DECISION (recorded here, 2026-12-03): the listener bind
-  // respects the MOST RESTRICTIVE ACTIVE mode of the two apps.
-  // WireGuard mode binds the tunnel address ONLY; Normal /
-  // Tailscale / Local all bind 0.0.0.0. So: if EITHER active app is
-  // in WireGuard mode -> bind the tunnel address (fail closed with
-  // no tunnel address, exactly as the Cloud server did alone);
-  // otherwise bind 0.0.0.0. An OFF app contributes no mode. The
-  // port is always the Cloud port (default 8443); the Backup app
-  // has no port of its own.
+  // BIND DECISION (Phase 4, 2026-12-03 — supersedes the Phase 2
+  // most-restrictive bind): the listener ALWAYS binds 0.0.0.0.
+  // That is what makes the two apps' modes INDEPENDENT — a
+  // WireGuard-mode app no longer drags the other app onto the
+  // tunnel address only (the Phase 2 constraint), so a Local app
+  // stays reachable from the LAN while the other app is in WG
+  // mode, and a WG app stays reachable from the tunnel while the
+  // other app is Local/Normal. THE CONSEQUENCE, stated plainly:
+  // a LAN client CAN now complete a TCP connection + TLS
+  // handshake to a WG-mode app; the app refuses it in code (403
+  // at the door, before login or data) instead of the socket
+  // refusing it. WG isolation is app-layer, not socket-level.
+  // An OFF app contributes no mode. The port is always the Cloud
+  // port (default 8443); the Backup app has no port of its own.
+  // What each app answers to is decided per request by its own
+  // mode (_sourceAllowed in _handle): Local = LAN subnets (+
+  // exactly 127.0.0.1, for in-app flows — media proxy, saved
+  // localhost records); Normal = any source; Tailscale = the
+  // tailnet (100.64.0.0/10) aimed at this machine's Tailscale
+  // address; WireGuard = the tunnel /24 aimed at the tunnel
+  // address. Loopback 127.0.0.1 / ::1 is admitted by every mode
+  // (same machine). A mode switch re-gates live with no restart
+  // (the gate reads the mode per request); the listener restart
+  // on a mode change is kept only because it drops Cloud
+  // sessions, as a successful switch always did.
   //
-  // LOCAL IS LAN-ONLY (Phase 3, 2026-12-03 — Mohamed's decision):
-  // the 0.0.0.0 bind above does NOT mean a Local app answers the
-  // world. A Local app refuses non-LAN clients at its own door
-  // (_localSourceAllowed in _handle, per app, per request): only
-  // clients on this machine's LAN subnets, AIMED at a LAN address
-  // or exactly 127.0.0.1 — plus exactly 127.0.0.1 as the source
-  // for in-app flows (media proxy, saved localhost records) — ever
-  // reach a Local app's login or endpoints. A Normal / Tailscale /
-  // WireGuard app is unaffected by the other app's Local gate.
-  //
-  //   start()           — the Cloud app turns on (+ listener up /
-  //                       rebinds to the combined bind).
+  //   start()           — the Cloud app turns on (+ listener up).
   //   stop()            — FULL stop: Cloud off + listener down +
   //                       Cloud sessions cleared. Used by shutdown,
   //                       the WireGuard restart path and the vault
@@ -886,12 +1147,11 @@ class CloudServer {
   //                       button (that is stopCloudApp()).
   //   stopCloudApp()    — the Cloud app turns off; the listener
   //                       stays up while the Backup app is on.
-  //   ensureListener()  — start the listener if down, rebind it
-  //                       if the combined bind / port / cert
-  //                       changed. The Backup start path calls this
-  //                       directly (via main) when the Cloud app is
-  //                       off, so the Backup app can bring the
-  //                       listener up on its own.
+  //   ensureListener()  — start the listener if down, restart it
+  //                       if the port / cert changed. The Backup
+  //                       start path calls this directly (via main)
+  //                       when the Cloud app is off, so the Backup
+  //                       app can bring the listener up on its own.
   //   restartListener() — stop + start the listener, keeping the
   //                       app flags. The Backup app's sessions
   //                       survive (they live on the BackupServer);
@@ -910,20 +1170,16 @@ class CloudServer {
     return !!(b && typeof b.isAppOn === 'function' && b.isAppOn());
   }
 
-  // The bind the listener needs right now, from the modes of the
-  // apps that are actually on. Throws (before anything is stopped
-  // or changed) when a WireGuard-mode app is on with no tunnel
-  // address — fail closed, exactly as the Cloud server did alone
-  // before the separation.
+  // The listener bind (Phase 4): ALWAYS 0.0.0.0 — the modes are
+  // enforced by the per-app gate, not the socket (see the BIND
+  // DECISION note above). _validateWgModes() runs first and
+  // throws (before anything is stopped or changed) when a
+  // WireGuard-mode app is on with no tunnel address — fail
+  // closed, exactly as the old tunnel-only bind did — so a
+  // failed start leaves the working listener up.
   _combinedBindAddress() {
-    const cloudWg = this.cloudAppOn && String((this._serverCfg().accessMode) || 'normal') === 'wireguard';
-    let backupWg = false;
-    const b = this._getBackupApp();
-    if (b && typeof b.isAppOn === 'function' && b.isAppOn() && typeof b.accessMode === 'function') backupWg = b.accessMode() === 'wireguard';
-    if (!cloudWg && !backupWg) return '0.0.0.0';
-    const addr = this._tunnelAddress();
-    if (!addr) throw new Error('WireGuard mode needs a tunnel address to listen on — set the WireGuard server address first.');
-    return addr;
+    this._validateWgModes();
+    return '0.0.0.0';
   }
 
   async ensureListener() {
@@ -933,40 +1189,57 @@ class CloudServer {
     const host = this._combinedBindAddress();
     const scfg = this._serverCfg();
     const port = scfg.port || 8443;
-    // In WG mode the listen address IS the tunnel address, so
-    // thread it into cert generation from this same strict source:
-    // the cert must carry it as an IP SAN (fix #2). Other modes
-    // pass null. The fingerprint is captured first: if the cert
-    // was regenerated, the running listener (which holds the old
+    // The cert must carry the tunnel address as an IP SAN (fix
+    // #2) whenever a WireGuard-mode app is on — thread it into
+    // cert generation from the same strict source, even though
+    // the listener binds 0.0.0.0 now. Other modes pass null.
+    // The fingerprint is captured first: if the cert was
+    // regenerated, the running listener (which holds the old
     // cert) must be restarted even when the bind did not change.
     const fpBefore = scfg.cert ? scfg.cert.fingerprint : null;
-    const tunnelIp = host !== '0.0.0.0' ? host : null;
+    const tunnelIp = this._anyWgModeOn() ? this._tunnelAddress() : null;
     await ensureCert(scfg, tunnelIp);
     const certChanged = (scfg.cert ? scfg.cert.fingerprint : null) !== fpBefore;
     if (this.httpsServer && this.bindAddress === host && this.port === port && !certChanged) return this.status();
-    if (this.httpsServer) await this._stopListener();
+    // Build the replacement FIRST: creating the server validates
+    // the key/cert synchronously, so a bad cert throws before the
+    // running listener is touched. When the bind (host/port) is
+    // CHANGING, the new server is bound BEFORE the old one is
+    // closed — a failed rebind (port in use) leaves the working
+    // listener serving, and the caller sees the error with the old
+    // state intact (Phase 4 item 1: a failed save must not take a
+    // running server down). When the bind is UNCHANGED (a
+    // cert-only restart) two servers cannot hold one port, so the
+    // old listener goes first — exactly as before.
+    const sameBind = !!(this.httpsServer && this.bindAddress === host && this.port === port);
     this.onConfigChange();
     const server = https.createServer({ key: scfg.cert.key, cert: scfg.cert.cert }, (req, res) => {
       this._handle(req, res).catch((e) => {
         try { this._sendJson(res, 500, { error: 'Server error.' }); } catch (_) {}
       });
     });
-    try {
-      await new Promise((resolve, reject) => {
-        server.once('error', reject);
-        server.listen(port, host, () => { server.removeListener('error', reject); resolve(); });
-      });
-    } catch (e) {
-      if (host !== '0.0.0.0') {
-        throw new Error('Could not listen on ' + host + ':' + port + ' (' + (e && e.message ? e.message : String(e)) + '). In WireGuard mode the server only listens on the tunnel address — start the WireGuard tunnel first.');
-      }
-      throw e;
-    }
+    if (sameBind) await this._stopListener();
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(port, host, () => { server.removeListener('error', reject); resolve(); });
+    });
+    const old = this.httpsServer;
     this.httpsServer = server;
     this.port = port;
     this.bindAddress = host;
+    if (old) await this._closeServer(old);
     this.log('info', `[Cloud] Server started on ${host}:${port} (fingerprint ${scfg.cert.fingerprint.slice(0, 16)}…)`);
     return this.status();
+  }
+
+  // Close one listener server (given, not necessarily the current
+  // one): close() alone waits for open connections forever, so
+  // destroy them and never hang on a client holding a connection.
+  async _closeServer(s) {
+    if (!s) return;
+    const closed = new Promise((resolve) => s.close(() => resolve()));
+    try { s.closeAllConnections(); } catch (e) {}
+    await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, 5000))]);
   }
 
   async _stopListener() {
@@ -975,11 +1248,7 @@ class CloudServer {
     this.httpsServer = null;
     this.port = 0;
     this.bindAddress = null;
-    // close() alone waits for open connections forever; destroy them
-    // so a stop never hangs on a client holding a connection open.
-    const closed = new Promise((resolve) => s.close(() => resolve()));
-    try { s.closeAllConnections(); } catch (e) {}
-    await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, 5000))]);
+    await this._closeServer(s);
   }
 
   async stopListenerIfIdle() {
@@ -992,40 +1261,43 @@ class CloudServer {
     // stopped). Cloud sessions are dropped — the Cloud app restarts
     // with the listener, as it did before the separation.
     if (!this.httpsServer && !this.cloudAppOn) return this.status();
-    // Compute the bind BEFORE stopping the listener: a WireGuard
-    // start with no tunnel address throws here, while the working
+    // Validate BEFORE touching the listener: a WireGuard start
+    // with no tunnel address throws here, while the working
     // listener is still up, instead of after it was torn down.
-    // (ensureListener computes it first for the same reason — a
-    // restart must not lose a good listener to a bad bind.)
+    // (ensureListener validates first for the same reason — a
+    // restart must not lose a good listener to a bad mode.)
     const wasOn = this.cloudAppOn;
     this._combinedBindAddress();
-    if (this.httpsServer) await this._stopListener();
-    this.sessions.clear();
-    this._davAuthCache.clear();
-    this._davLocks.clear();
+    // ensureListener rebinds atomically when the bind changes
+    // (bind the new server first, close the old one after it is
+    // up), so a failed restart — port in use, bad cert — leaves
+    // the old listener serving. Sessions are dropped only on a
+    // SUCCESSFUL restart: a failed restart keeps the old listener
+    // and the sessions on it, exactly as if nothing had happened.
     try {
       await this.ensureListener();
     } catch (e) {
-      // The restart failed and the listener is down: the Cloud app
-      // flag must say so — a stale true would keep forcing the
-      // WireGuard bind for the Backup app (see syncCloudAppFlag).
-      // When the listener is somehow still up, keep the old flag.
+      // The restart failed: the Cloud app flag must say so only
+      // when the listener really is down — when the listener is
+      // still up (the atomic rebind kept it), keep the old flag.
       this.cloudAppOn = this.httpsServer ? wasOn : false;
       throw e;
     }
+    this.sessions.clear();
+    this._davAuthCache.clear();
+    this._davLocks.clear();
     return this.status();
   }
 
   async start() {
     // The Cloud app turns on. The listener comes up with it — or
-    // rebinds, if the Backup app already had it up on another bind
-    // (e.g. the Backup app is on in Local mode and the Cloud app
-    // starts in WireGuard mode). A failed start leaves the flag
+    // restarts, if the Backup app already had it up (e.g. the
+    // port or cert changed). A failed start leaves the flag
     // true only when the listener is still up (the app is still
     // serving); when the listener is down the flag is cleared, so
     // a half-started Cloud app never reports itself on while its
-    // listener is bound wrong — and a stale true flag never forces
-    // a tunnel bind for the Backup app.
+    // listener is down — and a stale true flag never
+    // misreports the app as on.
     const wasOn = this.cloudAppOn;
     this.cloudAppOn = true;
     try {
@@ -1035,10 +1307,9 @@ class CloudServer {
       // DOWN — wasOn is true at launch (the constructor seeds the
       // flag from the saved enabled flag), so a failed auto-start
       // in WireGuard mode with no tunnel address left cloudAppOn
-      // true forever, and _combinedBindAddress kept forcing the
-      // tunnel bind for the Backup app. When the listener is still
-      // up (e.g. serving Backup) keep wasOn; when it is down the
-      // app is off, whatever the flag said before.
+      // true forever. When the listener is still up (e.g. serving
+      // Backup) keep wasOn; when it is down the app is off,
+      // whatever the flag said before.
       this.cloudAppOn = this.httpsServer ? wasOn : false;
       throw e;
     }
@@ -1126,7 +1397,7 @@ class CloudServer {
     return null;
   }
 
-  _noteLoginFail(ip, kind) {
+  _noteLoginFail(ip, kind, user) {
     const key = this._lockKey(ip, kind);
     const rec = this.loginFails.get(key) || { fails: 0, lockedUntil: 0, lastFailAt: 0 };
     rec.fails += 1;
@@ -1135,6 +1406,14 @@ class CloudServer {
       rec.lockedUntil = Date.now() + LOCKOUT_MS;
       rec.fails = 0;
       this._audit(ip, null, 'login locked out', `too many failed attempts (${MAX_LOGIN_FAILS})`);
+      // Phase 4 (item 5): the lockout CREATION also goes to the
+      // persistent Cloud Audit Log (admin-only read) — one entry
+      // per lockout, never one per 429, so the capped log cannot
+      // flood. The attempted user name rides along (the caller
+      // passes it); no password ever does.
+      try {
+        this._cloudAuditAppend({ user: user || '', role: '', action: (kind === 'dav' ? 'dav login locked out' : 'login locked out'), jobId: null, jobName: null, result: 'locked', detail: `too many failed attempts (${MAX_LOGIN_FAILS}) from ${ip}` });
+      } catch (_) {}
     }
     this.loginFails.set(key, rec);
   }
@@ -1268,11 +1547,13 @@ class CloudServer {
     if (pathname === '/api/backup/login' || pathname === '/api/backup/logout' || pathname.startsWith('/api/backup/')) {
       const b = this._getBackupApp();
       if (!b || typeof b.isAppOn !== 'function' || !b.isAppOn()) { this._sendJson(res, 503, { error: 'Backup server is not running.' }); return; }
-      // LAN-only (Phase 3): a Backup app in Local mode refuses
-      // non-LAN sources before login or any endpoint (403, never a
-      // login success). Checked after the on/off gate, so an off
-      // app still answers 503 as before.
-      if (!this._localSourceAllowed(req, 'backup')) { this._sendJson(res, 403, { error: 'This server only accepts clients on the same network (Local mode).' }); return; }
+      // Per-app gate (Phase 4): the Backup app refuses
+      // wrong-network sources before login or any endpoint (403,
+      // never a login success), by ITS OWN mode — a Local Backup
+      // app still answers the LAN while the Cloud app is in WG
+      // mode, and vice versa. Checked after the on/off gate, so
+      // an off app still answers 503 as before.
+      if (!this._sourceAllowed(req, 'backup')) { this._sendJson(res, 403, { error: this._gateRefusalMessage('backup') }); return; }
       await b.handleBackup(req, res, ip);
       return;
     }
@@ -1282,10 +1563,11 @@ class CloudServer {
     // switch and the saved flag must say on.
     if (!this.cloudAppOn || !this._serverCfg().enabled) { this._sendJson(res, 503, { error: 'Cloud server is not running.' }); return; }
 
-    // LAN-only (Phase 3): a Cloud app in Local mode refuses
-    // non-LAN sources before login, DAV or any endpoint (403).
-    // Same placement as the Backup gate: after the on/off gate.
-    if (!this._localSourceAllowed(req, 'cloud')) { this._sendJson(res, 403, { error: 'This server only accepts clients on the same network (Local mode).' }); return; }
+    // Per-app gate (Phase 4): the Cloud app refuses wrong-network
+    // sources before login, DAV or any endpoint (403), by ITS OWN
+    // mode. Same placement as the Backup gate: after the on/off
+    // gate.
+    if (!this._sourceAllowed(req, 'cloud')) { this._sendJson(res, 403, { error: this._gateRefusalMessage('cloud') }); return; }
 
     if (req.method === 'POST' && pathname === '/api/login') {
       // 2026-11-30: a 429 used to leave NO audit line, so lockout
@@ -1313,7 +1595,7 @@ class CloudServer {
         await verifyPassword(String(body.password || ''), DUMMY_CREDENTIALS.salt, DUMMY_CREDENTIALS.hash);
       }
       if (!ok) {
-        this._noteLoginFail(ip, 'login');
+        this._noteLoginFail(ip, 'login', String(body.user || ''));
         this._audit(ip, String(body.user || ''), 'login failed', '');
         this._sendJson(res, 401, { error: 'Wrong user name or password.' });
         return;
@@ -1369,14 +1651,15 @@ class CloudServer {
       // at all. (The client re-orders with this name first and
       // also derives it locally when talking to an older server
       // that does not send it — see buildAltHosts.)
-      // WireGuard mode (fix #3, 2026-12-01): the server binds the
-      // tunnel address ONLY, so LAN IPs are unreachable by
-      // construction (LAN IP:8443 refuses) and must not be
-      // advertised — a client retrying under one would fail. The
-      // tunnel address goes FIRST: it is the only reachable
-      // alternate for the 1219 retry (buildAltHosts/mapDrive).
-      // DDNS / Tailscale name entries stay as-is.
-      const wgMode = String((this._serverCfg().accessMode) || 'normal') === 'wireguard';
+      // WireGuard mode (fix #3, 2026-12-01): the gate refuses
+      // LAN clients for a WG-mode app, so LAN IPs are unusable
+      // as retry addresses and must not be advertised — a client
+      // retrying under one would fail. The tunnel address goes
+      // FIRST: it is the only reachable alternate for the 1219
+      // retry (buildAltHosts/mapDrive). DDNS / Tailscale name
+      // entries stay as-is. The mode is read normalized, so a
+      // hand-edited 'WIREGUARD' hides the LAN IPs too.
+      const wgMode = this._gateMode('cloud') === 'wireguard';
       const addrs = wgMode ? [] : lanIPs();
       if (wgMode) {
         const tun = this._tunnelAddress();
@@ -1788,7 +2071,7 @@ class CloudServer {
       // 5-wrong-passwords lockout itself is unchanged. The dummy
       // scrypt above still runs on this path, so timing reveals
       // nothing about whether the user exists.
-      if (m) this._noteLoginFail(ip, 'dav');
+      if (m) this._noteLoginFail(ip, 'dav', name);
       this._audit(ip, name, 'dav login failed', '');
       res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="TechVision Cloud"', 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Wrong user name or password.' }));
@@ -2329,4 +2612,4 @@ class CloudServer {
   }
 }
 
-module.exports = { CloudServer, defaultServerConfig, ensureCert, certSans, certCoversHost, certNeedsRegen, certIsCA, fingerprintOfCertPem, hashPassword, verifyPassword, verifyPasswordDetailed, lanIPs, lanSubnets, isLanSource, detectPublicIP, MAX_UPLOAD_BYTES };
+module.exports = { CloudServer, defaultServerConfig, ensureCert, certSans, certCoversHost, certNeedsRegen, certIsCA, fingerprintOfCertPem, hashPassword, verifyPassword, verifyPasswordDetailed, lanIPs, lanSubnets, isLanSource, isLoopbackIp, isTailscaleIp, tailscaleIPs, normalizeAccessMode, sourceAllowedForMode, detectPublicIP, MAX_UPLOAD_BYTES };

@@ -1742,28 +1742,29 @@
   }
 
   // One shared listener, one bind: the text both server pages show
-  // about the effective listen address (Phase 2). When an app in
-  // WireGuard mode forces the tunnel-only bind, the OTHER app
-  // inherits it — the admin sees which app forced it and why the
-  // other app's reachability changed. Switching that app's mode
-  // back restores the other app; nothing is weakened silently.
-  // LAN-only (Phase 3): the listener still binds 0.0.0.0, but an
-  // app in Local mode answers only to the LAN (plus this computer
-  // itself, 127.0.0.1) — so the 0.0.0.0 line must say LAN-only,
-  // not "all addresses", when it describes a LAN-gated app.
-  // `lanOnly` is per line: the Cloud page passes the Cloud app's
-  // flag, the Backup page the Backup app's, and the Local tab the
-  // listener-wide flag (every ON app Local) — the tab describes
-  // the shared listener, not one app.
+  // about the effective listen address (Phase 2, rewritten Phase
+  // 4). The listener ALWAYS binds 0.0.0.0 now, and each app's
+  // reachability is decided by ITS OWN mode at its own door
+  // (per-app gate) — so the line names both apps' gates instead
+  // of claiming a tunnel-only bind. A WireGuard-mode app is
+  // reachable only inside the tunnel even though the socket is
+  // on 0.0.0.0: a wrong-network client is refused 403 before
+  // login. `lanOnly` is kept for call compatibility; the line no
+  // longer needs it, because it describes both apps at once.
   function bindListenText(bindInfo, port, lanOnly) {
     if (!bindInfo || !bindInfo.listenAddress) return 'Listener is down — start a server to bring it up.';
     var p = String(port || 8443);
+    var gateText = function (mode) {
+      if (mode === 'local') return 'answers only to computers on the same network (plus this computer itself, 127.0.0.1)';
+      if (mode === 'tailscale') return 'answers only to computers on the Tailscale network (plus this computer itself)';
+      if (mode === 'wireguard') return 'answers only to computers inside the WireGuard tunnel (plus this computer itself)';
+      if (mode === 'unknown') return 'refuses all clients until its access mode is fixed';
+      return 'answers any client';
+    };
     if (bindInfo.listenAddress === '0.0.0.0') {
-      if (lanOnly) return 'Listening on 0.0.0.0:' + p + ' — LAN-only: this server answers only to computers on the same network (plus this computer itself, 127.0.0.1). Computers outside the LAN are refused.';
-      return 'Listening on all addresses (0.0.0.0:' + p + ') — reachable on the LAN and, in Normal mode, from outside.';
+      return 'Listening on 0.0.0.0:' + p + ' — the Cloud server ' + gateText(bindInfo.cloudMode) + '; the Backup server ' + gateText(bindInfo.backupMode) + '.';
     }
-    var who = bindInfo.forcedBy === 'both' ? 'Both servers are' : bindInfo.forcedBy === 'backup' ? 'The Backup server is' : 'The Cloud server is';
-    return 'Listening on ' + bindInfo.listenAddress + ':' + p + ' only — ' + who + ' in WireGuard mode, so this server is reachable only inside the tunnel too. Switch that server back to Local, Normal or Tailscale to reach it on the LAN again.';
+    return 'Listening on ' + bindInfo.listenAddress + ':' + p + ' — the Cloud server ' + gateText(bindInfo.cloudMode) + '; the Backup server ' + gateText(bindInfo.backupMode) + '.';
   }
 
   /* Local tab (Phase 2): the same-network way into this computer's
@@ -1877,6 +1878,73 @@
     // The edited user vanished (deleted from another view): close
     // the form instead of editing a ghost.
     if (cloudEditingUser && !(users || []).some(function (x) { return x.name === cloudEditingUser; })) closeCloudUserEdit();
+    // Cloud Audit Log (Phase 4): lockouts + mode changes, loaded
+    // with the Server panel — throttled inside loadCloudAudit.
+    loadCloudAudit();
+  }
+
+  /* Cloud Audit Log (Phase 4): the persistent admin audit for the
+     Cloud app — login lockouts (one entry per lockout, never per
+     429) and access-mode switches. Same entry shape as the Backup
+     Audit Log, newest first. The card is built here (no new
+     markup in index.html) and reuses the page's own classes, so
+     the Server panel keeps its design; the list shows the latest
+     8 so the panel stays compact. */
+  var cloudAuditEntries = null;
+  var cloudAuditLoading = false;
+  var cloudAuditLoadedAt = 0;
+  async function loadCloudAudit() {
+    if (!api || typeof api.cloudGetAudit !== 'function') return;
+    if (cloudAuditLoading) return;
+    if (cloudAuditEntries && (Date.now() - cloudAuditLoadedAt) < 30000) { renderCloudAudit(); return; }
+    cloudAuditLoading = true;
+    try {
+      var r = await api.cloudGetAudit();
+      if (r && r.success) { cloudAuditEntries = r.entries || []; cloudAuditLoadedAt = Date.now(); }
+    } catch (e) { /* keep the previous list; the card says so */ }
+    cloudAuditLoading = false;
+    renderCloudAudit();
+  }
+  function renderCloudAudit() {
+    var panel = $('cloudServerPanel'); if (!panel) return;
+    var card = $('cloudAuditCard');
+    if (!card) {
+      card = document.createElement('div');
+      card.className = 'card cloud-section';
+      card.id = 'cloudAuditCard';
+      panel.appendChild(card);
+    }
+    card.innerHTML = '';
+    var title = document.createElement('h3');
+    title.style.cssText = 'margin:0 0 4px;font-size:14px;';
+    title.textContent = 'Audit Log — lockouts and mode changes' + (cloudAuditEntries ? ' (' + cloudAuditEntries.length + ')' : '');
+    card.appendChild(title);
+    var note = document.createElement('p');
+    note.className = 'cloud-muted';
+    note.style.cssText = 'margin:0 0 8px;';
+    note.textContent = 'Recorded on this server: who was locked out, and when the access mode changed. Passwords are never written here.';
+    card.appendChild(note);
+    if (!cloudAuditEntries) {
+      var loading = document.createElement('div');
+      loading.className = 'cloud-muted';
+      loading.textContent = cloudAuditLoading ? 'Loading…' : 'Could not load the Audit Log.';
+      card.appendChild(loading);
+      return;
+    }
+    if (!cloudAuditEntries.length) {
+      var empty = document.createElement('div');
+      empty.className = 'cloud-muted';
+      empty.textContent = 'No lockouts or mode changes recorded yet.';
+      card.appendChild(empty);
+      return;
+    }
+    cloudAuditEntries.slice(0, 8).forEach(function (e) {
+      var row = document.createElement('div');
+      row.className = 'job-meta';
+      row.style.cssText = 'padding:4px 0;border-top:1px solid var(--border);';
+      row.textContent = (e.ts ? formatDate(e.ts) : '—') + ' — ' + (e.user || '—') + ' — ' + (e.action || '—') + ' — ' + (e.result || '—') + (e.detail ? ' — ' + e.detail : '');
+      card.appendChild(row);
+    });
   }
 
   // --- Edit user form (Server tab) ---

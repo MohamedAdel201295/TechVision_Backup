@@ -106,6 +106,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // TechVision Cloud — server
   cloudGetConfig: () => ipcRenderer.invoke('cloud-get-config'),
+  cloudGetAudit: () => ipcRenderer.invoke('cloud-get-audit'),
   cloudDetectIP: () => ipcRenderer.invoke('cloud-detect-ip'),
   cloudServerSave: (cfg) => ipcRenderer.invoke('cloud-server-save', cfg),
   cloudServerStart: () => ipcRenderer.invoke('cloud-server-start'),

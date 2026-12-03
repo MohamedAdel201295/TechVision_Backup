@@ -428,16 +428,22 @@ function getCloudServer() {
       onConfigChange: () => saveCloudConfig(),
       log: (level, message) => appendAppLog(level, message),
       // The WireGuard server tunnel address (wireguard.json
-      // server.address, exactly as configured): the Cloud server
-      // binds to it — and only it — in WireGuard mode. Read live
-      // at start time so a WireGuard address change is picked up
-      // on restart. Strict: no default is applied here — when no
+      // server.address, exactly as configured): the per-app gate
+      // admits tunnel sources only in WireGuard mode, and a
+      // WG-mode app with no tunnel address refuses to start
+      // (cloud-server.js _validateWgModes). Read live at start
+      // time so a WireGuard address change is picked up on
+      // restart. Strict: no default is applied here — when no
       // address was ever configured this returns null and the
       // Cloud server refuses to start in WireGuard mode instead
-      // of silently binding the default 10.0.0.1
+      // of silently using the default 10.0.0.1
       // (getWgTunnelAddressStrict). Normal/Tailscale modes never
       // use this address.
       tunnelAddress: () => getWgTunnelAddressStrict(),
+      // The persistent Cloud Audit Log (cloud-audit.json, next
+      // to cloud.json) — lockouts and mode switches for the
+      // admin, the counterpart of the Backup audit (Phase 4).
+      cloudAuditFile: path.join(app.getPath('userData'), '.techvision', 'cloud-audit.json'),
       // Backup Separation (Phase 1, 2026-12-03): the Backup server
       // is its own app now (backup-server.js) with its own users,
       // sessions and audit. It shares this server's HTTPS listener
@@ -500,8 +506,10 @@ function getBackupServer() {
       onConfigChange: () => saveBackupConfig(),
       log: (level, message) => appendAppLog(level, message),
       // The WireGuard server tunnel address, same strict source as
-      // the Cloud server: the shared listener binds to it — and
-      // only it — when an active app is in WireGuard mode.
+      // the Cloud server: the per-app gate admits tunnel sources
+      // only in WireGuard mode, and a WG-mode app with no tunnel
+      // address refuses to start. The listener itself always
+      // binds 0.0.0.0 (Phase 4).
       tunnelAddress: () => getWgTunnelAddressStrict(),
       // The Backup Client provider: the SAME object the Cloud
       // server used before the move — the server's own Backup
@@ -4212,9 +4220,18 @@ ipcMain.handle('vault-lock', async () => { lockVault(); return { success: true }
    everything inside it). Anything else normalises to 'normal' —
    old records that predate the modes have no field at all. */
 function cloudAccessMode(v) {
-  if (v === 'local') return 'local';
-  if (v === 'tailscale') return 'tailscale';
-  if (v === 'wireguard') return 'wireguard';
+  // Normalized the same way as the Backup side (trim +
+  // lowercase — Phase 4 item 4): a hand-edited 'WIREGUARD'
+  // is WireGuard, not Normal. Anything else still falls back
+  // to 'normal' — old records that predate the modes have no
+  // field at all. NOTE: this is the DISPLAY / client-record
+  // normalizer, not the gate: the server gate
+  // (cloud-server.js _gateMode) fails CLOSED on an
+  // unrecognized mode instead of falling back to Normal.
+  const m = String(v == null ? '' : v).trim().toLowerCase();
+  if (m === 'local') return 'local';
+  if (m === 'tailscale') return 'tailscale';
+  if (m === 'wireguard') return 'wireguard';
   return 'normal';
 }
 ipcMain.handle('cloud-get-config', async () => {
@@ -4243,11 +4260,32 @@ ipcMain.handle('cloud-get-config', async () => {
 });
 
 ipcMain.handle('cloud-detect-ip', async () => {
+  // Entry gate (Phase 4 item 3): the detected addresses are
+  // this machine's topology (LAN + public IP) — they answer
+  // only after unlock, like every other saved state. All
+  // in-app callers are post-unlock UI (Detect buttons, the
+  // Local-mode address line), so nothing legitimate needs
+  // this before unlock; the locked shape still carries the
+  // empty fields so callers that read r.lanIPs keep working.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED', publicIP: null, lanIPs: [] };
   const [publicIP, lanIPs] = await Promise.all([
     cloudServerMod.detectPublicIP(),
     Promise.resolve(cloudServerMod.lanIPs()),
   ]);
   return { publicIP, lanIPs };
+});
+
+// Cloud Audit Log (Phase 4): the persistent admin audit for the
+// Cloud app — lockouts and mode switches. Local admin only
+// (entry gate, like every other saved state); the entries are
+// newest-first, capped at 500 per read.
+ipcMain.handle('cloud-get-audit', async () => {
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+  try {
+    return { success: true, entries: getCloudServer().readCloudAudit(500) };
+  } catch (e) {
+    return { success: false, error: e && e.message ? e.message : 'Could not read the Cloud Audit Log.' };
+  }
 });
 
 ipcMain.handle('cloud-server-save', async (event, opts) => {
@@ -4260,9 +4298,20 @@ ipcMain.handle('cloud-server-save', async (event, opts) => {
   const portChanged = cfg.server.port !== port;
   const accessMode = cloudAccessMode(opts && opts.accessMode);
   const modeChanged = cloudAccessMode(cfg.server.accessMode) !== accessMode;
+  const oldMode = cloudAccessMode(cfg.server.accessMode);
+  // Phase 4 (item 1): a switch INTO WireGuard mode with no tunnel
+  // address configured is refused BEFORE anything is saved. The
+  // old code saved the mode, then the restart threw, then the
+  // catch set enabled=false while the app was still serving — so
+  // the pill said Running while the toggle was off, and recovery
+  // needed a mode flip before Start. Refusing the switch leaves
+  // the mode, the app and the UI exactly as they were, and
+  // Stop+Start converges (nothing half-applied).
+  if (modeChanged && accessMode === 'wireguard' && !getCloudServer().hasTunnelAddress()) {
+    return { success: false, error: 'WireGuard mode needs a tunnel address to listen on — set the WireGuard server address first.' };
+  }
   // DDNS hostname (round 2 #9): recorded for clients — the server
-  // itself listens on 0.0.0.0 in normal mode (the tunnel address in
-  // WireGuard mode) and never consumes it. Also feeds the
+  // itself listens on 0.0.0.0 and never consumes it. Also feeds the
   // certificate SANs (round 2 #12).
   const ddnsHostname = String((opts && opts.ddnsHostname) || '').trim().slice(0, 253);
   // A DDNS change feeds the cert SANs, so a running server must
@@ -4278,6 +4327,7 @@ ipcMain.handle('cloud-server-save', async (event, opts) => {
   // newly learned name restarts the server below, so the new
   // certificate covers it — same as a DDNS change.
   const tsChanged = await refreshServerTailscaleHostname();
+  let saveError = null;
   try {
     if (!cfg.server.enabled && wasRunning) {
       // The Cloud app turns off; the listener stays up while the
@@ -4295,15 +4345,27 @@ ipcMain.handle('cloud-server-save', async (event, opts) => {
       await getCloudServer().start();
     }
   } catch (e) {
-    // The server is down: do not leave enabled=true in the config.
-    try { cfg.server.enabled = false; saveCloudConfig(); } catch (_) {}
-    // Phase 2: the live on/off flag must match too — start() and
-    // restartListener() already resync it on failure, but resync
-    // here as well so no path leaves a stale true behind to force
-    // the WireGuard bind for the Backup app.
+    saveError = e;
+    // Phase 4 (item 1): the old catch set enabled=false
+    // unconditionally — a lie when the restart failed but the app
+    // is still serving (the validation throws before the listener
+    // is touched, and restartListener keeps the flag when the
+    // listener is up). Resync the saved flag to the live truth
+    // instead: enabled stays true exactly when the app is still
+    // running. When the user was turning the app OFF their false
+    // stands — only resync a switch the user wanted ON.
     try { getCloudServer().syncCloudAppFlag(); } catch (_) {}
-    return { success: false, error: e && e.message ? e.message : String(e) };
+    try {
+      if (opts && opts.enabled) { cfg.server.enabled = getCloudServer().status().running; saveCloudConfig(); }
+    } catch (_) {}
   }
+  // Phase 4 (item 2): every mode switch is audited (Cloud audit),
+  // whether the restart succeeded or not — the mode WAS saved
+  // either way, so the gate already enforces it.
+  if (modeChanged) {
+    try { getCloudServer().auditModeSwitch(oldMode, accessMode, saveError ? 'restart failed' : 'ok', saveError ? (saveError.message || String(saveError)) : null); } catch (_) {}
+  }
+  if (saveError) return { success: false, error: saveError.message || String(saveError) };
   return { success: true, status: getCloudServer().status() };
 });
 
@@ -4488,6 +4550,16 @@ ipcMain.handle('backup-server-save', async (event, opts) => {
   const wasOn = getBackupServer().isAppOn();
   const accessMode = backupAccessMode(opts && opts.accessMode);
   const modeChanged = backupAccessMode(cfg.server.accessMode) !== accessMode;
+  const oldMode = backupAccessMode(cfg.server.accessMode);
+  // Phase 4 (item 1): a switch INTO WireGuard mode with no tunnel
+  // address configured is refused BEFORE anything is saved — same
+  // half-applied wrinkle as the Cloud side (saved mode, failed
+  // restart, app wrongly off, recovery needing a mode flip
+  // before Start). Refusing the switch leaves everything as it
+  // was, and Stop+Start converges.
+  if (modeChanged && accessMode === 'wireguard' && !getCloudServer().hasTunnelAddress()) {
+    return { success: false, error: 'WireGuard mode needs a tunnel address to listen on — set the WireGuard server address first.' };
+  }
   cfg.server.enabled = !!(opts && opts.enabled);
   cfg.server.accessMode = accessMode;
   saveBackupConfig();
@@ -4496,6 +4568,7 @@ ipcMain.handle('backup-server-save', async (event, opts) => {
   // newly learned name restarts the listener below, so the new
   // certificate covers it — same as a DDNS change on the Cloud side.
   const tsChanged = await refreshServerTailscaleHostname();
+  let saveError = null;
   try {
     if (!cfg.server.enabled && wasOn) {
       // The Backup app turns off: its server sessions die with it
@@ -4509,16 +4582,31 @@ ipcMain.handle('backup-server-save', async (event, opts) => {
       // the listener never goes down for the Cloud app either.
       await getCloudServer().restartListener();
     } else if (cfg.server.enabled && !wasOn) {
-      // Bring the shared listener up for the Backup app (or rebind
-      // it, if the Cloud app already had it up on another bind —
-      // e.g. Backup in WireGuard mode while Cloud is Normal).
+      // Bring the shared listener up for the Backup app (or
+      // restart it, if the Cloud app already had it up).
       await getCloudServer().ensureListener();
     }
   } catch (e) {
-    // The server is down: do not leave enabled=true in the config.
-    try { cfg.server.enabled = false; saveBackupConfig(); } catch (_) {}
-    return { success: false, error: e && e.message ? e.message : String(e) };
+    saveError = e;
+    // Phase 4 (item 1): the old catch set enabled=false
+    // unconditionally — a lie when the restart failed but the app
+    // is still serving (the validation throws before the listener
+    // is touched). The Backup app's on/off IS the saved flag, so
+    // resync it to the live truth: enabled stays true exactly
+    // when the app was already on and the listener is still up.
+    // An app that was off and failed to start stays off.
+    // When the user was turning the app OFF their false stands.
+    try {
+      if (opts && opts.enabled) { cfg.server.enabled = wasOn && getCloudServer().isListenerUp(); saveBackupConfig(); }
+    } catch (_) {}
   }
+  // Phase 4 (item 2): every mode switch is audited (Backup audit),
+  // whether the restart succeeded or not — the mode WAS saved
+  // either way, so the gate already enforces it.
+  if (modeChanged) {
+    try { getBackupServer().auditModeSwitch(oldMode, accessMode, saveError ? 'restart failed' : 'ok', saveError ? (saveError.message || String(saveError)) : null); } catch (_) {}
+  }
+  if (saveError) return { success: false, error: saveError.message || String(saveError) };
   return { success: true, status: getBackupServer().status() };
 });
 
@@ -6523,28 +6611,32 @@ async function wgApplyServerSettings(opts) {
   }
   if (restartError) return { success: false, error: 'Settings saved, but the running server could not be rebuilt: ' + restartError + ' Restart the server to apply them.', address: v.address, listenPort: v.listenPort };
   if (changed) refreshWgControl();
-  /* The Cloud server in WireGuard mode binds the tunnel address and
-     only it — so when the tunnel address itself changes, a running
-     Cloud server must rebind to the new address, or it keeps serving
-     the old one until a manual restart. Same stop + start pattern as
-     cloud-server-save's port/mode restart, and only when Cloud is
-     actually running in WG mode: a stopped server is never started
-     by this, and normal/Tailscale modes keep their 0.0.0.0 binding
-     (a listen-port-only change rebinds nothing either). The new
-     address is already saved (saveWgConfig above), so the strict
-     tunnel-address getter hands the restart the new address. A
-     failed rebind leaves the Cloud server stopped and is reported
-     like the tunnel-rebuild failure above — the settings themselves
-     are saved. */
+  /* The gate admits tunnel clients by the tunnel address, and the
+     cert must carry it as an IP SAN — so when the tunnel address
+     itself changes, a running WireGuard-mode server must restart
+     for the new address to take effect (gate + cert), or it keeps
+     serving the old one until a manual restart. Same stop + start
+     pattern as cloud-server-save's port/mode restart, and only
+     when an app is actually running in WG mode: a stopped server
+     is never started by this, and normal/Tailscale modes keep
+     serving (a listen-port-only change restarts nothing either).
+     The new address is already saved (saveWgConfig above), so the
+     strict tunnel-address getter hands the restart the new
+     address. A failed restart leaves the server stopped and is
+     reported like the tunnel-rebuild failure above — the settings
+     themselves are saved. */
   let cloudRebound = false, cloudRebindError = null;
   if (addressChanged) {
     try {
       const cloudCfg = getCloudConfig();
-      // The tunnel address changed: the shared listener's bind
-      // depends on it whenever an active app is in WireGuard mode
-      // (Cloud or Backup). Rebind the listener — a listener
-      // restart keeps Backup sessions alive, where a full stop +
-      // start would drop the listener for the Backup app too.
+      // The tunnel address changed: the gate and the cert depend
+      // on it whenever an active app is in WireGuard mode (Cloud
+      // or Backup). Restart the listener so the new cert carries
+      // the new tunnel address as an IP SAN — a listener restart
+      // keeps Backup sessions alive, where a full stop + start
+      // would drop the listener for the Backup app too. (The gate
+      // itself reads the new address live, so reachability never
+      // waits for the restart.)
       const cloudWgOn = getCloudServer().status().running && cloudAccessMode(cloudCfg.server.accessMode) === 'wireguard';
       const backupWgOn = getBackupServer().isAppOn() && backupAccessMode(getBackupConfig().server.accessMode) === 'wireguard';
       if (getCloudServer().isListenerUp() && (cloudWgOn || backupWgOn)) {

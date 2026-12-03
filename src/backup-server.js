@@ -355,10 +355,13 @@ class BackupServer {
   //   user store — NOT cloud.json).
   //   log(level, message): audit log, e.g. main.js appendAppLog.
   //   tunnelAddress: the WireGuard server tunnel address (a bare
-  //   IPv4 string, or a () => string getter evaluated at bind
+  //   IPv4 string, or a () => string getter evaluated at gate
   //   time — main passes one reading wireguard.json, the single
   //   source of truth). Used ONLY when an active app is in
-  //   WireGuard mode; see the bind decision in cloud-server.js.
+  //   WireGuard mode: the per-app gate admits tunnel sources
+  //   only then (see the gate decision in cloud-server.js), and
+  //   a WG-mode app with no tunnel address refuses to start.
+  //   The listener itself always binds 0.0.0.0 (Phase 4).
   //   backup: the Backup Client provider (same object main passed
   //   to the Cloud server — listJobs, listHistory, getLogs,
   //   listRunning, getJob, createJob, updateJob, deleteJob,
@@ -412,6 +415,15 @@ class BackupServer {
     return 'local';
   }
 
+  // The RAW saved mode string (may be undefined when the field is
+  // absent). The Cloud server's gate normalizes it itself and
+  // fails closed on a present-but-garbage value — accessMode()
+  // above must never be the gate's input, because its 'local'
+  // fallback would hide a garbage mode from the gate.
+  rawAccessMode() {
+    return this._serverCfg().accessMode;
+  }
+
   isAppOn() {
     return !!this._serverCfg().enabled;
   }
@@ -430,6 +442,19 @@ class BackupServer {
     // forge log lines.
     const safe = (v) => String(v == null ? '' : v).replace(/[\r\n]+/g, ' ');
     this.log('info', `[Backup] ${safe(user) || '-'} @ ${safe(ip) || '-'}: ${safe(action)}${detail ? ' — ' + safe(detail) : ''}`);
+  }
+
+  // Record an access-mode switch in both audit channels (app.log
+  // via _audit, persistent file via _backupAuditAppend). Called
+  // from main.js after the save — the switch is a local-admin
+  // action, so the actor is 'admin'. The modes passed are the
+  // normalized ones.
+  auditModeSwitch(oldMode, newMode, result, detail) {
+    const change = String(oldMode) + ' -> ' + String(newMode);
+    this._audit('local', 'admin', 'mode changed', change + (detail ? ' — ' + detail : ''));
+    try {
+      this._backupAuditAppend({ user: 'admin', role: 'admin', action: 'mode changed', jobId: null, jobName: null, result: result || 'ok', detail: change + (detail ? ' — ' + detail : '') });
+    } catch (_) {}
   }
 
   // --- Backup user store (backup-users.json) ---
@@ -927,7 +952,7 @@ class BackupServer {
     return null;
   }
 
-  _noteLoginFail(ip, kind) {
+  _noteLoginFail(ip, kind, user) {
     const key = this._lockKey(ip, kind);
     const rec = this.loginFails.get(key) || { fails: 0, lockedUntil: 0, lastFailAt: 0 };
     rec.fails += 1;
@@ -936,6 +961,14 @@ class BackupServer {
       rec.lockedUntil = Date.now() + LOCKOUT_MS;
       rec.fails = 0;
       this._audit(ip, null, 'login locked out', `too many failed attempts (${MAX_LOGIN_FAILS})`);
+      // Phase 4 (item 5): the lockout CREATION also goes to the
+      // persistent Backup Audit Log (admin-only read) — one entry
+      // per lockout, never one per 429, so the capped log cannot
+      // flood. The attempted user name rides along (the caller
+      // passes it); no password ever does.
+      try {
+        this._backupAuditAppend({ user: user || '', role: '', action: 'login locked out', jobId: null, jobName: null, result: 'locked', detail: `too many failed attempts (${MAX_LOGIN_FAILS}) from ${ip}` });
+      } catch (_) {}
     }
     this.loginFails.set(key, rec);
   }
@@ -1205,7 +1238,7 @@ class BackupServer {
         await verifyPassword(String(body.password || ''), DUMMY_CREDENTIALS.salt, DUMMY_CREDENTIALS.hash);
       }
       if (!ok) {
-        this._noteLoginFail(ip, 'login');
+        this._noteLoginFail(ip, 'login', String(body.user || ''));
         this._audit(ip, String(body.user || ''), 'login failed', '');
         this._sendJson(res, 401, { error: 'Wrong user name or password.' });
         return;
