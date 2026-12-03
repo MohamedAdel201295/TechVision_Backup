@@ -16,6 +16,11 @@ const vault = require('./vault.js');
 const driveResolver = require('./drive-resolver.js');
 const cloudServerMod = require('./cloud-server.js');
 const cloudClient = require('./cloud-client.js');
+// Backup Separation (Phase 1, 2026-12-03): the Backup server and
+// its client are their own modules now — own users, own sessions,
+// own login. The Backup client no longer depends on cloud-client.js.
+const backupServerMod = require('./backup-server.js');
+const backupClient = require('./backup-client.js');
 const cloudMapDrive = require('./cloud-mapdrive.js');
 const { createMediaProxy } = require('./cloud-media-proxy.js');
 const cloudSavebackMod = require('./cloud-saveback.js');
@@ -115,8 +120,15 @@ function startDeferredServices() {
   // Cloud server: start it if it was left enabled — it must keep
   // serving while the app lives in the tray. (Once running it keeps
   // running while tray-locked: it has its own user auth.)
+  // Backup server: same — it must keep serving while the app lives
+  // in the tray, even when the Cloud app is off (the two apps share
+  // one listener; the Backup app brings it up on its own when the
+  // Cloud app is off). When the Cloud app is on, its start() brings
+  // the listener up with the combined bind.
   try {
-    if (getCloudConfig().server && getCloudConfig().server.enabled) {
+    const cloudOn = !!(getCloudConfig().server && getCloudConfig().server.enabled);
+    const backupOn = !!(getBackupConfig().server && getBackupConfig().server.enabled);
+    if (cloudOn || backupOn) {
       // Learn this machine's Tailscale name BEFORE starting, so a
       // certificate issued at start covers it (see
       // refreshServerTailscaleHostname). A slow or missing Tailscale
@@ -125,7 +137,13 @@ function startDeferredServices() {
       // the auto-start to openGate, but the refresh-before-start
       // order still applies.)
       refreshServerTailscaleHostname().catch(() => {}).finally(() => {
-        getCloudServer().start().catch((e) => appendAppLog('error', '[Cloud] Auto-start failed: ' + (e && e.message ? e.message : e)));
+        if (cloudOn) {
+          getCloudServer().start().catch((e) => appendAppLog('error', '[Cloud] Auto-start failed: ' + (e && e.message ? e.message : e)));
+        } else {
+          // Cloud off, Backup on: bring the shared listener up for
+          // the Backup app alone.
+          getCloudServer().ensureListener().catch((e) => appendAppLog('error', '[Backup] Auto-start failed: ' + (e && e.message ? e.message : e)));
+        }
       });
     }
     // Map network drives: reconnect the ones the user asked to keep.
@@ -207,6 +225,21 @@ function getClientPassword(rec) {
   try {
     if (rec.passwordInVault && vaultKey) {
       const pw = vault.getSecret(app.getPath('userData'), vaultKey, 'cloud-client:' + rec.id);
+      if (pw) return pw;
+    }
+  } catch (e) {}
+  return rec.password || null;
+}
+
+// Saved password for a Backup server record — the mirror of
+// getClientPassword, under its own vault key ('backup-client:<id>'):
+// the Backup client records live in backup.json, never in the Cloud
+// client records, and their passwords never mix with Cloud ones.
+function getBackupClientPassword(rec) {
+  if (!rec) return null;
+  try {
+    if (rec.passwordInVault && vaultKey) {
+      const pw = vault.getSecret(app.getPath('userData'), vaultKey, 'backup-client:' + rec.id);
       if (pw) return pw;
     }
   } catch (e) {}
@@ -405,37 +438,109 @@ function getCloudServer() {
       // (getWgTunnelAddressStrict). Normal/Tailscale modes never
       // use this address.
       tunnelAddress: () => getWgTunnelAddressStrict(),
-      // Backup Client (Phase 1): the server's /api/backup/*
-      // endpoints read the SERVER's own Backup store through
-      // these functions — same sources the local Jobs/Logs views
-      // read (jobHistory, activeJobs, app.log). All read-only.
-      // Phase 2 adds the write side: create / edit / delete / run
-      // / stop / restore, executed here on the server's own engine
-      // and job store, so a remote run is identical to a local one.
-      backup: {
-        listJobs: () => backupClientPublicJobs(),
-        listHistory: () => backupClientPublicHistory(),
-        getLogs: () => readAppLogLines(300),
-        listRunning: () => backupClientPublicRunning(),
-        getJob: (id) => backupClientGetJob(id),
-        createJob: (config, passwords) => backupClientCreateJob(config, passwords),
-        updateJob: (id, config, rev, passwords) => backupClientUpdateJob(id, config, rev, passwords),
-        deleteJob: (id) => backupClientDeleteJob(id),
-        runJob: (id) => backupClientRunJob(id),
-        stopJob: (id) => backupClientStopJob(id),
-        restoreJob: (id, destination) => backupClientRestoreJob(id, destination),
-      },
-      // F3: the Backup read endpoints gate-check the Master
-      // Password lock (see cloud-server.js) — a session
-      // authenticated before the lock gets empty reads while
-      // locked, like the job/history reads already do.
-      isBackupGateLocked: () => !isGateOpen(),
-      // Phase 2: the persistent Backup Audit Log lives next to
-      // cloud.json (backup-audit.json).
-      backupAuditFile: path.join(app.getPath('userData'), '.techvision', 'backup-audit.json'),
+      // Backup Separation (Phase 1, 2026-12-03): the Backup server
+      // is its own app now (backup-server.js) with its own users,
+      // sessions and audit. It shares this server's HTTPS listener
+      // (port 8443, one cert) and is reached lazily here — the
+      // Backup server is created after the Cloud server, so the
+      // instance does not exist at construction time.
+      backupApp: () => getBackupServer(),
     });
   }
   return cloudServer;
+}
+
+// ---------- Backup Server (Phase 1, 2026-12-03) ----------
+// backup.json: { server: { enabled, accessMode }, clients: [...] }.
+// No port lives here: the Backup app shares the Cloud listener's
+// port (8443) and the Backup page only displays it. No certificate
+// lives here either: the TLS cert is shared transport, owned by
+// the listener. `local` is the default mode — the Backup server's
+// natural home is the same network, with no outside service.
+let backupConfig = null;
+function backupConfigPath() {
+  return path.join(app.getPath('userData'), '.techvision', 'backup.json');
+}
+function getBackupConfig() {
+  if (backupConfig) return backupConfig;
+  try {
+    const p = backupConfigPath();
+    if (fs.existsSync(p)) backupConfig = JSON.parse(fs.readFileSync(p, 'utf-8'));
+  } catch (e) { backupConfig = null; }
+  if (!backupConfig || typeof backupConfig !== 'object') backupConfig = {};
+  if (!backupConfig.server || typeof backupConfig.server !== 'object') backupConfig.server = backupServerMod.defaultBackupServerConfig();
+  if (!Array.isArray(backupConfig.clients)) backupConfig.clients = [];
+  return backupConfig;
+}
+function saveBackupConfig() {
+  try {
+    const dir = path.join(app.getPath('userData'), '.techvision');
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const tmp = backupConfigPath() + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(getBackupConfig(), null, 2));
+    fs.renameSync(tmp, backupConfigPath());
+  } catch (e) { console.error('[Main] Could not save backup config:', e.message); }
+}
+// Backup access mode, normalized. 'local' is the default: direct
+// from the same network, from the program itself, no outside
+// service. Anything else unknown normalizes to it — an old or
+// hand-edited config never silently becomes Normal (the mode that
+// advertises a public address).
+function backupAccessMode(v) {
+  const m = String(v || 'local').trim().toLowerCase();
+  if (m === 'normal' || m === 'tailscale' || m === 'wireguard') return m;
+  return 'local';
+}
+let backupServer = null;
+function getBackupServer() {
+  if (!backupServer) {
+    backupServer = new backupServerMod.BackupServer({
+      config: getBackupConfig(),
+      usersFile: path.join(app.getPath('userData'), '.techvision', 'backup-users.json'),
+      onConfigChange: () => saveBackupConfig(),
+      log: (level, message) => appendAppLog(level, message),
+      // The WireGuard server tunnel address, same strict source as
+      // the Cloud server: the shared listener binds to it — and
+      // only it — when an active app is in WireGuard mode.
+      tunnelAddress: () => getWgTunnelAddressStrict(),
+      // The Backup Client provider: the SAME object the Cloud
+      // server used before the move — the server's own Backup
+      // store, same engine, same job store, so a remote run is
+      // identical to a local one.
+      backup: backupProvider(),
+      // The persistent Backup Audit Log lives next to cloud.json
+      // (backup-audit.json) — the SAME file the Cloud server wrote
+      // before the move, so the audit history survives it.
+      backupAuditFile: path.join(app.getPath('userData'), '.techvision', 'backup-audit.json'),
+      // F3: the Backup endpoints gate-check the Master Password
+      // lock — a session authenticated before the lock gets empty
+      // reads while locked, and writes refuse while locked.
+      isBackupGateLocked: () => !isGateOpen(),
+    });
+  }
+  return backupServer;
+}
+
+// The Backup Client provider, shared by the Cloud server (before
+// the move) and the Backup server (now): the server's /api/backup/*
+// endpoints read and write the SERVER's own Backup store through
+// these functions — same sources the local Jobs/Logs views read
+// (jobHistory, activeJobs, app.log). Extracted from getCloudServer
+// unchanged, so the move changes no behaviour.
+function backupProvider() {
+  return {
+    listJobs: () => backupClientPublicJobs(),
+    listHistory: () => backupClientPublicHistory(),
+    getLogs: () => readAppLogLines(300),
+    listRunning: () => backupClientPublicRunning(),
+    getJob: (id) => backupClientGetJob(id),
+    createJob: (config, passwords) => backupClientCreateJob(config, passwords),
+    updateJob: (id, config, rev, passwords) => backupClientUpdateJob(id, config, rev, passwords),
+    deleteJob: (id) => backupClientDeleteJob(id),
+    runJob: (id) => backupClientRunJob(id),
+    stopJob: (id) => backupClientStopJob(id),
+    restoreJob: (id, destination) => backupClientRestoreJob(id, destination),
+  };
 }
 
 // ---------- TechVision Backup Client (Phase 1) — server-side data ----------
@@ -463,7 +568,7 @@ function backupClientStripPasswords(value) {
 }
 
 // Backup Client (Phase 3): a job's STABLE keys for the per-job
-// restriction (same scheme as backupJobKeys in cloud-server.js —
+// restriction (same scheme as backupJobKeys in backup-server.js —
 // keep the two in sync). 'file:<templateFile>' is stable across
 // restarts; 'id:<id>' is stable for every job the current code
 // creates and for run-only jobs. The client stores both keys per
@@ -862,6 +967,11 @@ async function backupClientRestoreJob(id, destination) {
 // Client sessions live in main only (tokens never reach the renderer):
 // serverId -> { host, port, certPem, token, user, root, canWrite }
 const cloudSessions = new Map();
+// Backup client sessions: server record id -> live connection
+// (host, port, certPem, token, user, backupRole, password). Own
+// map, own ids ('bsrv-…'), never the Cloud sessions — a Backup
+// login never rides a Cloud token, and vice versa.
+const backupSessions = new Map();
 
 // App-owned credential prompt (2026-11-28): serverIds whose direct-open
 // credentials were verified this session. A verified server never
@@ -3966,7 +4076,11 @@ ipcMain.handle('vault-reset', async (event, masterPassword) => {
     }
     // The Cloud server holds the old users in memory: stop it before
     // its config file is wiped, or it keeps serving the old users.
+    // The Backup server holds its own users the same way — and the
+    // shared listener goes down with the full stop, so neither app
+    // keeps serving after the wipe.
     try { if (cloudServer) await getCloudServer().stop(); } catch (e) {}
+    try { if (backupServer) backupServer.revokeAllSessions(); } catch (e) {}
     vaultKey = vault.resetVault(app.getPath('userData'), masterPassword);
     setSchedulerVaultKey(vaultKey); // new vault: the scheduler key rotates with it
     resetVaultUnlockFails(); // new vault: no stale lockout from the old one
@@ -3984,6 +4098,9 @@ ipcMain.handle('vault-reset', async (event, masterPassword) => {
     // opens must prompt again (see the app-owned credential prompt).
     jobHistory = [];
     cloudConfig = null;
+    backupConfig = null;
+    backupServer = null;
+    backupSessions.clear();
     wgConfig = null;
     mapdriveState = null;
     gateLoaded = false;
@@ -4107,7 +4224,7 @@ ipcMain.handle('cloud-get-config', async () => {
     server: {
       enabled: !!cfg.server.enabled,
       port: cfg.server.port || 8443,
-      running: srv.isRunning(),
+      running: srv.status().running,
       users: srv.listUsers(),
       fingerprint: cfg.server.cert ? cfg.server.cert.fingerprint : null,
       accessMode: cloudAccessMode(cfg.server.accessMode),
@@ -4131,7 +4248,7 @@ ipcMain.handle('cloud-server-save', async (event, opts) => {
   const cfg = getCloudConfig();
   const port = parseInt(opts && opts.port, 10);
   if (!port || port < 1 || port > 65535) return { success: false, error: 'Port must be between 1 and 65535.' };
-  const wasRunning = getCloudServer().isRunning();
+  const wasRunning = getCloudServer().status().running;
   const portChanged = cfg.server.port !== port;
   const accessMode = cloudAccessMode(opts && opts.accessMode);
   const modeChanged = cloudAccessMode(cfg.server.accessMode) !== accessMode;
@@ -4154,13 +4271,20 @@ ipcMain.handle('cloud-server-save', async (event, opts) => {
   // certificate covers it — same as a DDNS change.
   const tsChanged = await refreshServerTailscaleHostname();
   try {
-    if (wasRunning && (portChanged || ddnsChanged || tsChanged || modeChanged)) {
-      await getCloudServer().stop();
-      if (cfg.server.enabled) await getCloudServer().start();
+    if (!cfg.server.enabled && wasRunning) {
+      // The Cloud app turns off; the listener stays up while the
+      // Backup app is on. A port change saved with the disable
+      // still applies to the Backup listener (it shares this
+      // port), so rebind it when the Backup app is on.
+      await getCloudServer().stopCloudApp();
+      if (portChanged && getBackupServer().isAppOn()) await getCloudServer().ensureListener();
+    } else if (wasRunning && (portChanged || ddnsChanged || tsChanged || modeChanged)) {
+      // Restart the shared listener (not a full stop + start):
+      // the Backup app's sessions survive a listener restart, and
+      // the listener never goes down for the Backup app.
+      await getCloudServer().restartListener();
     } else if (cfg.server.enabled && !wasRunning) {
       await getCloudServer().start();
-    } else if (!cfg.server.enabled && wasRunning) {
-      await getCloudServer().stop();
     }
   } catch (e) {
     // The server is down: do not leave enabled=true in the config.
@@ -4197,7 +4321,7 @@ ipcMain.handle('cloud-server-stop', async () => {
     const cfg = getCloudConfig();
     cfg.server.enabled = false;
     saveCloudConfig();
-    return { success: true, status: await getCloudServer().stop() };
+    return { success: true, status: await getCloudServer().stopCloudApp() };
   } catch (e) {
     return { success: false, error: e && e.message ? e.message : String(e) };
   }
@@ -4207,7 +4331,7 @@ ipcMain.handle('cloud-user-add', async (event, u) => {
   // Entry gate (Problem 5): no saved state before the master password.
   if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   try {
-    const user = getCloudServer().addUser(u.name, u.password, u.root, u.canWrite, u.backupRole);
+    const user = getCloudServer().addUser(u.name, u.password, u.root, u.canWrite);
     return { success: true, user };
   } catch (e) {
     return { success: false, error: e && e.message ? e.message : String(e) };
@@ -4296,6 +4420,195 @@ ipcMain.handle('cloud-user-edit', async (event, name, updates) => {
       if (result.renamed) {
         for (const [id, s] of cloudSessions) {
           if (s && s.user === name) cloudSessions.delete(id);
+        }
+      }
+    }
+    return { success: true, user: result, updatedRecords, passwordUpdatedRecords };
+  } catch (e) {
+    return { success: false, error: e && e.message ? e.message : String(e) };
+  }
+});
+
+// ---------- Backup Server (Phase 1, 2026-12-03) ----------
+// The Backup server's own page: start/stop, access mode, users.
+// It shares the Cloud listener (port 8443, one cert) — there is no
+// port of its own to set, and the DDNS / Tailscale names shown here
+// come from the Cloud config (the cert is shared, so the names are
+// shared too).
+ipcMain.handle('backup-server-get-config', async () => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { locked: true, server: { enabled: false, port: 8443, running: false, users: [], accessMode: 'local', ddnsHostname: '' }, clients: [] };
+  const cfg = getBackupConfig();
+  const srv = getBackupServer();
+  const cloudCfg = getCloudConfig();
+  return {
+    server: {
+      enabled: !!cfg.server.enabled,
+      // Read-only display: the Backup app shares the Cloud
+      // listener's port — it is set on the Cloud Server page.
+      port: cloudCfg.server.port || 8443,
+      running: srv.status().running,
+      listenerUp: getCloudServer().isListenerUp(),
+      listenAddress: getCloudServer().status().listenAddress,
+      users: srv.listUsers(),
+      accessMode: backupAccessMode(cfg.server.accessMode),
+      ddnsHostname: cloudCfg.server.ddnsHostname || '',
+      tailscaleHostname: cloudCfg.server.tailscaleHostname || '',
+    },
+    clients: (cfg.clients || []).map((c) => ({ id: c.id, name: c.name, host: c.host, port: c.port, user: c.user, fingerprint: c.fingerprint || null, hasPassword: !!c.password || !!c.passwordInVault, accessMode: backupAccessMode(c.accessMode) })),
+  };
+});
+
+ipcMain.handle('backup-server-save', async (event, opts) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+  const cfg = getBackupConfig();
+  const wasOn = getBackupServer().isAppOn();
+  const accessMode = backupAccessMode(opts && opts.accessMode);
+  const modeChanged = backupAccessMode(cfg.server.accessMode) !== accessMode;
+  cfg.server.enabled = !!(opts && opts.enabled);
+  cfg.server.accessMode = accessMode;
+  saveBackupConfig();
+  // A settings save is also a chance to learn this machine's
+  // Tailscale name (it may have appeared since the last start): a
+  // newly learned name restarts the listener below, so the new
+  // certificate covers it — same as a DDNS change on the Cloud side.
+  const tsChanged = await refreshServerTailscaleHostname();
+  try {
+    if (!cfg.server.enabled && wasOn) {
+      // The Backup app turns off: its server sessions die with it
+      // (a re-enable requires a fresh login, like the Cloud app),
+      // and the listener goes down unless the Cloud app is on.
+      getBackupServer().revokeAllSessions();
+      await getCloudServer().stopListenerIfIdle();
+    } else if (wasOn && (modeChanged || tsChanged)) {
+      // Restart the shared listener (not a full stop + start):
+      // the Backup app's sessions survive a listener restart, and
+      // the listener never goes down for the Cloud app either.
+      await getCloudServer().restartListener();
+    } else if (cfg.server.enabled && !wasOn) {
+      // Bring the shared listener up for the Backup app (or rebind
+      // it, if the Cloud app already had it up on another bind —
+      // e.g. Backup in WireGuard mode while Cloud is Normal).
+      await getCloudServer().ensureListener();
+    }
+  } catch (e) {
+    // The server is down: do not leave enabled=true in the config.
+    try { cfg.server.enabled = false; saveBackupConfig(); } catch (_) {}
+    return { success: false, error: e && e.message ? e.message : String(e) };
+  }
+  return { success: true, status: getBackupServer().status() };
+});
+
+ipcMain.handle('backup-server-start', async () => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+  try {
+    const cfg = getBackupConfig();
+    cfg.server.enabled = true;
+    saveBackupConfig();
+    // Learn this machine's Tailscale name before starting, so a
+    // certificate issued at start covers it.
+    await refreshServerTailscaleHostname();
+    await getCloudServer().ensureListener();
+    return { success: true, status: getBackupServer().status() };
+  } catch (e) {
+    // Do not leave enabled=true in the config when the server is
+    // actually down — the next launch would fail the same way.
+    try { const cfg = getBackupConfig(); cfg.server.enabled = false; saveBackupConfig(); } catch (_) {}
+    return { success: false, error: e && e.message ? e.message : String(e) };
+  }
+});
+
+ipcMain.handle('backup-server-stop', async () => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+  try {
+    const cfg = getBackupConfig();
+    cfg.server.enabled = false;
+    saveBackupConfig();
+    getBackupServer().revokeAllSessions();
+    await getCloudServer().stopListenerIfIdle();
+    return { success: true, status: getBackupServer().status() };
+  } catch (e) {
+    return { success: false, error: e && e.message ? e.message : String(e) };
+  }
+});
+
+ipcMain.handle('backup-user-add', async (event, u) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+  try {
+    const user = getBackupServer().addUser(u.name, u.password, u.roots, u.backupRole, u.backupJobs);
+    return { success: true, user };
+  } catch (e) {
+    return { success: false, error: e && e.message ? e.message : String(e) };
+  }
+});
+
+ipcMain.handle('backup-user-remove', async (event, name) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+  try {
+    getBackupServer().removeUser(name);
+    return { success: true };
+  } catch (e) {
+    return { success: false, error: e && e.message ? e.message : String(e) };
+  }
+});
+
+ipcMain.handle('backup-user-set-password', async (event, name, password) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+  try {
+    getBackupServer().setUserPassword(name, password);
+    return { success: true };
+  } catch (e) {
+    return { success: false, error: e && e.message ? e.message : String(e) };
+  }
+});
+
+// Edit a Backup user (rename / new password / folders list / role /
+// per-job restriction). A rename follows saved Backup client records
+// that point at THIS server (same host/port match as the Cloud edit:
+// this server is local, so a record matches when its host is one of
+// this machine's own addresses on the shared port). A changed
+// password is written into the vault for the matched records too, so
+// saved logins keep working silently.
+ipcMain.handle('backup-user-edit', async (event, name, updates) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+  try {
+    const result = getBackupServer().editUser(name, updates);
+    let updatedRecords = 0;
+    let passwordUpdatedRecords = 0;
+    if (result.renamed || result.passwordChanged) {
+      const cfg = getBackupConfig();
+      const cloudCfg = getCloudConfig();
+      const localHosts = localServerHosts(cloudCfg);
+      const serverPort = cloudCfg.server.port || 8443;
+      for (const rec of (cfg.clients || [])) {
+        if (rec.user !== name) continue;
+        if (rec.port !== serverPort) continue;
+        if (!localHosts.has(String(rec.host || '').toLowerCase())) continue;
+        if (result.renamed) rec.user = result.name;
+        updatedRecords++;
+        if (result.passwordChanged && vaultKey && updates && updates.password) {
+          try {
+            vault.storeSecret(app.getPath('userData'), vaultKey, 'backup-client:' + rec.id, String(updates.password));
+            rec.passwordInVault = true;
+            delete rec.password;
+            passwordUpdatedRecords++;
+          } catch (e) {}
+        }
+      }
+      if (updatedRecords > 0) saveBackupConfig();
+      // A live Backup session keeps the old user name in main's
+      // session map — drop it so the next request re-logs in with
+      // the new name (the vault password above makes that silent).
+      if (result.renamed) {
+        for (const [id, s] of backupSessions) {
+          if (s && s.user === name) backupSessions.delete(id);
         }
       }
     }
@@ -4472,7 +4785,7 @@ ipcMain.handle('cloud-client-probe', async (event, host, port) => {
    client role: the client must be online and the host must be the
    server's tunnel address — the configured server.address when one
    is configured, else .1 of the tunnel subnet. */
-async function wgTunnelToPeerCheck(host) {
+async function wgTunnelToPeerCheck(host, serverLabel) {
   try {
     const st = await wireguard.getStatus();
     const c = getWgConfig();
@@ -4498,7 +4811,7 @@ async function wgTunnelToPeerCheck(host) {
       if (host === serverIp) return { ok: true };
       return { ok: false, error: 'The WireGuard tunnel is up, but the server address ' + host + ' is not the tunnel server (' + serverIp + '). Pick the server from the WireGuard peer list.' };
     }
-    return { ok: false, error: 'The WireGuard tunnel is not up — connect the WireGuard client (or start the server) first, then connect to the Cloud server.' };
+    return { ok: false, error: 'The WireGuard tunnel is not up — connect the WireGuard client (or start the server) first, then connect to the ' + (serverLabel || 'Cloud server') + '.' };
   } catch (e) {
     return { ok: false, error: 'Could not check the WireGuard tunnel: ' + (e && e.message ? e.message : String(e)) };
   }
@@ -4696,31 +5009,239 @@ ipcMain.handle('cloud-client-list', async (event, serverId, relPath) => {
   }
 });
 
+// ---------- Backup Client (Phase 1, 2026-12-03) — saved servers ----------
+// Saved Backup servers. The mirror of the Cloud client records, in
+// backup.json (never in the Cloud records) under ids 'bsrv-…', with
+// passwords in the vault under 'backup-client:<id>'. No altHosts
+// (no Map tab on the Backup client), no Credential Manager seeding,
+// no WebDAV AuthForwardServerList — those are Cloud-only.
+ipcMain.handle('backup-client-save', async (event, s) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+  try {
+    const cfg = getBackupConfig();
+    const host = String(s.host || '').trim();
+    const port = parseInt(s.port, 10);
+    if (!host) return { success: false, error: 'Server address is required.' };
+    if (!port || port < 1 || port > 65535) return { success: false, error: 'Port must be between 1 and 65535.' };
+    const id = s.id || ('bsrv-' + Date.now());
+    // Same host + port + user is the same server: update it in place
+    // instead of adding a duplicate row every time it is saved again.
+    let i = cfg.clients.findIndex((c) => c.id === id);
+    // A match BY ID is an edit of a record the user already trusted
+    // (rename, password save, trust flow) — keeping its fingerprint
+    // is legitimate. A match only by host+port+user dedupe is a fresh
+    // add that happens to match: it must NOT inherit trust. NOTE: this
+    // flag is read BEFORE the dedupe fallback below reassigns `i` —
+    // after the fallback `i >= 0` is true for either kind of match.
+    const matchedById = i >= 0;
+    if (i < 0) i = cfg.clients.findIndex((c) => c.host === host && c.port === port && c.user === String(s.user || ''));
+    const existing = i >= 0 ? cfg.clients[i] : null;
+    // Keep the saved access mode when the caller did not send one
+    // (e.g. the trust flow): a Tailscale or WireGuard server must
+    // not silently become Local on re-save.
+    const accessMode = s.accessMode ? backupAccessMode(s.accessMode)
+      : (existing ? backupAccessMode(existing.accessMode) : 'local');
+    const rec = { id, name: String(s.name || host), host, port, user: String(s.user || ''), fingerprint: s.fingerprint || null, certPem: s.certPem || null, accessMode };
+    // Update-in-place keeps the pre-existing id — resolve it BEFORE
+    // storing any secret, or the vault key would name a fresh id the
+    // record is never stored under.
+    if (i >= 0) rec.id = cfg.clients[i].id;
+    // Keep a previously migrated/vault password marker, and a legacy
+    // plaintext password, when no new password was sent.
+    if (existing && existing.passwordInVault) rec.passwordInVault = true;
+    if (existing && existing.password) rec.password = existing.password;
+    let passwordNotSaved = false;
+    let needsMasterKey = false;
+    let needsUnlock = false;
+    const newPassword = (s.password && String(s.password)) || '';
+    if (newPassword) {
+      if (vaultKey) {
+        try {
+          vault.storeSecret(app.getPath('userData'), vaultKey, 'backup-client:' + rec.id, newPassword);
+          rec.passwordInVault = true;
+          delete rec.password;
+        } catch (e) { passwordNotSaved = true; needsUnlock = true; }
+      } else {
+        // No vault to store it in: save the server without the
+        // password and let the renderer offer to create a master key.
+        passwordNotSaved = true;
+        if (!vault.vaultExists(app.getPath('userData'))) needsMasterKey = true; else needsUnlock = true;
+      }
+    }
+    if (i >= 0) {
+      // Inherit the fingerprint / pinned cert only when the save
+      // matched BY ID (an edit of an already-trusted record). A
+      // fresh add that only deduped by host+port+user stays
+      // untrusted (fingerprint/certPem null) until the user
+      // explicitly trusts it through Trust & connect — silently
+      // reusing the old fingerprint would skip the first-trust
+      // ceremony the user never saw for this add.
+      if (matchedById) { if (!rec.fingerprint) rec.fingerprint = cfg.clients[i].fingerprint; if (!rec.certPem) rec.certPem = cfg.clients[i].certPem; }
+      cfg.clients[i] = rec;
+    }
+    else cfg.clients.push(rec);
+    saveBackupConfig();
+    // Return the id the record is actually stored under: on an
+    // update-in-place that is the pre-existing id, NOT the fresh
+    // 'bsrv-…' id generated above — callers (connect) look the
+    // record up by the returned id, and a wrong one made reconnects
+    // fail with "Password needed" on every re-save.
+    return { success: true, id: rec.id, passwordNotSaved, needsMasterKey, needsUnlock };
+  } catch (e) {
+    return { success: false, error: e && e.message ? e.message : String(e) };
+  }
+});
+
+ipcMain.handle('backup-client-forget-password', async (event, id) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+  const cfg = getBackupConfig();
+  const rec = (cfg.clients || []).find((c) => c.id === id);
+  if (!rec) return { success: false, error: 'Server not found.' };
+  // Forget means disconnected: drop the live session exactly the
+  // way backup-client-disconnect does (server logout + session
+  // delete), so the user is actually signed out.
+  const conn = backupSessions.get(id);
+  if (conn) {
+    try { await backupClient.logout(conn); } catch (e) { /* local drop is enough */ }
+  }
+  backupSessions.delete(id);
+  rec.password = null;
+  rec.passwordInVault = false;
+  // Trust reset: the fingerprint and pinned cert belong to the saved
+  // credentials. Forgetting them means the next connect starts from
+  // scratch — nothing Trust-related shows for this server until the
+  // user probes and trusts it again, which re-installs the cert on
+  // the next connect (Trust & connect).
+  rec.fingerprint = null;
+  rec.certPem = null;
+  try { if (vaultKey) vault.removeSecret(app.getPath('userData'), vaultKey, 'backup-client:' + id); } catch (e) {}
+  saveBackupConfig();
+  appendAppLog('info', '[Backup] Saved password forgotten for ' + (rec.name || rec.host) + ' — disconnected, trust cleared.');
+  return { success: true };
+});
+
+ipcMain.handle('backup-client-remove', async (event, id) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+  const cfg = getBackupConfig();
+  cfg.clients = cfg.clients.filter((c) => c.id !== id);
+  backupSessions.delete(id);
+  saveBackupConfig();
+  return { success: true };
+});
+
+// First contact: read the presented certificate (nothing sensitive sent).
+ipcMain.handle('backup-client-probe', async (event, host, port) => {
+  try {
+    const p = await backupClient.probeServer(String(host), parseInt(port, 10));
+    return { success: true, fingerprint: p.fingerprint, certPem: p.certPem };
+  } catch (e) {
+    return { success: false, error: e && e.message ? e.message : String(e) };
+  }
+});
+
+ipcMain.handle('backup-client-connect', async (event, opts) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+  try {
+    // No password typed: use the one saved for this server, so a
+    // reconnect is one click. A password the user types wins, and a
+    // successful login with it remembers it for next time.
+    const cfg = getBackupConfig();
+    const rec = (cfg.clients || []).find((c) => c.id === opts.serverId);
+    const password = (opts.password && String(opts.password)) || getBackupClientPassword(rec) || '';
+    if (!password) return { success: false, error: 'Password needed — enter the password for user ' + (opts.user || '') + '.' };
+    /* WireGuard mode: the tunnel has to be up first — a down tunnel
+       fails fast here with a clear message instead of waiting out
+       the 15s probe timeout. The renderer pre-checks the same way
+       before probing an untrusted server. */
+    if (rec && backupAccessMode(rec.accessMode) === 'wireguard') {
+      const check = await wgTunnelToPeerCheck(String(opts.host || '').trim(), 'Backup server');
+      if (!check.ok) return { success: false, error: check.error };
+    }
+    /* Defense in depth (checkServerIdentity audit): the renderer is
+       the trust gate, but a forged or buggy renderer call must not
+       log in to a different certificate than the one the user
+       trusted for this server. When a fingerprint is stored, the
+       certificate the caller passes must hash to it — otherwise
+       refuse before any password leaves this machine. A first trust
+       has no stored fingerprint yet (the trust flow saves it before
+       connecting), and a re-trust saves the new fingerprint first
+       too, so a legitimate connect always matches. */
+    if (rec && rec.fingerprint && opts.certPem) {
+      let presentedFp = null;
+      try { presentedFp = backupClient.fingerprintOfPem(String(opts.certPem)); } catch (e) { presentedFp = null; }
+      if (!presentedFp || presentedFp !== rec.fingerprint) {
+        return { success: false, error: 'The server certificate does not match the trusted fingerprint. Remove the server and add it again.' };
+      }
+    }
+    const conn = await backupClient.login(opts.host, parseInt(opts.port, 10), opts.certPem, opts.user, password);
+    // The login answer carries the Backup role (there is no /api/info
+    // on the Backup app): keep it in the session with the password
+    // that just authenticated (memory only, never written to disk).
+    backupSessions.set(opts.serverId, Object.assign({}, conn, { user: conn.user, backupRole: conn.backupRole, password }));
+    // A typed password that just authenticated is remembered for next
+    // time — in the vault when it is unlocked. When there is no
+    // master password yet it is NOT written to backup.json in plain
+    // text; the renderer is told so it can offer to create one.
+    let passwordNotSaved = false;
+    let needsMasterKey = false;
+    if (rec && opts.password && String(opts.password)) {
+      if (vaultKey) {
+        try {
+          vault.storeSecret(app.getPath('userData'), vaultKey, 'backup-client:' + rec.id, String(opts.password));
+          rec.passwordInVault = true;
+          delete rec.password;
+          saveBackupConfig();
+        } catch (e) { passwordNotSaved = true; }
+      } else {
+        passwordNotSaved = true;
+        if (!vault.vaultExists(app.getPath('userData'))) needsMasterKey = true;
+      }
+    }
+    return { success: true, info: { user: conn.user, backupRole: conn.backupRole }, passwordNotSaved, needsMasterKey };
+  } catch (e) {
+    return { success: false, error: e && e.message ? e.message : String(e) };
+  }
+});
+
+ipcMain.handle('backup-client-disconnect', async (event, serverId) => {
+  // Entry gate (Problem 5): no saved state before the master password.
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+  const conn = backupSessions.get(serverId);
+  if (conn) {
+    try { await backupClient.logout(conn); } catch (e) { /* local drop is enough */ }
+  }
+  backupSessions.delete(serverId);
+  return { success: true };
+});
+
 // ---------- TechVision Backup Client (Phase 1) — read-only fetch ----------
 // One handler for the five read-only Backup sections (jobs, history,
-// logs, running, drives). It reuses the live Cloud session for the
-// server (same login, same pinned cert, same token) — a Backup
-// Client connection IS a Cloud connection. There is deliberately NO
-// write handler here and none in Phase 1: the client cannot create,
-// edit, delete, run or restore anything, and the server refuses
-// writes at the API level too (there are no write endpoints).
+// logs, running, drives). It uses the live BACKUP session for the
+// server (own login, own pinned cert, own token) — a Backup Client
+// connection is NOT a Cloud connection any more (Backup Separation,
+// Phase 1). The server refuses reads for users without a Backup
+// role, and an empty shape while the Master Password gate is locked.
 ipcMain.handle('backup-client-fetch', async (event, serverId, section, arg) => {
   // Entry gate (Problem 5): no saved state before the master password.
   if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
-  const conn = cloudSessions.get(serverId);
+  const conn = backupSessions.get(serverId);
   if (!conn) return { success: false, error: 'Not connected to this server. Connect first.', code: 'auth' };
   const fetchers = {
-    jobs: () => cloudClient.backupJobs(conn),
+    jobs: () => backupClient.backupJobs(conn),
     // Phase 3: history is capped server-side at 200 (the client
     // only ever shows 200) — the uncapped payload was the slowest
     // Backup Client fetch.
-    history: () => cloudClient.backupHistory(conn, 200),
-    logs: () => cloudClient.backupLogs(conn),
-    running: () => cloudClient.backupRunning(conn),
-    drives: () => cloudClient.backupDrives(conn),
+    history: () => backupClient.backupHistory(conn, 200),
+    logs: () => backupClient.backupLogs(conn),
+    running: () => backupClient.backupRunning(conn),
+    drives: () => backupClient.backupDrives(conn),
     // Phase 3: notifications. `arg` is the last event id the
     // client has seen ('' = seed: recent events, no toast).
-    notifications: () => cloudClient.backupNotifications(conn, arg || ''),
+    notifications: () => backupClient.backupNotifications(conn, arg || ''),
   };
   const fetch = fetchers[String(section || '')];
   if (!fetch) return { success: false, error: 'Unknown section: ' + String(section || '') };
@@ -4748,21 +5269,21 @@ ipcMain.handle('backup-client-fetch', async (event, serverId, section, arg) => {
 ipcMain.handle('backup-client-command', async (event, serverId, action, payload) => {
   // Entry gate (Problem 5): no saved state before the master password.
   if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
-  const conn = cloudSessions.get(serverId);
+  const conn = backupSessions.get(serverId);
   if (!conn) return { success: false, error: 'Not connected to this server. Connect first.', code: 'auth' };
   const p = (payload && typeof payload === 'object') ? payload : {};
   const commands = {
-    explore: () => cloudClient.backupExplore(conn, p.path || ''),
-    getJob: () => cloudClient.backupGetJob(conn, p.jobId),
-    createJob: () => cloudClient.backupCreateJob(conn, p.job || {}),
-    updateJob: () => cloudClient.backupUpdateJob(conn, p.jobId, p.job || {}),
-    deleteJob: () => cloudClient.backupDeleteJob(conn, p.jobId),
-    runJob: () => cloudClient.backupRunJob(conn, p.jobId),
-    stopJob: () => cloudClient.backupStopJob(conn, p.jobId),
-    restoreJob: () => cloudClient.backupRestoreJob(conn, p.jobId, p.destination),
-    audit: () => cloudClient.backupAudit(conn),
-    disks: () => cloudClient.backupDisks(conn),
-    diskOp: () => cloudClient.backupDiskOp(conn, p.op, p.body || {}),
+    explore: () => backupClient.backupExplore(conn, p.path || ''),
+    getJob: () => backupClient.backupGetJob(conn, p.jobId),
+    createJob: () => backupClient.backupCreateJob(conn, p.job || {}),
+    updateJob: () => backupClient.backupUpdateJob(conn, p.jobId, p.job || {}),
+    deleteJob: () => backupClient.backupDeleteJob(conn, p.jobId),
+    runJob: () => backupClient.backupRunJob(conn, p.jobId),
+    stopJob: () => backupClient.backupStopJob(conn, p.jobId),
+    restoreJob: () => backupClient.backupRestoreJob(conn, p.jobId, p.destination),
+    audit: () => backupClient.backupAudit(conn),
+    disks: () => backupClient.backupDisks(conn),
+    diskOp: () => backupClient.backupDiskOp(conn, p.op, p.body || {}),
   };
   const cmd = commands[String(action || '')];
   if (!cmd) return { success: false, error: 'Unknown command: ' + String(action || '') };
@@ -4773,7 +5294,7 @@ ipcMain.handle('backup-client-command', async (event, serverId, action, payload)
   } catch (e) {
     const msg = (e && e.serverMessage) || (e && e.message ? e.message : String(e));
     // Classify from the structured code the server sent, not from the
-    // human sentence: cloud-client puts the machine code in
+    // human sentence: backup-client puts the machine code in
     // e.message ('SERVER_LOCKED') and the whole body in e.data, while
     // e.serverMessage is the human sentence, which never contains
     // 'SERVER_LOCKED' — testing msg first always fell through to
@@ -5992,9 +6513,15 @@ async function wgApplyServerSettings(opts) {
   if (addressChanged) {
     try {
       const cloudCfg = getCloudConfig();
-      if (getCloudServer().isRunning() && cloudAccessMode(cloudCfg.server.accessMode) === 'wireguard') {
-        await getCloudServer().stop();
-        await getCloudServer().start();
+      // The tunnel address changed: the shared listener's bind
+      // depends on it whenever an active app is in WireGuard mode
+      // (Cloud or Backup). Rebind the listener — a listener
+      // restart keeps Backup sessions alive, where a full stop +
+      // start would drop the listener for the Backup app too.
+      const cloudWgOn = getCloudServer().status().running && cloudAccessMode(cloudCfg.server.accessMode) === 'wireguard';
+      const backupWgOn = getBackupServer().isAppOn() && backupAccessMode(getBackupConfig().server.accessMode) === 'wireguard';
+      if (getCloudServer().isListenerUp() && (cloudWgOn || backupWgOn)) {
+        await getCloudServer().restartListener();
         cloudRebound = true;
       }
     } catch (e) { cloudRebindError = e && e.message ? e.message : String(e); }

@@ -528,7 +528,13 @@ function wipeAppDataForReset(userDataDir) {
   const rmFile = (p) => {
     try { if (fs.existsSync(p)) { fs.unlinkSync(p); removed.push(p); } } catch (e) { failed.push(p + ': ' + (e && e.message ? e.message : e)); }
   };
-  for (const name of ['settings.json', 'cloud.json', 'wireguard.json', 'mapdrive.json', 'app.log', 'vault.json.bak', 'vault-unlock.json']) {
+  // Backup Separation (Phase 1): backup.json (saved Backup servers)
+  // and backup-users.json (the Backup user store) are wiped with
+  // the rest — otherwise saved Backup records would survive the
+  // reset with stale passwordInVault flags pointing at a destroyed
+  // vault. backup-audit.json is left exactly as before (the wipe
+  // never removed it, and the audit history survives a reset).
+  for (const name of ['settings.json', 'cloud.json', 'backup.json', 'backup-users.json', 'wireguard.json', 'mapdrive.json', 'app.log', 'vault.json.bak', 'vault-unlock.json']) {
     rmFile(path.join(dir, name));
   }
   try {

@@ -795,6 +795,7 @@
     var wizView = $('view-wizard');
     var resView = $('view-restore');
     var bcView = $('view-backup-client');
+    var bsView = $('view-backup-server');
     if (dash) dash.style.display = name === 'dashboard' ? '' : 'none';
     if (jobsView) jobsView.style.display = name === 'jobs' ? '' : 'none';
     if (logsView) logsView.style.display = name === 'logs' ? '' : 'none';
@@ -805,12 +806,13 @@
     if (wizView) wizView.style.display = name === 'wizard' ? '' : 'none';
     if (resView) resView.style.display = name === 'restore' ? '' : 'none';
     if (bcView) bcView.style.display = name === 'backup-client' ? '' : 'none';
+    if (bsView) bsView.style.display = name === 'backup-server' ? '' : 'none';
     /* One refresh per module, at the top — the same ⟳ icon-button
        pattern as the Tailscale one, shown only while its module is
        active. The settings gear is always visible (the sidebar has
        no Settings item — the gear at the top right is the only way
        in, from any module). */
-    var isBackup = name === 'dashboard' || name === 'jobs' || name === 'logs' || name === 'wizard' || name === 'restore' || name === 'backup-client';
+    var isBackup = name === 'dashboard' || name === 'jobs' || name === 'logs' || name === 'wizard' || name === 'restore' || name === 'backup-client' || name === 'backup-server';
     var gb2 = $('settingsBtn'); if (gb2) gb2.style.display = '';
     var brb = $('backupTopRefreshBtn'); if (brb) brb.style.display = isBackup ? '' : 'none';
     var crb2 = $('cloudTopRefreshBtn'); if (crb2) crb2.style.display = name === 'cloud' ? '' : 'none';
@@ -917,6 +919,15 @@
       setBackTitle('Backup');
       setAppTitle('Backup Client', 'The server\'s backups, from this computer — view only.');
       loadBackupClient();
+    }
+    if (name === 'backup-server') {
+      // Backup Server lives in the Backup sidebar group: Back from
+      // anywhere returns here (lastBackupView), like Dashboard/Jobs.
+      lastBackupView = name;
+      applyModuleUI('backup');
+      setBackTitle('Backup');
+      setAppTitle('Backup Server', 'This machine\'s backups, for other computers.');
+      loadBackupServer();
     }
     if (name === 'vpn') {
       lastBackupView = name;
@@ -1736,8 +1747,7 @@
         var h = document.createElement('h3'); h.className = 'job-name'; h.textContent = u.name;
         var meta = document.createElement('div'); meta.className = 'job-meta';
         var roots = (u.roots && u.roots.length) ? u.roots : [u.root];
-        var bcRole = u.backupRole === 'viewer' ? 'Viewer' : u.backupRole === 'operator' ? 'Operator' : u.backupRole === 'admin' ? 'Admin' : 'no Backup access';
-        meta.textContent = (u.canWrite ? 'Read + write' : 'Read-only') + ' — ' + roots.join(' · ') + ' — Backup: ' + bcRole;
+        meta.textContent = (u.canWrite ? 'Read + write' : 'Read-only') + ' — ' + roots.join(' · ');
         meta.title = roots.join('\n');
         var acts = document.createElement('div'); acts.className = 'drawer-actions';
         if (cloudSelectedUser === u.name) {
@@ -1809,67 +1819,6 @@
     var n = $('cloudEditName'); if (n) n.value = u.name;
     var p = $('cloudEditPass'); if (p) p.value = '';
     var w = $('cloudEditCanWrite'); if (w) w.checked = !!u.canWrite;
-    var br = $('cloudEditBackupRole'); if (br) br.value = u.backupRole || 'none';
-    // Phase 3: per-job restriction checklist. The form runs on the
-    // server machine, so the server's own jobs are the local jobs
-    // (api.getJobHistory). Each job contributes BOTH stable keys
-    // (file + id); a ticked job stores both, so the restriction
-    // survives a restart and a legacy-job edit. Unticked = not
-    // stored; none ticked at all = unrestricted (all jobs).
-    cloudEditJobsLoaded = false;
-    var jb = $('cloudEditJobs');
-    if (jb) {
-      jb.innerHTML = '';
-      var loading = document.createElement('span');
-      loading.className = 'cloud-muted';
-      loading.textContent = 'Loading jobs…';
-      jb.appendChild(loading);
-      var editingName = u.name;
-      var allowed = Array.isArray(u.backupJobs) ? u.backupJobs : [];
-      if (api && typeof api.getJobHistory === 'function') {
-        api.getJobHistory().then(function (data) {
-          if (cloudEditingUser !== editingName) return; // form moved on
-          var arr = Array.isArray(data) ? data : [];
-          jb.innerHTML = '';
-          if (!arr.length) {
-            var none = document.createElement('span');
-            none.className = 'cloud-muted';
-            none.textContent = 'No jobs on this server yet — save the user first, then restrict after jobs exist.';
-            jb.appendChild(none);
-            cloudEditJobsLoaded = true;
-            return;
-          }
-          arr.forEach(function (job) {
-            var keys = bcLocalJobKeys(job);
-            var label = document.createElement('label');
-            label.style.cssText = 'display:flex; gap:8px; align-items:center; margin-bottom:4px; font-size:13px;';
-            var cb = document.createElement('input');
-            cb.type = 'checkbox';
-            cb.setAttribute('data-keys', JSON.stringify(keys));
-            cb.checked = keys.some(function (k) { return allowed.indexOf(k) >= 0; });
-            label.appendChild(cb);
-            var nm = document.createElement('span');
-            nm.textContent = (job.name || 'Unnamed Job') + (job.source ? ' — ' + job.source : '');
-            label.appendChild(nm);
-            jb.appendChild(label);
-          });
-          cloudEditJobsLoaded = true;
-        }).catch(function () {
-          if (cloudEditingUser !== editingName) return;
-          jb.innerHTML = '';
-          var err = document.createElement('span');
-          err.className = 'cloud-muted';
-          err.textContent = 'Could not load the server jobs — the restriction is left unchanged.';
-          jb.appendChild(err);
-        });
-      } else {
-        jb.innerHTML = '';
-        var na = document.createElement('span');
-        na.className = 'cloud-muted';
-        na.textContent = 'Job list unavailable — the restriction is left unchanged.';
-        jb.appendChild(na);
-      }
-    }
     var box = $('cloudEditRoots');
     if (box) {
       box.innerHTML = '';
@@ -1974,10 +1923,326 @@
     });
   }
 
+  /* ---------- Backup Server (Phase 1, 2026-12-03) ---------- */
+  // This machine's own Backup server — start/stop, access mode,
+  // users. Mirrors the Cloud Server page (loadCloud /
+  // renderCloudServer / setServerAccess / saveCloudServerSettings),
+  // against backupServerGetConfig / backupServerSave / backupUser*.
+  // The Backup server shares the Cloud listener (port 8443, one
+  // cert): the port is display-only here, and the DDNS / Tailscale
+  // names come from the Cloud config.
+  var backupCfg = null;
+  var backupServerAccess = 'local';
+  // Serializes Backup server saves, like cloudServerSaveQueue does
+  // for the Cloud server: an auto-save triggered by a blur can
+  // otherwise race Start's own save.
+  var backupServerSaveQueue = Promise.resolve();
+  var backupSelectedUser = null;
+  var backupEditingUser = null;
+  // Whether the Admin job checklist in the Edit user form has
+  // loaded — only then does a save send backupJobs.
+  // (Moved here from the Cloud edit form, which no longer has one.)
+
+  async function loadBackupServer() {
+    if (!api || typeof api.backupServerGetConfig !== 'function') return;
+    try {
+      backupCfg = await api.backupServerGetConfig();
+      // Entry gate: while locked the config comes back empty — the
+      // page renders with no users and no clients, never the saved ones.
+      if (backupCfg && backupCfg.locked) {
+        backupCfg = { server: { enabled: false, port: 8443, running: false, users: [], accessMode: 'local', ddnsHostname: '' }, clients: [] };
+      }
+      renderBackupServer();
+    } catch (e) {
+      toast('Backup Server', e && e.message ? e.message : 'Could not load Backup Server settings.', 'error');
+    }
+  }
+
+  function renderBackupServer() {
+    if (!backupCfg) return;
+    var s = backupCfg.server || {};
+    var pill = $('bsPill');
+    if (pill) {
+      pill.textContent = s.running ? 'Running' : 'Stopped';
+      pill.className = 'pill ' + (s.running ? 'pill-completed' : 'pill-pending');
+    }
+    var info = $('bsInfo');
+    if (info) {
+      info.textContent = s.running
+        ? ('Listening on port ' + (s.port || 8443) + ' — ' + (s.users || []).length + ' user(s)')
+        : 'Not running';
+    }
+    var en = $('bsEnabled'); if (en) en.checked = !!s.enabled;
+    var pd = $('bsPortDisplay'); if (pd) pd.textContent = String(s.port || 8443);
+    var dd = $('bsDdns'); if (dd) dd.textContent = s.ddnsHostname || '—';
+    var gp = $('bsGuidePort'); if (gp) gp.textContent = String(s.port || 8443);
+    var fp = $('bsFactPort'); if (fp) fp.textContent = String(s.port || 8443);
+    var fu = $('bsFactUsers'); if (fu) fu.textContent = String((s.users || []).length);
+    setBackupServerAccess(s.accessMode || 'local');
+    var startBtn = $('bsStartBtn');
+    if (startBtn) startBtn.textContent = s.running ? '■ Stop server' : '▶ Start server';
+    var list = $('bsUsersList');
+    if (list) {
+      list.innerHTML = '';
+      var users = s.users || [];
+      if (!users.length) {
+        var empty = document.createElement('div');
+        empty.className = 'empty-state'; empty.style.display = '';
+        empty.innerHTML = '<div class="big">👤</div><h3>No users yet</h3><p>Add at least one user before anyone can connect.</p>';
+        list.appendChild(empty);
+      }
+      users.forEach(function (u) {
+        var card = document.createElement('div');
+        card.className = 'job-card' + (backupSelectedUser === u.name ? ' selected' : '');
+        // Click a row to select it — Delete and Edit appear beside
+        // it, like the Jobs details-on-click pattern. Nothing is
+        // deleted or edited by the click itself.
+        card.addEventListener('click', function () {
+          backupSelectedUser = (backupSelectedUser === u.name) ? null : u.name;
+          if (backupSelectedUser !== u.name) closeBackupUserEdit();
+          renderBackupServer();
+        });
+        var body = document.createElement('div'); body.className = 'job-body';
+        var h = document.createElement('h3'); h.className = 'job-name'; h.textContent = u.name;
+        var meta = document.createElement('div'); meta.className = 'job-meta';
+        var roots = (u.roots && u.roots.length) ? u.roots : [];
+        var role = bcRoleLabel(u.backupRole);
+        meta.textContent = role + ' — ' + (roots.length ? roots.join(' · ') : 'any folder on the server (Admin)') + ((u.backupJobs && u.backupJobs.length) ? ' — restricted to ' + u.backupJobs.length + ' job key(s)' : '');
+        meta.title = roots.join('\n');
+        var acts = document.createElement('div'); acts.className = 'drawer-actions';
+        if (backupSelectedUser === u.name) {
+          var edit = document.createElement('button'); edit.className = 'btn btn-sm'; edit.type = 'button'; edit.textContent = '✎ Edit user';
+          edit.addEventListener('click', function (ev) { ev.stopPropagation(); openBackupUserEdit(u); });
+          acts.appendChild(edit);
+          var del = document.createElement('button'); del.className = 'btn btn-danger btn-sm'; del.type = 'button'; del.textContent = '🗑 Delete user';
+          del.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            askConfirm('Delete user "' + u.name + '"? They will no longer be able to connect.', async function () {
+              if (!api || typeof api.backupUserRemove !== 'function') return cloudMissing();
+              try {
+                var r = await api.backupUserRemove(u.name);
+                if (r && r.success) { backupSelectedUser = null; closeBackupUserEdit(); toast('User deleted', u.name + ' was removed.', 'success'); await loadBackupServer(); }
+                else toast('Delete failed', (r && r.error) || 'Could not delete user.', 'error');
+              } catch (e) { toast('Delete error', e && e.message ? e.message : 'Could not delete user.', 'error'); }
+            });
+          });
+          acts.appendChild(del);
+        }
+        body.appendChild(h); body.appendChild(meta);
+        card.appendChild(body); card.appendChild(acts);
+        list.appendChild(card);
+      });
+    }
+    // The edited user vanished (deleted from another view): close
+    // the form instead of editing a ghost.
+    if (backupEditingUser && !(users || []).some(function (x) { return x.name === backupEditingUser; })) closeBackupUserEdit();
+  }
+
+  // Server settings save themselves the moment anything changes —
+  // the old "Save settings" button was the only thing standing
+  // between a change and the config file, so it is gone. Silent on
+  // success (the status pill already shows the result); a toast only
+  // when the save fails. Note main's save handler also APPLIES the
+  // config: flipping "Server enabled" on starts the server, off stops
+  // it. main saves the config BEFORE it tries to start/stop the
+  // server, so a failure while applying is NOT a failed save — the
+  // checkbox/pill must show the true saved state afterwards, so an
+  // apply failure reloads below (main flips enabled back to false
+  // and saves that).
+  async function backupServerSaveFailed(r, enabled, wasRunning) {
+    await loadBackupServer();
+    if (r && r.error === 'GATE_LOCKED') { toast('Save failed', 'The Backup Server settings were not saved because the app is locked. Unlock the app first.', 'error'); return; }
+    var verb = !enabled ? 'stopped' : wasRunning ? 'restarted' : 'started';
+    toast('Backup Server settings saved — server not ' + verb, 'The new settings were saved, but the server could not be ' + verb + ': ' + ((r && r.error) || 'unknown error'), 'warning');
+  }
+
+  function saveBackupServerSettings() {
+    backupServerSaveQueue = backupServerSaveQueue.then(async function () {
+      if (!api || typeof api.backupServerSave !== 'function') { cloudMissing(); return; }
+      try {
+        var enabled = $('bsEnabled') ? $('bsEnabled').checked : false;
+        var wasRunning = backupCfg && backupCfg.server && backupCfg.server.running;
+        var r = await api.backupServerSave({ enabled: enabled, accessMode: backupServerAccess });
+        if (r && r.success) { await loadBackupServer(); }
+        else await backupServerSaveFailed(r, enabled, wasRunning);
+      } catch (e) { await loadBackupServer(); toast('Save error', e && e.message ? e.message : 'Could not save Backup Server settings.', 'error'); }
+    });
+    return backupServerSaveQueue;
+  }
+
+  function setBackupServerAccess(mode) {
+    backupServerAccess = mode === 'normal' ? 'normal' : mode === 'tailscale' ? 'tailscale' : mode === 'wireguard' ? 'wireguard' : 'local';
+    document.querySelectorAll('#bsAccessSeg .seg-btn').forEach(function (b) { b.classList.toggle('active', b.getAttribute('data-access') === backupServerAccess); });
+    var hint = $('bsAccessHint');
+    if (hint) hint.textContent = backupServerAccess === 'tailscale'
+      ? 'Clients on the same Tailscale network use the Tailscale address below + this port. No port forwarding needed.'
+      : backupServerAccess === 'wireguard'
+        ? 'Clients on the same WireGuard tunnel use the tunnel address below + this port. No port forwarding needed.'
+        : backupServerAccess === 'normal'
+          ? 'Clients use your public static IP or DDNS + this port (forward the port in your router).'
+          : 'Clients on the same network use this computer\'s LAN address + the port. No internet, no VPN, no port forwarding.';
+    var ti = $('bsTailscaleInfo'); if (ti) ti.style.display = backupServerAccess === 'tailscale' ? '' : 'none';
+    var wi = $('bsWireguardInfo'); if (wi) wi.style.display = backupServerAccess === 'wireguard' ? '' : 'none';
+    // The forward guide only applies to Local / Normal — in either
+    // VPN mode the tunnel address above is the only one clients need.
+    var fg = $('bsForwardGuide'); if (fg) fg.style.display = (backupServerAccess === 'local' || backupServerAccess === 'normal') ? '' : 'none';
+    var gt = document.querySelector('#bsForwardGuide .settings-guide-title');
+    if (gt) gt.textContent = backupServerAccess === 'normal' ? 'To reach this server from outside' : 'To reach this server from the same network';
+    var gl = $('bsGuideList');
+    if (gl) {
+      var port = String((backupCfg && backupCfg.server && backupCfg.server.port) || 8443);
+      if (backupServerAccess === 'normal') {
+        gl.innerHTML = '<li>Router: forward TCP port <b>' + port + '</b> to this computer\'s LAN address.</li><li>From outside, clients use your public static IP + this port.</li><li>From the same network, clients use the LAN address + this port.</li>';
+      } else {
+        gl.innerHTML = '<li>Clients use this computer\'s LAN address + port <b>' + port + '</b>.</li><li>No internet, no VPN and no port forwarding needed.</li>';
+      }
+    }
+    // The Addresses block only applies to Local / Normal: in VPN
+    // modes the tunnel address above is the only one clients need.
+    var af = $('bsAddrsField'); if (af) af.style.display = (backupServerAccess === 'local' || backupServerAccess === 'normal') ? '' : 'none';
+    var ad = $('bsAddrs');
+    if (ad) ad.textContent = backupServerAccess === 'normal'
+      ? 'Clients use your public static IP or DDNS + the port from outside, or the LAN address + the port from the same network.'
+      : 'Clients use this computer\'s LAN address + the port from the same network.';
+    if (backupServerAccess === 'tailscale') refreshBackupTailscaleIp();
+    if (backupServerAccess === 'wireguard') refreshBackupWireguardIp();
+  }
+
+  async function refreshBackupTailscaleIp() {
+    var el = $('bsTailscaleIp'); if (!el) return;
+    if (!api || typeof api.vpnGetStatus !== 'function') { el.textContent = 'VPN module is not available.'; return; }
+    el.textContent = 'Checking Tailscale…';
+    try {
+      var st = await api.vpnGetStatus();
+      if (!st || !st.installed) el.textContent = 'Tailscale is not installed — install it from the VPN module.';
+      else if (!st.connected) el.textContent = 'Tailscale is not connected on this computer — connect it from the VPN module.';
+      else el.textContent = (st.selfIp || '—') + (st.tailnet ? '  (' + st.tailnet + ')' : '') + ' — give clients this address + port ' + String((backupCfg && backupCfg.server && backupCfg.server.port) || 8443) + '.';
+    } catch (e) { el.textContent = 'Could not read Tailscale status.'; }
+  }
+
+  async function refreshBackupWireguardIp() {
+    var el = $('bsWireguardIp'); if (!el) return;
+    if (!api || typeof api.wgGetStatus !== 'function') { el.textContent = 'WireGuard module is not available.'; return; }
+    el.textContent = 'Checking WireGuard…';
+    try {
+      var st = await api.wgGetStatus();
+      var addr = null;
+      if (st && st.serverRunning && st.server && st.server.address) addr = String(st.server.address).split('/')[0];
+      else if (st && st.clientRunning && st.client && st.client.tunnelIp) addr = st.client.tunnelIp;
+      if (!st || !st.installed) el.textContent = 'AmneziaWG is not installed — install it from the WireGuard module.';
+      else if (!addr) el.textContent = 'WireGuard is not connected on this computer — start the server or connect the client from the WireGuard module.';
+      else el.textContent = addr + ' — give clients this address + port ' + String((backupCfg && backupCfg.server && backupCfg.server.port) || 8443) + '.';
+    } catch (e) { el.textContent = 'Could not read WireGuard status.'; }
+  }
+
+  // --- Edit user form (Backup Server tab) ---
+  function bsEditRootRow(value) {
+    var row = document.createElement('div');
+    row.style.cssText = 'display:flex; gap:8px; margin-bottom:6px;';
+    var input = document.createElement('input');
+    input.type = 'text'; input.className = 'bs-edit-root'; input.autocomplete = 'off';
+    input.placeholder = 'D:\\ or D:\\HR'; input.style.flex = '1'; input.value = value || '';
+    var browse = document.createElement('button');
+    browse.className = 'btn'; browse.type = 'button'; browse.textContent = 'Browse…';
+    browse.addEventListener('click', async function () {
+      if (!api || typeof api.showOpenDialog !== 'function') return cloudMissing();
+      try {
+        var pick = await api.showOpenDialog({ properties: ['openDirectory'] });
+        if (pick && !pick.canceled && pick.filePaths && pick.filePaths.length) input.value = pick.filePaths[0];
+      } catch (e) { toast('Browse error', e && e.message ? e.message : 'Could not open the folder picker.', 'error'); }
+    });
+    var remove = document.createElement('button');
+    remove.className = 'btn'; remove.type = 'button'; remove.textContent = '✕'; remove.title = 'Remove this folder';
+    // Any row may be removed — even the last: an Admin may have no
+    // folders at all, and for a Viewer / Operator the server refuses
+    // the save with a clear error instead of the form guessing.
+    remove.addEventListener('click', function () { row.remove(); });
+    row.appendChild(input); row.appendChild(browse); row.appendChild(remove);
+    return row;
+  }
+  function openBackupUserEdit(u) {
+    backupEditingUser = u.name;
+    var t = $('bsEditTitle'); if (t) t.textContent = u.name;
+    var n = $('bsEditName'); if (n) n.value = u.name;
+    var p = $('bsEditPass'); if (p) p.value = '';
+    var rl = $('bsEditRole'); if (rl) rl.value = u.backupRole || 'none';
+    // Per-job restriction checklist. The form runs on the server
+    // machine, so the server's own jobs are the local jobs
+    // (api.getJobHistory). Each job contributes BOTH stable keys
+    // (file + id); a ticked job stores both, so the restriction
+    // survives a restart and a legacy-job edit. Unticked = not
+    // stored; none ticked at all = unrestricted (all jobs).
+    bsEditJobsLoaded = false;
+    var jb = $('bsEditJobs');
+    if (jb) {
+      jb.innerHTML = '';
+      var loading = document.createElement('span');
+      loading.className = 'cloud-muted';
+      loading.textContent = 'Loading jobs…';
+      jb.appendChild(loading);
+      var editingName = u.name;
+      var allowed = Array.isArray(u.backupJobs) ? u.backupJobs : [];
+      if (api && typeof api.getJobHistory === 'function') {
+        api.getJobHistory().then(function (data) {
+          if (backupEditingUser !== editingName) return; // form moved on
+          var arr = Array.isArray(data) ? data : [];
+          jb.innerHTML = '';
+          if (!arr.length) {
+            var none = document.createElement('span');
+            none.className = 'cloud-muted';
+            none.textContent = 'No jobs on this server yet — save the user first, then restrict after jobs exist.';
+            jb.appendChild(none);
+            bsEditJobsLoaded = true;
+            return;
+          }
+          arr.forEach(function (job) {
+            var keys = bcLocalJobKeys(job);
+            var label = document.createElement('label');
+            label.style.cssText = 'display:flex; gap:8px; align-items:center; margin-bottom:4px; font-size:13px;';
+            var cb = document.createElement('input');
+            cb.type = 'checkbox';
+            cb.setAttribute('data-keys', JSON.stringify(keys));
+            cb.checked = keys.some(function (k) { return allowed.indexOf(k) >= 0; });
+            label.appendChild(cb);
+            var nm = document.createElement('span');
+            nm.textContent = (job.name || 'Unnamed Job') + (job.source ? ' — ' + job.source : '');
+            label.appendChild(nm);
+            jb.appendChild(label);
+          });
+          bsEditJobsLoaded = true;
+        }).catch(function () {
+          if (backupEditingUser !== editingName) return;
+          jb.innerHTML = '';
+          var err = document.createElement('span');
+          err.className = 'cloud-muted';
+          err.textContent = 'Could not load the server jobs — the restriction is left unchanged.';
+          jb.appendChild(err);
+        });
+      } else {
+        jb.innerHTML = '';
+        var na = document.createElement('span');
+        na.className = 'cloud-muted';
+        na.textContent = 'Job list unavailable — the restriction is left unchanged.';
+        jb.appendChild(na);
+      }
+    }
+    var box = $('bsEditRoots');
+    if (box) {
+      box.innerHTML = '';
+      var roots = (u.roots && u.roots.length) ? u.roots : [''];
+      roots.forEach(function (r) { box.appendChild(bsEditRootRow(r)); });
+    }
+    var f = $('bsUserEditForm'); if (f) { f.style.display = ''; f.scrollIntoView({ block: 'nearest' }); }
+  }
+  function closeBackupUserEdit() {
+    backupEditingUser = null;
+    var f = $('bsUserEditForm'); if (f) f.style.display = 'none';
+  }
+
   /* ---------- Backup Client (Phase 2): full remote Backup control ---------- */
-  // The Backup Client tab connects to a Cloud server with the SAME
-  // login, certificate pinning and session as the Cloud Client (the
-  // connect flow below mirrors cloudConnectFlow), then manages the
+  // The Backup Client tab connects to a Backup server with its OWN
+  // login, certificate pinning and session (the connect flow below
+  // mirrors cloudConnectFlow, but against backup-client.js), then manages the
   // SERVER's backups: create / edit / delete / run / stop / restore
   // jobs, browse the server's folders to pick sources and
   // destinations, read the Audit Log (Admin) and manage the server's
@@ -1989,7 +2254,7 @@
   // Job and Master passwords never come back: the server strips
   // them before sending, and the client never asks for them. A new
   // job's password is sent once and stored in the SERVER vault.
-  var bcServers = [];        // saved Cloud servers (cloudGetConfig)
+  var bcServers = [];        // saved Backup servers (backupServerGetConfig)
   var bcConn = null;         // { serverId, name, host, port, user, backupRole }
   var bcSection = 'jobs';    // jobs | history | logs | running | drives | audit
   var bcPendingProbe = null; // fingerprint waiting for the user to compare
@@ -2026,7 +2291,7 @@
   var bcLastRunningFp = null;
   // Phase 3: whether the Admin job checklist in the Edit user form
   // has loaded — only then does a save send backupJobs.
-  var cloudEditJobsLoaded = false;
+  var bsEditJobsLoaded = false;
 
   function bcCanWrite() {
     return !!bcConn && (bcConn.backupRole === 'operator' || bcConn.backupRole === 'admin');
@@ -2248,7 +2513,7 @@
 
   async function bcConnect() {
     if (bcBusy) return;
-    if (!api || typeof api.cloudClientProbe !== 'function' || typeof api.cloudClientConnect !== 'function') return cloudMissing();
+    if (!api || typeof api.backupClientProbe !== 'function' || typeof api.backupClientConnect !== 'function') return cloudMissing();
     var saved = bcSelectedTarget();
     var host = (($('bcHost') || {}).value || '').trim();
     var port = parseInt((($('bcPort') || {}).value || '8443'), 10);
@@ -2257,7 +2522,7 @@
     var name = (($('bcName') || {}).value || '').trim() || host;
     if (!host) { toast('Server address needed', 'Enter the server address.', 'error'); return; }
     if (!port || port < 1 || port > 65535) { toast('Port needed', 'Port must be between 1 and 65535.', 'error'); return; }
-    if (!user) { toast('User needed', 'Enter the Cloud user name.', 'error'); return; }
+    if (!user) { toast('User needed', 'Enter the Backup user name.', 'error'); return; }
     var btn = $('bcConnectBtn');
     bcBusy = true;
     if (btn) { btn.disabled = true; btn.textContent = 'Checking server…'; }
@@ -2278,14 +2543,14 @@
       var probe = bcPendingProbe;
       var certPem = null;
       if (!probe && (!saved || !saved.fingerprint)) {
-        probe = await api.cloudClientProbe(host, port);
+        probe = await api.backupClientProbe(host, port);
         if (!probe || !probe.success) { toast('Cannot reach server', (probe && probe.error) || 'Check the address and port.', 'error'); return; }
         if (saved && saved.fingerprint && probe.fingerprint !== saved.fingerprint) { bcOfferTrust(probe, true); return; }
         bcOfferTrust(probe, false);
         return;
       }
       if (!probe) {
-        probe = await api.cloudClientProbe(host, port);
+        probe = await api.backupClientProbe(host, port);
         if (!probe || !probe.success) { toast('Cannot reach server', (probe && probe.error) || 'Check the address and port.', 'error'); return; }
         if (probe.fingerprint !== saved.fingerprint) { bcOfferTrust(probe, true); return; }
       }
@@ -2296,10 +2561,10 @@
       var targetId = saved ? saved.id : null;
       if (probe && probe.fingerprint !== (saved && saved.fingerprint)) {
         if (btn) btn.textContent = 'Saving…';
-        var savedRec = await api.cloudClientSave({
+        var savedRec = await api.backupClientSave({
           id: targetId, name: name, host: host, port: port, user: user,
           fingerprint: probe.fingerprint, certPem: probe.certPem,
-          accessMode: saved ? (saved.accessMode || 'normal') : 'normal',
+          accessMode: saved ? (saved.accessMode || 'local') : 'local',
           password: password || undefined,
         });
         if (!savedRec || !savedRec.success) { toast('Save failed', (savedRec && savedRec.error) || 'Could not save server.', 'error'); return; }
@@ -2310,7 +2575,7 @@
       certPem = probe.certPem;
       if (!password && !(saved && saved.hasPassword)) { toast('Password needed', 'Enter the password for user ' + user + '.', 'error'); return; }
       if (btn) btn.textContent = 'Connecting…';
-      var r = await api.cloudClientConnect({
+      var r = await api.backupClientConnect({
         serverId: targetId, host: host, port: port, certPem: certPem, user: user, password: password || null,
       });
       if (!r || !r.success) {
@@ -2320,7 +2585,7 @@
         // it — never silently accept a different certificate.
         if (/certificat/i.test(connErr) && saved && saved.fingerprint) {
           var replacement = null;
-          try { replacement = await api.cloudClientProbe(host, port); } catch (e) {}
+          try { replacement = await api.backupClientProbe(host, port); } catch (e) {}
           if (replacement && replacement.success && replacement.fingerprint && replacement.fingerprint !== saved.fingerprint) {
             bcOfferTrust(replacement, true);
             return;
@@ -2359,8 +2624,8 @@
   async function bcDisconnect() {
     if (!bcConn) return;
     var id = bcConn.serverId;
-    if (api && typeof api.cloudClientDisconnect === 'function') {
-      try { await api.cloudClientDisconnect(id); } catch (e) {}
+    if (api && typeof api.backupClientDisconnect === 'function') {
+      try { await api.backupClientDisconnect(id); } catch (e) {}
     }
     bcStopPoll();
     bcConn = null; bcData = {}; bcPlatform = null; bcPendingProbe = null; bcEdit = null; bcDisksData = null;
@@ -3381,9 +3646,9 @@
 
   async function loadBackupClient() {
     bcWireOnce();
-    if (!api || typeof api.cloudGetConfig !== 'function') return;
+    if (!api || typeof api.backupServerGetConfig !== 'function') return;
     try {
-      var cfg = await api.cloudGetConfig();
+      var cfg = await api.backupServerGetConfig();
       // Entry gate: while locked the config comes back empty — the
       // form renders with no saved servers, never the saved ones.
       bcServers = (cfg && !cfg.locked && cfg.clients) ? cfg.clients : [];
@@ -6805,6 +7070,7 @@
         if (nav === 'dashboard') showView('dashboard');
         if (nav === 'logs') showView('logs');
         if (nav === 'backup-client') showView('backup-client');
+        if (nav === 'backup-server') showView('backup-server');
         if (nav === 'cloud') { showCloudPanel('home'); showView('cloud'); }
         if (nav === 'vpn') showView('vpn');
         if (nav === 'wireguard') { showView('wireguard'); showWgPanel('server'); }
@@ -7236,22 +7502,7 @@
           password: ($('cloudEditPass') || {}).value || '',
           roots: roots,
           canWrite: $('cloudEditCanWrite') ? $('cloudEditCanWrite').checked : false,
-          backupRole: ($('cloudEditBackupRole') || {}).value || undefined,
         };
-        // Phase 3: per-job restriction — the checked jobs' stable
-        // keys (both file and id keys per job). Only sent when the
-        // checklist loaded; otherwise the restriction is left
-        // unchanged. No box ticked = [] = unrestricted (all jobs).
-        if (cloudEditJobsLoaded) {
-          var keys = [];
-          document.querySelectorAll('#cloudEditJobs input[type="checkbox"]:checked').forEach(function (cb) {
-            try {
-              var ks = JSON.parse(cb.getAttribute('data-keys') || '[]');
-              if (Array.isArray(ks)) ks.forEach(function (k) { if (keys.indexOf(k) < 0) keys.push(k); });
-            } catch (e) {}
-          });
-          updates.backupJobs = keys;
-        }
         var r = await api.cloudUserEdit(cloudEditingUser, updates);
         if (r && r.success) {
           var msg = 'User saved.';
@@ -7267,6 +7518,129 @@
         } else toast('Save failed', (r && r.error) || 'Could not save user.', 'error');
       } catch (e) { toast('Save error', e && e.message ? e.message : 'Could not save user.', 'error'); }
     });
+
+    // Backup Server page: the access-mode buttons save immediately.
+    document.querySelectorAll('#bsAccessSeg .seg-btn').forEach(function (b) {
+      b.addEventListener('click', function () { setBackupServerAccess(b.getAttribute('data-access')); saveBackupServerSettings(); });
+    });
+    var bss = $('bsStartBtn');
+    if (bss) bss.addEventListener('click', async function () {
+      if (!api || typeof api.backupServerStart !== 'function' || typeof api.backupServerStop !== 'function') return cloudMissing();
+      try {
+        // Start's own save must not race the serialized auto-save:
+        // wait for the queue to drain, then save-and-start in order.
+        await backupServerSaveQueue;
+        var running = backupCfg && backupCfg.server && backupCfg.server.running;
+        if (running) {
+          var rs = await api.backupServerStop();
+          if (rs && rs.success) { toast('Server stopped', 'The Backup server is stopped.', 'success'); await loadBackupServer(); }
+          else toast('Server error', (rs && rs.error) || 'Could not stop the server.', 'error');
+          return;
+        }
+        var enabled = $('bsEnabled') ? $('bsEnabled').checked : true;
+        var saved = await api.backupServerSave({ enabled: enabled, accessMode: backupServerAccess });
+        if (!saved || !saved.success) { await backupServerSaveFailed(saved, enabled, running); return; }
+        var r = await api.backupServerStart();
+        if (r && r.success) { toast('Server started', 'The Backup server is running.', 'success'); await loadBackupServer(); }
+        else toast('Server error', (r && r.error) || 'Could not start the server.', 'error');
+      } catch (e) { toast('Server error', e && e.message ? e.message : 'Could not change the server state.', 'error'); }
+    });
+    var bse = $('bsEnabled');
+    if (bse) bse.addEventListener('change', function () { saveBackupServerSettings(); });
+    var bsb = $('bsUserBrowseBtn');
+    if (bsb) bsb.addEventListener('click', async function () {
+      if (!api || typeof api.showOpenDialog !== 'function') return cloudMissing();
+      try {
+        var pick = await api.showOpenDialog({ properties: ['openDirectory'] });
+        if (pick && !pick.canceled && pick.filePaths && pick.filePaths.length) {
+          var f = $('bsUserRoot'); if (f) f.value = pick.filePaths[0];
+        }
+      } catch (e) { toast('Browse error', e && e.message ? e.message : 'Could not open the folder picker.', 'error'); }
+    });
+    var bua = $('bsUserAddBtn');
+    if (bua) bua.addEventListener('click', async function () {
+      if (!api || typeof api.backupUserAdd !== 'function') return cloudMissing();
+      var doAdd = async function () {
+        try {
+          var rootVal = (($('bsUserRoot') || {}).value || '').trim();
+          var r = await api.backupUserAdd({
+            name: ($('bsUserName') || {}).value || '',
+            password: ($('bsUserPass') || {}).value || '',
+            roots: rootVal ? [rootVal] : [],
+            backupRole: ($('bsUserRole') || {}).value || 'viewer',
+          });
+          if (r && r.success) {
+            toast('User added', r.user.name + ' can now connect.', 'success');
+            var n = $('bsUserName'); if (n) n.value = '';
+            var p = $('bsUserPass'); if (p) p.value = '';
+            var rt = $('bsUserRoot'); if (rt) rt.value = '';
+            await loadBackupServer();
+            return true;
+          } else toast('Add user failed', (r && r.error) || 'Could not add user.', 'error');
+        } catch (e) { toast('Add user error', e && e.message ? e.message : 'Could not add user.', 'error'); }
+        return false;
+      };
+      try {
+        var hasKey = true;
+        try { hasKey = await window.__vaultExists(); } catch (e) {}
+        if (!hasKey) {
+          askCreateMasterKey('the Backup user password', function () { doAdd(); }, async function () { var ok = await doAdd(); if (ok) toast('User added without a master key', 'The user was added, but no master key was created — the app will ask you again when it starts.', 'warning'); });
+          return;
+        }
+      } catch (e) {}
+      doAdd();
+    });
+    var bea = $('bsEditAddRootBtn');
+    if (bea) bea.addEventListener('click', function () {
+      var box = $('bsEditRoots'); if (box) box.appendChild(bsEditRootRow(''));
+    });
+    var bec = $('bsEditCancelBtn');
+    if (bec) bec.addEventListener('click', function () { closeBackupUserEdit(); });
+    var bes = $('bsEditSaveBtn');
+    if (bes) bes.addEventListener('click', async function () {
+      if (!api || typeof api.backupUserEdit !== 'function') return cloudMissing();
+      if (!backupEditingUser) return;
+      var roots = [];
+      document.querySelectorAll('#bsEditRoots .bs-edit-root').forEach(function (el) {
+        var v = (el.value || '').trim();
+        if (v) roots.push(v);
+      });
+      try {
+        var updates = {
+          name: ($('bsEditName') || {}).value || '',
+          password: ($('bsEditPass') || {}).value || '',
+          roots: roots,
+          backupRole: ($('bsEditRole') || {}).value || undefined,
+        };
+        // Per-job restriction — only sent when the checklist loaded;
+        // otherwise the restriction is left unchanged. No box ticked
+        // = [] = unrestricted (all jobs).
+        if (bsEditJobsLoaded) {
+          var keys = [];
+          document.querySelectorAll('#bsEditJobs input[type="checkbox"]:checked').forEach(function (cb) {
+            try {
+              var ks = JSON.parse(cb.getAttribute('data-keys') || '[]');
+              if (Array.isArray(ks)) ks.forEach(function (k) { if (keys.indexOf(k) < 0) keys.push(k); });
+            } catch (e) {}
+          });
+          updates.backupJobs = keys;
+        }
+        var r = await api.backupUserEdit(backupEditingUser, updates);
+        if (r && r.success) {
+          var msg = 'User saved.';
+          if (r.user && r.user.renamed) {
+            msg += (r.updatedRecords > 0)
+              ? ' ' + r.updatedRecords + ' saved server record' + (r.updatedRecords === 1 ? '' : 's') + ' now log in as ' + r.user.name + '.'
+              : ' No saved server record pointed at this server — reconnect it by hand if you saved one.';
+          }
+          closeBackupUserEdit();
+          backupSelectedUser = null;
+          toast('User saved', msg, 'success');
+          await loadBackupServer();
+        } else toast('Save failed', (r && r.error) || 'Could not save user.', 'error');
+      } catch (e) { toast('Save error', e && e.message ? e.message : 'Could not save user.', 'error'); }
+    });
+
     var cca = $('cloudClientAddBtn');
     if (cca) cca.addEventListener('click', async function () {
       if (!api || typeof api.cloudClientSave !== 'function') return cloudMissing();

@@ -136,10 +136,29 @@ contextBridge.exposeInMainWorld('electronAPI', {
   cloudClientDelete: (serverId, relPath) => ipcRenderer.invoke('cloud-client-delete', serverId, relPath),
   cloudClientRename: (serverId, from, to) => ipcRenderer.invoke('cloud-client-rename', serverId, from, to),
   cloudClientCopy: (serverId, from, to) => ipcRenderer.invoke('cloud-client-copy', serverId, from, to),
+  // TechVision Backup Server (Phase 1, 2026-12-03) — its own users,
+  // its own login, its own audit. Shares the Cloud listener (port
+  // 8443, one cert) but nothing else.
+  backupServerGetConfig: () => ipcRenderer.invoke('backup-server-get-config'),
+  backupServerSave: (cfg) => ipcRenderer.invoke('backup-server-save', cfg),
+  backupServerStart: () => ipcRenderer.invoke('backup-server-start'),
+  backupServerStop: () => ipcRenderer.invoke('backup-server-stop'),
+  backupUserAdd: (u) => ipcRenderer.invoke('backup-user-add', u),
+  backupUserRemove: (name) => ipcRenderer.invoke('backup-user-remove', name),
+  backupUserSetPassword: (name, password) => ipcRenderer.invoke('backup-user-set-password', name, password),
+  backupUserEdit: (name, updates) => ipcRenderer.invoke('backup-user-edit', name, updates),
+  // TechVision Backup Client (Phase 1) — own saved servers, own
+  // first trust, own login against the Backup server. No longer
+  // any Cloud client call underneath.
+  backupClientSave: (s) => ipcRenderer.invoke('backup-client-save', s),
+  backupClientRemove: (id) => ipcRenderer.invoke('backup-client-remove', id),
+  backupClientForgetPassword: (id) => ipcRenderer.invoke('backup-client-forget-password', id),
+  backupClientProbe: (host, port) => ipcRenderer.invoke('backup-client-probe', host, port),
+  backupClientConnect: (opts) => ipcRenderer.invoke('backup-client-connect', opts),
+  backupClientDisconnect: (serverId) => ipcRenderer.invoke('backup-client-disconnect', serverId),
   // TechVision Backup Client (Phase 1) — view-only fetch of the
-  // server's jobs / history / logs / running jobs / drives. Connect
-  // and disconnect reuse the Cloud client calls above (same server,
-  // same login, same pinned certificate). There is no write call.
+  // server's jobs / history / logs / running jobs / drives, over
+  // the Backup session above (own login, own pinned certificate).
   // Phase 3: `arg` carries the notifications cursor (last event id
   // seen) for the 'notifications' section; ignored otherwise.
   backupClientFetch: (serverId, section, arg) => ipcRenderer.invoke('backup-client-fetch', serverId, section, arg),

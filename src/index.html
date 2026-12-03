@@ -26,6 +26,7 @@
       <button class="nav-item" type="button" id="navRestore"><span class="ico">↺</span> Restore</button>
       <button class="nav-item" type="button" data-nav="logs"><span class="ico">≣</span> Logs</button>
       <button class="nav-item" type="button" data-nav="backup-client"><span class="ico">🖥️</span> Backup Client</button>
+      <button class="nav-item" type="button" data-nav="backup-server"><span class="ico">🗄️</span> Backup Server</button>
     </div>
     <div class="nav-group collapsed" id="navGroupCloud">
       <button class="nav-group-head" type="button" data-group="cloud"><span>Cloud</span><span class="nav-chevron">▾</span></button>
@@ -565,21 +566,6 @@
           <div><div class="t-label">Can write</div><div class="t-sub">Upload, delete, rename.</div></div>
           <label class="switch"><input type="checkbox" id="cloudEditCanWrite" checked><span class="slider"></span></label>
         </div>
-        <div class="field">
-          <label for="cloudEditBackupRole">Backup access</label>
-          <select id="cloudEditBackupRole">
-            <option value="none">None — cannot see backups</option>
-            <option value="viewer">Viewer — see jobs, history, logs and disks</option>
-            <option value="operator">Operator — Viewer, plus create, edit, run and delete (later version)</option>
-            <option value="admin">Admin — everything, plus user and disk management (later version)</option>
-          </select>
-          <div class="hint">Changing this signs the user out at once — they sign in again with the new access.</div>
-        </div>
-        <div class="field">
-          <label>Restrict to specific jobs <span class="optional">(leave all unticked to allow every job)</span></label>
-          <div id="cloudEditJobs"></div>
-          <div class="hint">Tick one or more jobs to limit this user to just those jobs — unticked jobs are hidden from them and refused by the server. Changing only this does not sign the user out; it applies at once.</div>
-        </div>
         <div style="display:flex; gap:8px; margin-top:10px;">
           <button class="btn btn-primary" type="button" id="cloudEditSaveBtn">Save changes</button>
           <button class="btn" type="button" id="cloudEditCancelBtn">Cancel</button>
@@ -724,14 +710,14 @@
   <div id="view-backup-client" style="display:none;">
     <div class="view-head">
       <h2 class="section-title" style="margin:0;">Backup Client — the server's backups, from here</h2>
-      <p style="color:var(--muted); margin:4px 0 0; font-size:13px;">Connect to the Cloud server with your Cloud user and manage its backup jobs, history, logs and disks. What you can do depends on your Backup role: Viewer reads only, Operator can create, edit, run, stop, delete and restore, Admin can also read the Audit Log and manage the server's disks. Everything runs on the server — never on this machine.</p>
+      <p style="color:var(--muted); margin:4px 0 0; font-size:13px;">Connect to a Backup server with your Backup user and manage its backup jobs, history, logs and disks. What you can do depends on your Backup role: Viewer reads only, Operator can create, edit, run, stop, delete and restore, Admin can also read the Audit Log and manage the server's disks. Everything runs on the server — never on this machine.</p>
     </div>
     <div class="card cloud-section" id="bcConnectCard">
       <div class="cloud-form-grid">
         <div class="field">
           <label for="bcServerSelect">Saved server</label>
           <select id="bcServerSelect"></select>
-          <div class="hint">Pick a server you already saved in the Cloud Client tab, or choose "New server…" below.</div>
+          <div class="hint">Pick a Backup server you already saved, or choose "New server…" below.</div>
         </div>
         <div class="field">
           <label for="bcHost">Server address</label>
@@ -742,13 +728,13 @@
           <input type="text" id="bcPort" value="8443" autocomplete="off">
         </div>
         <div class="field">
-          <label for="bcUser">Cloud user</label>
+          <label for="bcUser">Backup user</label>
           <input type="text" id="bcUser" placeholder="e.g. HR" autocomplete="off">
         </div>
         <div class="field">
           <label for="bcPass">Password</label>
           <input type="password" id="bcPass" placeholder="Leave blank to use the saved password" autocomplete="off">
-          <div class="hint">A password you type here is saved on this device after a successful sign-in, like the Cloud Client does.</div>
+          <div class="hint">A password you type here is saved on this device after a successful sign-in.</div>
         </div>
         <div class="field">
           <label for="bcName">Name <span class="optional">(new server only)</span></label>
@@ -778,7 +764,7 @@
     </div>
     <div id="bcNoPerm" class="card cloud-section" style="display:none;">
       <h3 style="margin:0 0 4px;font-size:14px;">No Backup permission</h3>
-      <p class="cloud-muted" style="margin:0;">This Cloud user has no Backup access. Ask the server admin to grant Backup access for this user (Cloud → Server → Edit user).</p>
+      <p class="cloud-muted" style="margin:0;">This Backup user has no Backup access. Ask the server admin to grant Backup access for this user (Backup → Backup Server → Edit user).</p>
     </div>
     <!-- Backup Client (Phase 3): persistent notifications — failed backups and nearly-full server disks, newest first. A toast that scrolled away is never lost. -->
     <div id="bcNotifWrap" class="card cloud-section" style="display:none;"></div>
@@ -788,6 +774,153 @@
     <div id="bcRunningWrap" class="card cloud-section" style="display:none;"></div>
     <div id="bcDrivesWrap" class="card cloud-section" style="display:none;"></div>
     <div id="bcAuditWrap" class="card cloud-section" style="display:none;"></div>
+  </div>
+  <!-- Backup Server (Phase 1, 2026-12-03): this machine's own Backup
+       server — who can connect and manage its backups. It shares the
+       Cloud listener (port 8443, one certificate) but nothing else:
+       own users, own passwords, own sessions, own audit. Mirrors the
+       Cloud Server page layout (status / settings / users). -->
+  <div id="view-backup-server" style="display:none;">
+    <div class="view-head">
+      <h2 class="section-title" style="margin:0;">Backup Server — this machine's backups, for others</h2>
+      <p style="color:var(--muted); margin:4px 0 0; font-size:13px;">Let other computers manage this machine's backup jobs over the network — encrypted, with their own users and Backup roles. The Backup server is separate from the Cloud server: it shares only the port (8443) and the certificate, and it keeps working even when the Cloud server is stopped.</p>
+    </div>
+    <div class="cloud-server-grid">
+      <div class="card cloud-section cloud-server-status">
+        <div class="cloud-status-row">
+          <span class="pill pill-pending" id="bsPill">Stopped</span>
+          <span id="bsInfo" class="cloud-muted">Not running</span>
+        </div>
+        <div class="cloud-facts-grid">
+          <div class="cloud-fact"><div class="t-label">Protocol</div><div class="cloud-fact-value">HTTPS</div></div>
+          <div class="cloud-fact"><div class="t-label">Port</div><div class="cloud-fact-value" id="bsFactPort">8443</div></div>
+          <div class="cloud-fact"><div class="t-label">Users</div><div class="cloud-fact-value" id="bsFactUsers">0</div></div>
+        </div>
+        <div style="display:flex; gap:8px; margin-top:8px; flex-wrap:wrap;">
+          <button class="btn btn-primary" type="button" id="bsStartBtn">▶ Start server</button>
+        </div>
+      </div>
+      <div class="card cloud-section cloud-server-settings">
+      <div class="toggle-row">
+        <div><div class="t-label">Server enabled</div><div class="t-sub">Start serving when the app starts (it stays alive in the tray).</div></div>
+        <label class="switch"><input type="checkbox" id="bsEnabled"><span class="slider"></span></label>
+      </div>
+      <div class="field">
+        <label>How clients reach this server</label>
+        <div class="seg" id="bsAccessSeg">
+          <button class="seg-btn active" type="button" data-access="local">🏠 Local (same network)</button>
+          <button class="seg-btn" type="button" data-access="normal">🌐 Normal (Internet)</button>
+          <button class="seg-btn" type="button" data-access="tailscale">🛡️ Tailscale VPN</button>
+          <button class="seg-btn" type="button" data-access="wireguard">🔐 WireGuard VPN</button>
+        </div>
+        <div class="hint" id="bsAccessHint">Clients on the same network use this computer's LAN address + the port. No internet, no VPN, no port forwarding.</div>
+      </div>
+      <div class="field" id="bsTailscaleInfo" style="display:none;">
+        <label>Tailscale address of this computer</label>
+        <div id="bsTailscaleIp" class="cloud-muted">Checking Tailscale…</div>
+        <div class="hint">Clients on the same Tailscale network use this address + the port. No port forwarding needed.</div>
+      </div>
+      <div class="field" id="bsWireguardInfo" style="display:none;">
+        <label>WireGuard tunnel address of this computer</label>
+        <div id="bsWireguardIp" class="cloud-muted">Checking WireGuard…</div>
+        <div class="hint">Clients on the same WireGuard tunnel use this address + the port. No port forwarding needed — the one UDP 51820 forward that brings the tunnel up covers everything inside it.</div>
+      </div>
+      <div class="cloud-form-grid">
+      <div class="field">
+        <label>Port</label>
+        <div class="cloud-fact-value" id="bsPortDisplay">8443</div>
+        <div class="hint">Shared with the Cloud server — set it on the Cloud Server page. No new port, no new port forwarding.</div>
+      </div>
+      <div class="field" id="bsAddrsField">
+        <label>Addresses</label>
+        <div id="bsAddrs" class="cloud-muted">Clients use this computer's LAN address + the port from the same network.</div>
+        <div class="field" style="margin-top:10px; margin-bottom:0;">
+          <label>DDNS hostname <span class="optional">(from the Cloud Server page)</span></label>
+          <div id="bsDdns" class="cloud-muted">—</div>
+          <div class="hint">Your DDNS hostname — the address clients use from outside in Normal mode. It is set on the Cloud Server page, because the certificate is shared.</div>
+        </div>
+      </div>
+      </div>
+      <div class="settings-guide" id="bsForwardGuide">
+        <div class="settings-guide-title">To reach this server from the same network</div>
+        <ul id="bsGuideList">
+          <li>Clients use this computer's LAN address + port <b id="bsGuidePort">8443</b>.</li>
+          <li>No internet, no VPN and no port forwarding needed.</li>
+        </ul>
+      </div>
+      </div>
+      <div class="card cloud-section cloud-server-users">
+      <h3 style="margin:0 0 4px;font-size:14px;">Users</h3>
+      <p class="cloud-muted" style="margin:0 0 8px;">Each user can manage this machine's backups — give a user the folders they may use as backup sources and destinations, and a Backup role. Passwords are stored hashed, never in plain text.</p>
+      <div id="bsUsersList" class="job-list"></div>
+      <div class="cloud-form-grid">
+      <div class="field">
+        <label for="bsUserName">User name</label>
+        <input type="text" id="bsUserName" placeholder="e.g. admin or HR" autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="bsUserPass">Password (at least 12 characters)</label>
+        <input type="password" id="bsUserPass" placeholder="Strong password" autocomplete="new-password">
+      </div>
+      <div class="field">
+        <label for="bsUserRoot">Folder this user can use</label>
+        <div style="display:flex; gap:8px;">
+          <input type="text" id="bsUserRoot" placeholder="D:\ or D:\HR" autocomplete="off" style="flex:1;">
+          <button class="btn" type="button" id="bsUserBrowseBtn">Browse…</button>
+        </div>
+        <div class="hint">An Admin may leave this blank (Admin can use any folder on the server). A Viewer or Operator needs at least one folder.</div>
+      </div>
+      <div class="field">
+        <label for="bsUserRole">Backup role</label>
+        <select id="bsUserRole">
+          <option value="viewer" selected>Viewer — see jobs, history, logs and disks</option>
+          <option value="operator">Operator — Viewer, plus create, edit, run, stop, delete and restore</option>
+          <option value="admin">Admin — everything, plus user and disk management</option>
+        </select>
+      </div>
+      </div>
+      <button class="btn" type="button" id="bsUserAddBtn">＋ Add user</button>
+      <div id="bsUserEditForm" style="display:none; margin-top:12px; border-top:1px solid var(--border); padding-top:12px;">
+        <h3 style="margin:0 0 8px;font-size:14px;">Edit user — <span id="bsEditTitle"></span></h3>
+        <div class="cloud-form-grid">
+          <div class="field">
+            <label for="bsEditName">User name</label>
+            <input type="text" id="bsEditName" autocomplete="off">
+          </div>
+          <div class="field">
+            <label for="bsEditPass">New password (blank keeps the old one)</label>
+            <input type="password" id="bsEditPass" placeholder="Leave blank to keep" autocomplete="new-password">
+            <div class="hint">At least 12 characters when you set a new one.</div>
+          </div>
+        </div>
+        <div class="field">
+          <label>Folders this user can use</label>
+          <div id="bsEditRoots"></div>
+          <button class="btn" type="button" id="bsEditAddRootBtn" style="margin-top:6px;">＋ Add folder</button>
+          <div class="hint">An Admin may have no folders (Admin can use any folder on the server). A Viewer or Operator needs at least one folder.</div>
+        </div>
+        <div class="field">
+          <label for="bsEditRole">Backup role</label>
+          <select id="bsEditRole">
+            <option value="none">None — cannot see backups</option>
+            <option value="viewer">Viewer — see jobs, history, logs and disks</option>
+            <option value="operator">Operator — Viewer, plus create, edit, run, stop, delete and restore</option>
+            <option value="admin">Admin — everything, plus user and disk management</option>
+          </select>
+          <div class="hint">Changing this signs the user out at once — they sign in again with the new access.</div>
+        </div>
+        <div class="field">
+          <label>Restrict to specific jobs <span class="optional">(leave all unticked to allow every job)</span></label>
+          <div id="bsEditJobs"></div>
+          <div class="hint">Tick one or more jobs to limit this user to just those jobs — unticked jobs are hidden from them and refused by the server. Changing only this does not sign the user out; it applies at once.</div>
+        </div>
+        <div style="display:flex; gap:8px; margin-top:10px;">
+          <button class="btn btn-primary" type="button" id="bsEditSaveBtn">Save changes</button>
+          <button class="btn" type="button" id="bsEditCancelBtn">Cancel</button>
+        </div>
+      </div>
+      </div>
+    </div>
   </div>
   <!-- Backup Client (Phase 2): job form, server folder picker, restore, confirm, disk ops -->
   <div class="backdrop" id="bcBackdrop" style="display:none;"></div>
