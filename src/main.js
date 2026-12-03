@@ -4772,7 +4772,13 @@ ipcMain.handle('backup-client-command', async (event, serverId, action, payload)
     return { success: true, data: r };
   } catch (e) {
     const msg = (e && e.serverMessage) || (e && e.message ? e.message : String(e));
-    const code = /SERVER_LOCKED/i.test(msg) ? 'serverlocked'
+    // Classify from the structured code the server sent, not from the
+    // human sentence: cloud-client puts the machine code in
+    // e.message ('SERVER_LOCKED') and the whole body in e.data, while
+    // e.serverMessage is the human sentence, which never contains
+    // 'SERVER_LOCKED' — testing msg first always fell through to
+    // 'other'. The message regex stays as a fallback.
+    const code = (e && e.message === 'SERVER_LOCKED') || (e && e.data && e.data.error === 'SERVER_LOCKED') || /SERVER_LOCKED/i.test(msg) ? 'serverlocked'
       : /no Backup permission|may not/i.test(msg) ? 'nopermission'
       : /Not signed in/i.test(msg) ? 'auth'
       : /certificate/i.test(msg) ? 'cert'
