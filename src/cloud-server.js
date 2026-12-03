@@ -1772,6 +1772,21 @@ class CloudServer {
           const ops = ['letter', 'extend', 'shrink', 'create', 'format'];
           if (ops.indexOf(op) < 0) { this._sendJson(res, 404, { error: 'Unknown endpoint.' }); return; }
           if (!needRole(BACKUP_ADMIN_ROLES, 'manage server disks')) return;
+          // Obs 1: while the server's Master Password gate is locked,
+          // disk mutations refuse like every other write — the
+          // provider's SERVER_LOCKED refusal (HTTP 400, same shape
+          // as createJob/updateJob), audited as a denial. These
+          // POSTs call backup-disks.js directly and bypassed the
+          // provider's gate entirely; the F3 fix covered GET reads
+          // only. Role still checks first (a forbidden role gets
+          // 403, not a gate refusal), and the check runs before any
+          // mutation is attempted.
+          if (this._backupGateLocked()) {
+            this._audit(ip, session.user, 'backup denied', pathname + ' — server gate locked');
+            auditCmd('disk ' + op, null, null, 'refused', 'server gate locked');
+            this._sendJson(res, 400, { error: 'SERVER_LOCKED', message: 'The server\'s Master Password gate is locked. Unlock it on the server machine first, then try again.' });
+            return;
+          }
           const body = await readBody();
           if (body === null) return;
           let result;

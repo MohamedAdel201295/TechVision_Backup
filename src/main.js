@@ -3505,14 +3505,20 @@ ipcMain.handle('job-get-config', async (event, jobId) => {
   const jobsDir = path.join(app.getPath('userData'), '.techvision', 'jobs');
   const jobPath = path.join(jobsDir, `${jobId}.json`);
   try {
-    if (fs.existsSync(jobPath)) {
+    // Obs 2 (defence in depth): the id comes from the renderer, so
+    // a traversal id must never read outside jobsDir — resolve and
+    // require containment before reading, with the same
+    // isPathInsideDir helper the F1 fix introduced (it is a hoisted
+    // function declaration, so it is available here). A rejected
+    // path falls through to null, exactly like a missing job.
+    if (isPathInsideDir(jobsDir, jobPath) && fs.existsSync(jobPath)) {
       const content = fs.readFileSync(jobPath, 'utf-8');
       return JSON.parse(content);
     }
     // Old configs were saved by name (<name>.json), not by id.
     if (typeof jobId === 'string' && jobId.startsWith('job-')) {
       const byName = path.join(jobsDir, `${jobId.slice(4)}.json`);
-      if (fs.existsSync(byName)) return JSON.parse(fs.readFileSync(byName, 'utf-8'));
+      if (isPathInsideDir(jobsDir, byName) && fs.existsSync(byName)) return JSON.parse(fs.readFileSync(byName, 'utf-8'));
     }
     return null;
   } catch (e) {
