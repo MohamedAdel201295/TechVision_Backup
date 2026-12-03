@@ -140,7 +140,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // server's jobs / history / logs / running jobs / drives. Connect
   // and disconnect reuse the Cloud client calls above (same server,
   // same login, same pinned certificate). There is no write call.
-  backupClientFetch: (serverId, section) => ipcRenderer.invoke('backup-client-fetch', serverId, section),
+  // Phase 3: `arg` carries the notifications cursor (last event id
+  // seen) for the 'notifications' section; ignored otherwise.
+  backupClientFetch: (serverId, section, arg) => ipcRenderer.invoke('backup-client-fetch', serverId, section, arg),
   // TechVision Backup Client (Phase 2) — one command channel for
   // every write the tab can do (explore, create / edit / delete /
   // run / stop / restore, audit read, disk management). The server

@@ -457,9 +457,30 @@ function backupClientStripPasswords(value) {
   return value;
 }
 
+// Backup Client (Phase 3): a job's STABLE keys for the per-job
+// restriction (same scheme as backupJobKeys in cloud-server.js —
+// keep the two in sync). 'file:<templateFile>' is stable across
+// restarts; 'id:<id>' is stable for every job the current code
+// creates and for run-only jobs. The client stores both keys per
+// job when an Admin restricts a user, and the server matches on
+// ANY of them, so a restriction survives a restart and a
+// legacy-job edit. Filenames and ids — never secrets.
+function backupClientJobKeys(j) {
+  const keys = [];
+  if (j && typeof j.templateFile === 'string' && j.templateFile) keys.push('file:' + j.templateFile);
+  if (j && j.id) keys.push('id:' + String(j.id));
+  return keys;
+}
+
 function backupClientPublicJobs() {
   return (jobHistory || []).map((j) => backupClientStripPasswords({
     id: j.id || null,
+    // Phase 3: the stable job keys (see backupClientJobKeys) —
+    // the Admin's per-job restriction is keyed on these, and the
+    // client needs them to offer the restriction checklist. A
+    // template filename like <fileId>.json carries no secret.
+    templateFile: j.templateFile || null,
+    jobKeys: backupClientJobKeys(j),
     name: j.name || 'Unnamed Job',
     source: j.source || null,
     destination: j.destination || null,
@@ -500,6 +521,10 @@ function backupClientPublicHistory() {
       runs.push(backupClientStripPasswords({
         id: r.id || null,
         jobId: j.id || r.jobId || null,
+        // Phase 3: the parent job's stable keys, so the server can
+        // filter history for a restricted user without a second
+        // lookup (the dispatcher still re-resolves them itself).
+        jobKeys: backupClientJobKeys(j),
         jobName: j.name || 'Unnamed Job',
         type: r.type || 'full',
         status: r.status || null,
@@ -525,9 +550,17 @@ function backupClientPublicRunning() {
   // Phase 2: each running backup carries its live progress (see
   // recordRunProgress), and server-side restores in flight ride
   // along as kind 'restore' so the client sees them the same way.
+  const jobKeysFor = (jobId) => {
+    if (!jobId) return [];
+    const j = (jobHistory || []).find((x) => x.id === jobId);
+    return j ? backupClientJobKeys(j) : ['id:' + String(jobId)];
+  };
   const runs = Array.from(activeJobs.values()).map((a) => backupClientStripPasswords({
     kind: 'backup',
     jobId: a.jobId || null,
+    // Phase 3: stable keys, so the server can filter the running
+    // list for a restricted user.
+    jobKeys: jobKeysFor(a.jobId),
     name: a.name || 'Unnamed Job',
     status: a.status || 'running',
     progress: a.progress || null,
@@ -537,6 +570,7 @@ function backupClientPublicRunning() {
       kind: 'restore',
       restoreId: r.id,
       jobId: r.jobId || null,
+      jobKeys: jobKeysFor(r.jobId),
       name: r.name || 'Unnamed Job',
       status: r.status || 'running',
       progress: r.progress || null,
@@ -560,6 +594,9 @@ function backupClientGetJob(id) {
   if (!tpl) return null;
   tpl.rev = (typeof job.rev === 'number' ? job.rev : 0);
   tpl.updatedAt = job.updatedAt || null;
+  // Phase 3: stable keys on the full view too (the edit form and
+  // the server's restriction check both read them off the job).
+  tpl.jobKeys = backupClientJobKeys(tpl);
   return tpl;
 }
 
@@ -4604,17 +4641,23 @@ ipcMain.handle('cloud-client-list', async (event, serverId, relPath) => {
 // write handler here and none in Phase 1: the client cannot create,
 // edit, delete, run or restore anything, and the server refuses
 // writes at the API level too (there are no write endpoints).
-ipcMain.handle('backup-client-fetch', async (event, serverId, section) => {
+ipcMain.handle('backup-client-fetch', async (event, serverId, section, arg) => {
   // Entry gate (Problem 5): no saved state before the master password.
   if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
   const conn = cloudSessions.get(serverId);
   if (!conn) return { success: false, error: 'Not connected to this server. Connect first.', code: 'auth' };
   const fetchers = {
     jobs: () => cloudClient.backupJobs(conn),
-    history: () => cloudClient.backupHistory(conn),
+    // Phase 3: history is capped server-side at 200 (the client
+    // only ever shows 200) — the uncapped payload was the slowest
+    // Backup Client fetch.
+    history: () => cloudClient.backupHistory(conn, 200),
     logs: () => cloudClient.backupLogs(conn),
     running: () => cloudClient.backupRunning(conn),
     drives: () => cloudClient.backupDrives(conn),
+    // Phase 3: notifications. `arg` is the last event id the
+    // client has seen ('' = seed: recent events, no toast).
+    notifications: () => cloudClient.backupNotifications(conn, arg || ''),
   };
   const fetch = fetchers[String(section || '')];
   if (!fetch) return { success: false, error: 'Unknown section: ' + String(section || '') };

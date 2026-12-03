@@ -575,6 +575,11 @@
           </select>
           <div class="hint">Changing this signs the user out at once — they sign in again with the new access.</div>
         </div>
+        <div class="field">
+          <label>Restrict to specific jobs <span class="optional">(leave all unticked to allow every job)</span></label>
+          <div id="cloudEditJobs"></div>
+          <div class="hint">Tick one or more jobs to limit this user to just those jobs — unticked jobs are hidden from them and refused by the server. Changing only this does not sign the user out; it applies at once.</div>
+        </div>
         <div style="display:flex; gap:8px; margin-top:10px;">
           <button class="btn btn-primary" type="button" id="cloudEditSaveBtn">Save changes</button>
           <button class="btn" type="button" id="cloudEditCancelBtn">Cancel</button>
@@ -775,6 +780,8 @@
       <h3 style="margin:0 0 4px;font-size:14px;">No Backup permission</h3>
       <p class="cloud-muted" style="margin:0;">This Cloud user has no Backup access. Ask the server admin to grant Backup access for this user (Cloud → Server → Edit user).</p>
     </div>
+    <!-- Backup Client (Phase 3): persistent notifications — failed backups and nearly-full server disks, newest first. A toast that scrolled away is never lost. -->
+    <div id="bcNotifWrap" class="card cloud-section" style="display:none;"></div>
     <div id="bcJobsWrap" class="card cloud-section" style="display:none;"></div>
     <div id="bcHistoryWrap" class="card cloud-section" style="display:none;"></div>
     <div id="bcLogsWrap" class="card cloud-section" style="display:none;"></div>

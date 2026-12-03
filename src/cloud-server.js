@@ -197,6 +197,55 @@ function canBackupView(user) {
   return BACKUP_VIEW_ROLES.indexOf(backupRoleOf(user)) >= 0;
 }
 
+// --- Backup Client (Phase 3): per-job restriction keys ---
+// A job's STABLE identity. The public job shape does not carry
+// templateFile in Phase 2, and `id` is UNSTABLE for legacy
+// templates (normalizeJobObject assigns a random id on every load
+// — racefix finding), so neither alone is a safe restriction key.
+// A job therefore carries every stable key it has, and a
+// restriction matches when ANY of them is allowed:
+//   'file:<templateFile>' — the template file on disk, e.g.
+//     'file:job-abc123.json'. Stable across restarts AND across
+//     edits (saveJobTemplate re-saves under the same file id).
+//     A legacy '<name>.json' template keeps this key across
+//     restarts too; its first edit re-saves it as '<id>.json'
+//     (file id = the job id), so the file key changes then —
+//     which is why the id key below is stored alongside it.
+//   'id:<id>' — the job id. Stable for every job the current code
+//     creates (the id is written into the template file and the
+//     history records), and for run-only jobs (their jobId is in
+//     history.json). Unstable ONLY for a legacy template that was
+//     never edited — exactly the case the file key covers.
+// Storing both keys per job (the Admin UI does) makes a
+// restriction survive a restart AND a legacy-job edit. Two jobs
+// never share a key (template files and ids are unique per job),
+// so "match any" cannot leak a different job.
+// A job key is a filename or an id — never a secret.
+function backupJobKeys(job) {
+  const keys = [];
+  if (job && typeof job.templateFile === 'string' && job.templateFile) keys.push('file:' + job.templateFile);
+  if (job && (typeof job.id === 'string' || typeof job.id === 'number') && String(job.id)) keys.push('id:' + String(job.id));
+  return keys;
+}
+
+// Normalize a stored backupJobs value: an array of key strings,
+// trimmed, de-duplicated, empties dropped. Anything else is not a
+// usable list — callers treat non-arrays as "leave it alone"
+// (editUser) or "no restriction" (reads). An empty array means
+// unrestricted, exactly like a missing field.
+function normalizeBackupJobs(value) {
+  if (!Array.isArray(value)) return null;
+  const seen = new Set();
+  const out = [];
+  for (const v of value) {
+    const s = String(v == null ? '' : v).trim();
+    if (!s || seen.has(s)) continue;
+    seen.add(s);
+    out.push(s);
+  }
+  return out;
+}
+
 // Defense in depth: no password value ever leaves the server in a
 // /api/backup/* response. The provider (main.js) already strips
 // them; this strips again — recursively, any key whose name
@@ -502,6 +551,31 @@ class CloudServer {
     this.backup = (opts && opts.backup) || null;
     this.backupAuditFile = (opts && opts.backupAuditFile) || null;
     this._backupAuditMemory = []; // used when no audit file is configured
+    // Backup Client (Phase 3): in-memory notification state. Events
+    // are detected lazily, on each /api/backup/notifications fetch
+    // — no hooks into the backup engine. `boot` makes event ids
+    // unique across server restarts, so a client whose cursor
+    // predates a restart re-seeds instead of missing everything
+    // after it. `runSeeded` / `driveStatus` are the watermarks:
+    // failed runs already in history when the server starts are
+    // the baseline (never re-announced), while a drive ALREADY
+    // nearly full on first sight IS announced once — its state is
+    // current, not history. `backupNotifDriveIntervalMs` is the
+    // drive-evaluation throttle (default 60s — listServerDrives
+    // spawns PowerShell on Windows and must never run per poll per
+    // client); a test may pass a shorter interval.
+    this._backupNotif = {
+      boot: crypto.randomBytes(8).toString('hex'),
+      seq: 0,
+      events: [], // last ~100, oldest dropped
+      runSeeded: false,
+      runMaxTs: null,
+      runIdsAtMax: new Set(),
+      driveStatus: {}, // drive name -> last seen status
+      driveEvalAt: 0,
+      driveCache: null,
+    };
+    this.backupNotifDriveIntervalMs = (opts && Number(opts.backupNotifDriveIntervalMs) > 0) ? Number(opts.backupNotifDriveIntervalMs) : 60000;
     this.bindAddress = null; // the address start() actually bound on
     this.httpsServer = null;
     this.port = 0;
@@ -581,6 +655,156 @@ class CloudServer {
     const entries = this._readBackupAuditFile();
     const n = Number(limit) > 0 ? Math.min(Number(limit), MAX_AUDIT_ENTRIES) : 500;
     return entries.slice(-n).reverse();
+  }
+
+  // --- Backup Client (Phase 3): per-job restriction, read live ---
+  // The allowed job keys for this session, read from the user
+  // record on EVERY request — never from the login-time session
+  // snapshot, so an admin's restriction applies at once, with no
+  // re-login. Null = unrestricted (no backupJobs field, or an
+  // empty one): the user sees and manages all jobs, exactly as
+  // in Phase 2. A Set = restricted to exactly those keys.
+  _backupAllowedKeys(session) {
+    if (!session || !session.user) return null;
+    const u = (this._serverCfg().users || []).find((x) => x.name === session.user);
+    if (!u) return null;
+    const jobs = normalizeBackupJobs(u.backupJobs);
+    if (!jobs || !jobs.length) return null;
+    return new Set(jobs);
+  }
+  // Is this job (or run, or event) visible to a restricted user?
+  // Unrestricted (allowed === null) sees everything. A job is
+  // allowed when ANY of its stable keys is in the set (see
+  // backupJobKeys: a job carries its file key and its id key).
+  // `jobOrKeys` is a job object, a keys array, or null (a run
+  // whose job is gone: only its id key can still match).
+  _backupJobAllowed(allowed, jobOrKeys) {
+    if (allowed === null) return true;
+    const keys = Array.isArray(jobOrKeys) ? jobOrKeys : backupJobKeys(jobOrKeys);
+    return keys.some((k) => allowed.has(k));
+  }
+
+  // --- Backup Client (Phase 3): notifications ---
+  // Detected lazily, on each /api/backup/notifications fetch — no
+  // hooks into the backup engine. Two sources:
+  //   * Failed backups: the provider's listHistory() against the
+  //     watermark (newest run timestamp seen + the ids at that
+  //     timestamp). A run is new when its timestamp is newer than
+  //     the watermark, or shares it with an unseen id. The list
+  //     is newest-first, so the scan stops at the first run older
+  //     than the watermark — a 3000-run history costs one short
+  //     scan, not a full walk. Only status 'failed' notifies (a
+  //     cancelled run was stopped on purpose).
+  //   * Nearly-full disks: listServerDrives() against the
+  //     remembered status per drive. A transition INTO warning or
+  //     critical notifies — including the first sight of a drive
+  //     that is already nearly full (its state is current, not
+  //     history). Recovery to ok/unknown is remembered silently,
+  //     so a later re-fill notifies again. Drive evaluation is
+  //     throttled (backupNotifDriveIntervalMs, default 60s) and
+  //     cached — listServerDrives spawns PowerShell on Windows
+  //     and must never run on every poll from every client.
+  // The first history check only seeds the watermark (runs that
+  // failed before the server started are history, not news — the
+  // History tab already shows them). Events live in a bounded
+  // in-memory ring (last 100); a server restart clears it, and
+  // the boot id in every event id tells clients to re-seed.
+  // Event payloads go through stripPasswordKeys like every other
+  // Backup payload: job names, drive names, free/total bytes and
+  // error text only — never a password value.
+  _backupNotifPush(event) {
+    const st = this._backupNotif;
+    const clean = stripPasswordKeys(event);
+    clean.id = 'evt-' + st.boot + '-' + (++st.seq);
+    clean.seq = st.seq;
+    clean.ts = clean.ts || new Date().toISOString();
+    st.events.push(clean);
+    while (st.events.length > 100) st.events.shift();
+    return clean;
+  }
+  async _backupNotifCollect() {
+    const st = this._backupNotif;
+    try {
+      if (this.backup && typeof this.backup.listHistory === 'function') {
+        const runs = this.backup.listHistory() || [];
+        if (!st.runSeeded) {
+          // Baseline: remember what is already there, announce nothing.
+          let maxTs = null;
+          const ids = new Set();
+          for (const r of runs) {
+            const ts = String((r && r.timestamp) || '');
+            if (!ts) continue;
+            if (maxTs === null || ts > maxTs) { maxTs = ts; ids.clear(); ids.add(String(r.id || '')); }
+            else if (ts === maxTs) ids.add(String(r.id || ''));
+          }
+          st.runMaxTs = maxTs;
+          st.runIdsAtMax = ids;
+          st.runSeeded = true;
+        } else {
+          // Newest-first: stop at the first run older than the mark.
+          let newMaxTs = st.runMaxTs;
+          // Union with the ids already seen at the max timestamp —
+          // replacing the set with only the new ids would make the
+          // old ones at the same timestamp look new again on the
+          // next fetch and re-notify them.
+          let newIds = new Set(st.runIdsAtMax);
+          const jobKeysById = new Map();
+          if (typeof this.backup.listJobs === 'function') {
+            try {
+              for (const j of (this.backup.listJobs() || [])) {
+                if (j && j.id) jobKeysById.set(String(j.id), backupJobKeys(j));
+              }
+            } catch (e) { /* history still works without the map */ }
+          }
+          for (const r of runs) {
+            const ts = String((r && r.timestamp) || '');
+            if (!ts) continue;
+            if (st.runMaxTs !== null && ts < st.runMaxTs) break;
+            const isNew = st.runMaxTs === null || ts > st.runMaxTs || !st.runIdsAtMax.has(String(r.id || ''));
+            if (isNew) {
+              if (ts > (newMaxTs || '')) { newMaxTs = ts; newIds = new Set([String(r.id || '')]); }
+              else newIds.add(String(r.id || ''));
+              if (String(r.status || '').toLowerCase() === 'failed') {
+                const keys = jobKeysById.get(String(r.jobId || '')) || (r.jobId ? ['id:' + String(r.jobId)] : []);
+                this._backupNotifPush({
+                  type: 'backup-failed',
+                  jobName: r.jobName || r.name || 'Unnamed Job',
+                  jobKeys: keys,
+                  error: r.error || null,
+                  ts: ts,
+                });
+              }
+            }
+          }
+          st.runMaxTs = newMaxTs;
+          st.runIdsAtMax = newIds;
+        }
+      }
+    } catch (e) { /* a broken provider must never fail the endpoint */ }
+    try {
+      const now = Date.now();
+      if (!st.driveCache || (now - st.driveEvalAt) >= this.backupNotifDriveIntervalMs) {
+        let drives = [];
+        try { drives = await backupDrives.listServerDrives(); } catch (e) { drives = []; }
+        st.driveCache = Array.isArray(drives) ? drives : [];
+        st.driveEvalAt = now;
+      }
+      for (const d of st.driveCache) {
+        const name = String((d && (d.name || d.id)) || '');
+        if (!name) continue;
+        const status = String((d && d.status) || 'unknown');
+        const prev = st.driveStatus[name];
+        st.driveStatus[name] = status;
+        if ((status === 'warning' || status === 'critical') && prev !== status) {
+          this._backupNotifPush({
+            type: status === 'critical' ? 'disk-critical' : 'disk-warning',
+            drive: name,
+            free: (d && typeof d.free === 'number') ? d.free : null,
+            total: (d && typeof d.total === 'number') ? d.total : null,
+          });
+        }
+      }
+    } catch (e) { /* a broken drive listing must never fail the endpoint */ }
   }
 
   // --- Backup Client (Phase 2): is this absolute server path one
@@ -738,11 +962,15 @@ class CloudServer {
       return {
         name: u.name, root: roots[0] || u.root, roots, canWrite: !!u.canWrite,
         backupRole: backupRoleOf(u),
+        // Phase 3: per-job restriction — the stable job keys this
+        // user may see and manage. A list of filenames/ids, not a
+        // secret. Absent/empty = unrestricted (sees all jobs).
+        backupJobs: normalizeBackupJobs(u.backupJobs) || [],
       };
     });
   }
 
-  addUser(name, password, root, canWrite, backupRole) {
+  addUser(name, password, root, canWrite, backupRole, backupJobs) {
     const clean = String(name || '').trim();
     if (!clean) throw new Error('User name is required.');
     if (typeof password !== 'string' || password.length < 12) {
@@ -759,9 +987,15 @@ class CloudServer {
     // Backup role: 'none' unless the admin grants one — pre-existing
     // users carry no field at all and read as 'none' (backupRoleOf).
     const role = backupRoleOf({ backupRole: backupRole });
-    users.push({ name: clean, passHash: hash, salt, root: normRoot, roots: [normRoot], canWrite: !!canWrite, backupRole: role });
+    // Phase 3: per-job restriction (optional — the Add form does not
+    // offer it, but the field is accepted so a future caller can).
+    // An empty list is stored as "no field" — absent = unrestricted.
+    const jobs = normalizeBackupJobs(backupJobs);
+    const rec = { name: clean, passHash: hash, salt, root: normRoot, roots: [normRoot], canWrite: !!canWrite, backupRole: role };
+    if (jobs && jobs.length) rec.backupJobs = jobs;
+    users.push(rec);
     this.onConfigChange();
-    return { name: clean, root: normRoot, roots: [normRoot], canWrite: !!canWrite, backupRole: role };
+    return { name: clean, root: normRoot, roots: [normRoot], canWrite: !!canWrite, backupRole: role, backupJobs: jobs || [] };
   }
 
   // Edit a user: rename, rotate the password, replace the roots
@@ -779,6 +1013,13 @@ class CloudServer {
     if (!clean) throw new Error('User name is required.');
     if (clean !== name && users.some((x) => x.name === clean)) throw new Error('A user with this name already exists.');
     let roots = this._userRoots(u);
+    // Phase 3: snapshot values for the session-revocation decision
+    // below — a backupJobs-only edit must NOT drop sessions (the
+    // restriction is read live on every request, so it takes effect
+    // at once without a re-login).
+    const oldRoots = roots.slice();
+    const oldCanWrite = !!u.canWrite;
+    const oldRole = backupRoleOf(u);
     if (updates && updates.roots !== undefined) {
       if (!Array.isArray(updates.roots) || !updates.roots.length) throw new Error('At least one folder is required.');
       const seen = new Set();
@@ -814,10 +1055,33 @@ class CloudServer {
       if (BACKUP_ROLES.indexOf(role) < 0) throw new Error('Unknown Backup role: ' + updates.backupRole);
       u.backupRole = role;
     }
-    this._revokeSessionsFor(name);
-    if (renamed) this._revokeSessionsFor(clean);
+    // Phase 3: per-job restriction. Missing = leave it unchanged;
+    // null or [] = clear it (unrestricted — the user sees all
+    // jobs); a list = the only jobs the user may see and manage.
+    // A non-list value is a caller bug, refused, never stored.
+    if (updates && updates.backupJobs !== undefined) {
+      if (updates.backupJobs === null) delete u.backupJobs;
+      else {
+        const jobs = normalizeBackupJobs(updates.backupJobs);
+        if (jobs === null) throw new Error('Backup job restriction must be a list of jobs.');
+        if (jobs.length) u.backupJobs = jobs;
+        else delete u.backupJobs;
+      }
+    }
+    // Sessions are dropped only when a field the login-time
+    // snapshot carries changed (name, password, roots, canWrite,
+    // backupRole) — the snapshot must never outlive such an edit.
+    // A backupJobs-only edit changes no snapshot field, so the
+    // user's session survives it, and the restriction — read live
+    // from the user record on every request — applies at once,
+    // with no re-login.
+    const rootsChanged = roots.length !== oldRoots.length || roots.some((r, i) => r !== oldRoots[i]);
+    if (renamed || passwordChanged || rootsChanged || u.canWrite !== oldCanWrite || backupRoleOf(u) !== oldRole) {
+      this._revokeSessionsFor(name);
+      if (renamed) this._revokeSessionsFor(clean);
+    }
     this.onConfigChange();
-    return { name: clean, root: roots[0], roots: roots.slice(), canWrite: !!u.canWrite, backupRole: backupRoleOf(u), renamed, passwordChanged };
+    return { name: clean, root: roots[0], roots: roots.slice(), canWrite: !!u.canWrite, backupRole: backupRoleOf(u), backupJobs: normalizeBackupJobs(u.backupJobs) || [], renamed, passwordChanged };
   }
 
   removeUser(name) {
@@ -1296,6 +1560,57 @@ class CloudServer {
         }
         return true;
       };
+      // Phase 3: per-job restriction, read live from the user
+      // record (see _backupAllowedKeys) — null = unrestricted,
+      // the user sees and manages all jobs exactly as in Phase 2.
+      const allowedKeys = this._backupAllowedKeys(session);
+      // Refuse one job for a restricted user (403 + audit, like
+      // needRole). Returns true when the request must stop. The
+      // job object carries the stable keys (backupJobKeys); a
+      // missing job (null) is NOT refused here — the endpoint's
+      // own "Job not found" answer covers it.
+      const jobForbidden = (job, what) => {
+        if (!job || this._backupJobAllowed(allowedKeys, job)) return false;
+        this._audit(ip, session.user, 'backup denied', pathname + ' — job is not one of this user\'s allowed jobs');
+        auditCmd('denied: ' + what, (job && job.id) || null, (job && job.name) || null, 'refused', pathname + ' (job not allowed for this user)');
+        this._sendJson(res, 403, { error: 'This job is not one of the jobs this user is allowed to manage.' });
+        return true;
+      };
+      // Phase 3: job-id/name -> stable keys, for filtering history
+      // and running lists (their records carry an id or a name,
+      // not the job object). Built lazily, once per request, from
+      // the provider's own job list. A name maps only when it is
+      // unique — two same-name jobs must never leak through a
+      // shared name. A record whose job is gone keeps only its id
+      // key, so it stays hidden from a restricted user unless that
+      // id key was explicitly allowed.
+      let _jobKeyMaps = null;
+      const jobKeyMaps = () => {
+        if (_jobKeyMaps) return _jobKeyMaps;
+        const byId = new Map();
+        const byName = new Map();
+        const nameCount = new Map();
+        try {
+          const jobs = (this.backup && typeof this.backup.listJobs === 'function') ? (this.backup.listJobs() || []) : [];
+          for (const j of jobs) {
+            if (j && j.id) byId.set(String(j.id), backupJobKeys(j));
+            if (j && j.name) nameCount.set(String(j.name), (nameCount.get(String(j.name)) || 0) + 1);
+          }
+          for (const j of jobs) {
+            if (j && j.name && nameCount.get(String(j.name)) === 1) byName.set(String(j.name), backupJobKeys(j));
+          }
+        } catch (e) { /* empty maps: restricted lists show nothing new */ }
+        _jobKeyMaps = { byId, byName };
+        return _jobKeyMaps;
+      };
+      const runKeys = (r) => {
+        const maps = jobKeyMaps();
+        if (r && r.jobId && maps.byId.has(String(r.jobId))) return maps.byId.get(String(r.jobId));
+        if (r && r.jobName && maps.byName.has(String(r.jobName))) return maps.byName.get(String(r.jobName));
+        if (r && r.jobId) return ['id:' + String(r.jobId)];
+        if (r && r.jobName) return [];
+        return [];
+      };
       const readBody = async () => {
         try { const b = await this._readJsonBody(req); return (b && typeof b === 'object' && !Array.isArray(b)) ? b : {}; }
         catch (e) { this._sendJson(res, 400, { error: e.message }); return null; }
@@ -1408,13 +1723,25 @@ class CloudServer {
           if (!needProvider('getJob')) return;
           const job = await this.backup.getJob(parts[1]);
           if (!job) { this._sendJson(res, 404, { error: 'Job not found.' }); return; }
-          this._sendJson(res, 200, { job: stripPasswordKeys(job) });
+          if (jobForbidden(job, 'view backup jobs')) return;
+          // Phase 3: the stable keys ride on the job (see
+          // backupJobKeys) — attached here, not left to the
+          // provider, so every provider answers the same shape.
+          this._sendJson(res, 200, { job: stripPasswordKeys(Object.assign({}, job, { jobKeys: backupJobKeys(job) })) });
           return;
         }
 
         // --- POST: create a job ---
         if (req.method === 'POST' && parts[0] === 'jobs' && parts.length === 1) {
           if (!needRole(BACKUP_WRITE_ROLES, 'create backup jobs')) return;
+          // Phase 3: a restricted user may NOT create — a new job
+          // would be outside their allowed set by definition.
+          if (allowedKeys !== null) {
+            this._audit(ip, session.user, 'backup denied', pathname + ' — restricted users may not create jobs');
+            auditCmd('denied: create backup jobs', null, null, 'refused', pathname + ' (restricted user)');
+            this._sendJson(res, 403, { error: 'This user is restricted to specific jobs and cannot create new ones.' });
+            return;
+          }
           const body = await readBody();
           if (body === null) return;
           const v = validateBackupJobConfig(body, false);
@@ -1442,6 +1769,11 @@ class CloudServer {
         // --- PUT: edit a job (revision-checked) ---
         if (req.method === 'PUT' && parts[0] === 'jobs' && parts.length === 2) {
           if (!needRole(BACKUP_WRITE_ROLES, 'edit backup jobs')) return;
+          // Phase 3: the restriction is checked against the CURRENT
+          // job, before any validation — a forbidden job is refused
+          // even with a perfectly valid body.
+          const curJob = (typeof this.backup.getJob === 'function') ? await this.backup.getJob(parts[1]) : null;
+          if (jobForbidden(curJob, 'edit backup jobs')) return;
           const body = await readBody();
           if (body === null) return;
           if (body.rev === undefined || body.rev === null || !Number.isInteger(Number(body.rev))) {
@@ -1479,6 +1811,7 @@ class CloudServer {
           if (!needRole(BACKUP_WRITE_ROLES, 'delete backup jobs')) return;
           if (!needProvider('deleteJob')) return;
           const cur = (typeof this.backup.getJob === 'function') ? await this.backup.getJob(parts[1]) : null;
+          if (jobForbidden(cur, 'delete backup jobs')) return;
           const r = await this.backup.deleteJob(parts[1]);
           if (r && r.error) {
             auditCmd('delete job', parts[1], cur && cur.name, 'failed', r.error);
@@ -1507,6 +1840,7 @@ class CloudServer {
           const method = verb === 'run' ? 'runJob' : verb === 'stop' ? 'stopJob' : 'restoreJob';
           if (!needProvider(method)) return;
           const cur = (typeof this.backup.getJob === 'function') ? await this.backup.getJob(parts[1]) : null;
+          if (jobForbidden(cur, verb + ' backup jobs')) return;
           const r = verb === 'restore'
             ? await this.backup.restoreJob(parts[1], String(body.destination).trim())
             : await this.backup[method](parts[1]);
@@ -1522,6 +1856,42 @@ class CloudServer {
           auditCmd(verb + ' job', parts[1], cur && cur.name, 'ok', verb === 'restore' ? String(body.destination) : null);
           this._audit(ip, session.user, 'backup ' + verb + ' job', (cur && cur.name) || parts[1]);
           this._sendJson(res, 200, stripPasswordKeys(r));
+          return;
+        }
+
+        // --- GET: notifications (Phase 3) ---
+        // ?since=<last event id seen>. No since — or a since from a
+        // previous server boot (the boot id in the event id no
+        // longer matches) — seeds: the last 20 allowed events come
+        // back with seed:true and the client shows them WITHOUT
+        // toasting. Otherwise only newer events come back
+        // (seed:false) and the client toasts each one. Restricted
+        // users only ever see their own jobs' failures; disk
+        // events go to every viewer (drives are visible to all
+        // view roles already). Reads are not audited (Phase 2
+        // decision); refusals go through needRole like the rest.
+        if (req.method === 'GET' && parts[0] === 'notifications' && parts.length === 1) {
+          if (!needRole(BACKUP_VIEW_ROLES, 'view backup notifications')) return;
+          await this._backupNotifCollect();
+          const st = this._backupNotif;
+          const since = u.searchParams.get('since') || '';
+          let sinceSeq = 0;
+          let seed = true;
+          if (since) {
+            const m = /^evt-([0-9a-f]+)-(\d+)$/.exec(since);
+            if (m && m[1] === st.boot) { sinceSeq = parseInt(m[2], 10) || 0; seed = false; }
+          }
+          const visible = st.events.filter((e) => !e.jobKeys || !e.jobKeys.length || this._backupJobAllowed(allowedKeys, e.jobKeys));
+          const events = seed ? visible.slice(-20) : visible.filter((e) => (e.seq || 0) > sinceSeq);
+          // The cursor must anchor even when there is nothing to
+          // show yet: a null latestId would make the client seed
+          // on every poll, and a failure after that would arrive
+          // with seed:true and never toast. The synthetic id is
+          // the current sequence position ("caught up through
+          // here") and parses like a real event id on the next
+          // fetch.
+          const latest = visible.length ? visible[visible.length - 1].id : ('evt-' + st.boot + '-' + st.seq);
+          this._sendJson(res, 200, { events: stripPasswordKeys(events), latestId: latest, seed: seed });
           return;
         }
 
@@ -1545,10 +1915,48 @@ class CloudServer {
             this._sendJson(res, 503, { error: 'Backup service is not available on this server.' });
             return;
           }
-          if (section === 'jobs') { this._sendJson(res, 200, { jobs: stripPasswordKeys(this.backup.listJobs()) }); return; }
-          if (section === 'history') { this._sendJson(res, 200, { runs: stripPasswordKeys(this.backup.listHistory()) }); return; }
+          // Phase 3: a restricted user sees only their own jobs
+          // (and the runs / live entries of those jobs). The list
+          // just omits the rest — a direct fetch of one forbidden
+          // job is refused with 403 above, never silently empty.
+          // `restricted` tells the client to hide Create (a
+          // restricted user may not create jobs).
+          if (section === 'jobs') {
+            const all = this.backup.listJobs() || [];
+            const jobs = allowedKeys === null ? all : all.filter((j) => this._backupJobAllowed(allowedKeys, j));
+            // Phase 3: the stable keys ride on each job (attached
+            // here, not left to the provider — see the single-job
+            // endpoint above).
+            const withKeys = jobs.map((j) => Object.assign({}, j, { jobKeys: backupJobKeys(j) }));
+            this._sendJson(res, 200, { jobs: stripPasswordKeys(withKeys), restricted: allowedKeys !== null });
+            return;
+          }
+          // Phase 3: history is capped server-side (?limit=, default
+          // 200 — the client only ever shows 200). The uncapped
+          // payload was the slowest Backup Client fetch: 3000 runs
+          // cost ~20 ms and 1.1 MB per poll-adjacent fetch. `total`
+          // is the full count AFTER the restriction filter, so the
+          // client can still say "newest 200 of N".
+          if (section === 'history') {
+            const all = this.backup.listHistory() || [];
+            const runs = allowedKeys === null ? all : all.filter((r) => this._backupJobAllowed(allowedKeys, runKeys(r)));
+            const rawLimit = u.searchParams.get('limit');
+            let limit = 200;
+            if (rawLimit !== null) {
+              if (String(rawLimit).toLowerCase() === 'all') limit = 0;
+              else { const n = parseInt(rawLimit, 10); if (Number.isFinite(n) && n > 0) limit = Math.min(n, 1000); }
+            }
+            const capped = limit > 0 ? runs.slice(0, limit) : runs;
+            this._sendJson(res, 200, { runs: stripPasswordKeys(capped), total: runs.length });
+            return;
+          }
           if (section === 'logs') { this._sendJson(res, 200, { lines: this.backup.getLogs() }); return; }
-          if (section === 'running') { this._sendJson(res, 200, { running: stripPasswordKeys(this.backup.listRunning()) }); return; }
+          if (section === 'running') {
+            const all = this.backup.listRunning() || [];
+            const running = allowedKeys === null ? all : all.filter((r) => this._backupJobAllowed(allowedKeys, runKeys(r)));
+            this._sendJson(res, 200, { running: stripPasswordKeys(running) });
+            return;
+          }
         }
       } catch (e) {
         this._sendJson(res, 500, { error: 'Could not complete the backup request.' });

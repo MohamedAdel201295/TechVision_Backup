@@ -1794,6 +1794,15 @@
     row.appendChild(input); row.appendChild(browse); row.appendChild(remove);
     return row;
   }
+  // Phase 3: a LOCAL job's stable keys (same scheme as the
+  // server's backupJobKeys — file key + id key). The Admin's
+  // per-job restriction checklist in the Edit user form uses them.
+  function bcLocalJobKeys(job) {
+    var keys = [];
+    if (job && typeof job.templateFile === 'string' && job.templateFile) keys.push('file:' + job.templateFile);
+    if (job && job.id) keys.push('id:' + String(job.id));
+    return keys;
+  }
   function openCloudUserEdit(u) {
     cloudEditingUser = u.name;
     var t = $('cloudEditTitle'); if (t) t.textContent = u.name;
@@ -1801,6 +1810,66 @@
     var p = $('cloudEditPass'); if (p) p.value = '';
     var w = $('cloudEditCanWrite'); if (w) w.checked = !!u.canWrite;
     var br = $('cloudEditBackupRole'); if (br) br.value = u.backupRole || 'none';
+    // Phase 3: per-job restriction checklist. The form runs on the
+    // server machine, so the server's own jobs are the local jobs
+    // (api.getJobHistory). Each job contributes BOTH stable keys
+    // (file + id); a ticked job stores both, so the restriction
+    // survives a restart and a legacy-job edit. Unticked = not
+    // stored; none ticked at all = unrestricted (all jobs).
+    cloudEditJobsLoaded = false;
+    var jb = $('cloudEditJobs');
+    if (jb) {
+      jb.innerHTML = '';
+      var loading = document.createElement('span');
+      loading.className = 'cloud-muted';
+      loading.textContent = 'Loading jobs…';
+      jb.appendChild(loading);
+      var editingName = u.name;
+      var allowed = Array.isArray(u.backupJobs) ? u.backupJobs : [];
+      if (api && typeof api.getJobHistory === 'function') {
+        api.getJobHistory().then(function (data) {
+          if (cloudEditingUser !== editingName) return; // form moved on
+          var arr = Array.isArray(data) ? data : [];
+          jb.innerHTML = '';
+          if (!arr.length) {
+            var none = document.createElement('span');
+            none.className = 'cloud-muted';
+            none.textContent = 'No jobs on this server yet — save the user first, then restrict after jobs exist.';
+            jb.appendChild(none);
+            cloudEditJobsLoaded = true;
+            return;
+          }
+          arr.forEach(function (job) {
+            var keys = bcLocalJobKeys(job);
+            var label = document.createElement('label');
+            label.style.cssText = 'display:flex; gap:8px; align-items:center; margin-bottom:4px; font-size:13px;';
+            var cb = document.createElement('input');
+            cb.type = 'checkbox';
+            cb.setAttribute('data-keys', JSON.stringify(keys));
+            cb.checked = keys.some(function (k) { return allowed.indexOf(k) >= 0; });
+            label.appendChild(cb);
+            var nm = document.createElement('span');
+            nm.textContent = (job.name || 'Unnamed Job') + (job.source ? ' — ' + job.source : '');
+            label.appendChild(nm);
+            jb.appendChild(label);
+          });
+          cloudEditJobsLoaded = true;
+        }).catch(function () {
+          if (cloudEditingUser !== editingName) return;
+          jb.innerHTML = '';
+          var err = document.createElement('span');
+          err.className = 'cloud-muted';
+          err.textContent = 'Could not load the server jobs — the restriction is left unchanged.';
+          jb.appendChild(err);
+        });
+      } else {
+        jb.innerHTML = '';
+        var na = document.createElement('span');
+        na.className = 'cloud-muted';
+        na.textContent = 'Job list unavailable — the restriction is left unchanged.';
+        jb.appendChild(na);
+      }
+    }
     var box = $('cloudEditRoots');
     if (box) {
       box.innerHTML = '';
@@ -1941,6 +2010,23 @@
   var bcConfirmResolve = null;
   var bcDiskOp = null;       // { op, volume, diskNumber } while the disk modal is open
   var bcDisksData = null;    // last GET /api/backup/disks payload
+  // Phase 3: notifications. bcNotifCursor is the last event id the
+  // server sent ('' = not seeded yet); bcNotifSeen dedupes by id so
+  // an event is never toasted twice; bcNotifs is the persistent
+  // list (newest first, capped at 50) shown in the Backup Client
+  // tab, so a missed toast is never lost.
+  var bcNotifCursor = '';
+  var bcNotifSeen = {};
+  var bcNotifs = [];
+  // Phase 3: render fingerprints — what the Jobs / Running tables
+  // last painted. The 5s poll skips the (expensive) table rebuild
+  // when nothing visible changed; a tab switch or Refresh always
+  // repaints.
+  var bcLastJobsFp = null;
+  var bcLastRunningFp = null;
+  // Phase 3: whether the Admin job checklist in the Edit user form
+  // has loaded — only then does a save send backupJobs.
+  var cloudEditJobsLoaded = false;
 
   function bcCanWrite() {
     return !!bcConn && (bcConn.backupRole === 'operator' || bcConn.backupRole === 'admin');
@@ -2278,9 +2364,13 @@
     }
     bcStopPoll();
     bcConn = null; bcData = {}; bcPlatform = null; bcPendingProbe = null; bcEdit = null; bcDisksData = null;
-    ['bcJobsWrap', 'bcHistoryWrap', 'bcLogsWrap', 'bcRunningWrap', 'bcDrivesWrap', 'bcAuditWrap'].forEach(function (w) {
+    // Phase 3: a disconnect drops the notification cursor and the
+    // fingerprints, so the next connect re-seeds from scratch.
+    bcNotifCursor = ''; bcNotifSeen = {}; bcNotifs = []; bcLastJobsFp = null; bcLastRunningFp = null;
+    ['bcJobsWrap', 'bcHistoryWrap', 'bcLogsWrap', 'bcRunningWrap', 'bcDrivesWrap', 'bcAuditWrap', 'bcNotifWrap'].forEach(function (w) {
       var el = $(w); if (el) el.style.display = 'none';
     });
+    renderBcNotifs();
     bcCloseJobForm(); bcCloseExplorer(); bcCloseRestore(); bcCloseConfirm(); bcCloseDiskModal();
     var btn = $('bcConnectBtn'); if (btn) btn.textContent = 'Connect';
     renderBcConnectForm();
@@ -2302,13 +2392,141 @@
     if (!bcConn || bcPollBusy || !api || typeof api.backupClientFetch !== 'function') return;
     bcPollBusy = true;
     try {
-      var run = await api.backupClientFetch(bcConn.serverId, 'running');
+      // Phase 3: the three poll sections go out together, not one
+      // after another — a slow jobs fetch used to delay the running
+      // list by a full round-trip. Each fetch fails on its own: a
+      // dead notifications endpoint must not blank jobs/running.
+      var results = await Promise.all([
+        api.backupClientFetch(bcConn.serverId, 'running').catch(function (e) { return null; }),
+        api.backupClientFetch(bcConn.serverId, 'jobs').catch(function (e) { return null; }),
+        api.backupClientFetch(bcConn.serverId, 'notifications', bcNotifCursor).catch(function (e) { return null; }),
+      ]);
+      var run = results[0], jobs = results[1], notif = results[2];
       if (run && run.success) bcData.running = run.data;
-      var jobs = await api.backupClientFetch(bcConn.serverId, 'jobs');
       if (jobs && jobs.success) bcData.jobs = jobs.data;
-      if (bcSection === 'running' || bcSection === 'jobs') renderBcSection(bcSection);
+      if (notif && notif.success) bcHandleNotifications(notif.data);
+      // Phase 3: skip the table rebuild when nothing visible
+      // changed — with hundreds of jobs the full rebuild on every
+      // 5s tick was the slowest part of the tick (see the speed
+      // probe: ~113 ms per rebuild for 300 rows).
+      if (bcSection === 'running') {
+        if (bcRunningFingerprint(bcData.running) !== bcLastRunningFp) renderBcSection('running');
+      } else if (bcSection === 'jobs') {
+        if (bcJobsFingerprint(bcData.jobs) !== bcLastJobsFp) renderBcSection('jobs');
+      }
     } catch (e) {}
     bcPollBusy = false;
+  }
+
+  // Phase 3: cheap fingerprints of what the Jobs / Running tables
+  // actually show. Two polls with the same fingerprint paint the
+  // same table, so the rebuild is skipped. Everything the table
+  // shows must be in the fingerprint — a missing field would
+  // freeze a real change (the drive warnings under destinations
+  // are in the jobs fingerprint for exactly that reason).
+  function bcJobsFingerprint(data) {
+    if (!data || data.error) return 'error:' + ((data && data.error) || '');
+    var parts = ['restricted:' + (data.restricted === true ? '1' : '0'), 'write:' + (bcCanWrite() ? '1' : '0')];
+    var jobs = data.jobs || [];
+    for (var i = 0; i < jobs.length; i++) {
+      var j = jobs[i];
+      var sch = j.schedule || {};
+      parts.push([j.id, j.name, j.source, j.destination, sch.enabled, sch.frequency, sch.time, (sch.days || []).join(','), j.lastRun, j.status].join('|'));
+    }
+    var drives = (bcData.drives && bcData.drives.drives) || [];
+    for (var k = 0; k < drives.length; k++) parts.push('drive:' + drives[k].name + ':' + drives[k].status + ':' + drives[k].free);
+    return parts.join('\n');
+  }
+  function bcRunningFingerprint(data) {
+    if (!data || data.error) return 'error:' + ((data && data.error) || '');
+    var parts = ['write:' + (bcCanWrite() ? '1' : '0')];
+    var running = data.running || [];
+    for (var i = 0; i < running.length; i++) {
+      var r = running[i];
+      var p = r.progress || {};
+      parts.push([r.kind, r.jobId, r.name, r.status, p.pct, p.filesDone, p.filesTotal, p.bytesDone, p.bytesTotal, p.phase, p.currentFile, r.destination, r.files, r.error].join('|'));
+    }
+    return parts.join('\n');
+  }
+
+  // Phase 3: notifications. `data` is { events, latestId, seed }.
+  // A seeded fetch (connect, or a server restart) only fills the
+  // persistent list — old events must never spam toasts. A live
+  // fetch toasts every event the client has not seen yet (deduped
+  // by id, so a retry or an overlap never double-toasts), then
+  // prepends it to the persistent list.
+  function bcHandleNotifications(data) {
+    if (!data || !Array.isArray(data.events)) return;
+    var fresh = [];
+    data.events.forEach(function (e) {
+      if (!e || !e.id || bcNotifSeen[e.id]) return;
+      bcNotifSeen[e.id] = true;
+      bcNotifs.unshift(e);
+      if (!data.seed) fresh.push(e);
+    });
+    if (bcNotifs.length > 50) bcNotifs.length = 50;
+    if (data.latestId) bcNotifCursor = data.latestId;
+    fresh.forEach(function (e) {
+      var t = bcNotifText(e);
+      toast(t.title, t.message, (e.type === 'disk-critical' || e.type === 'backup-failed') ? 'error' : 'warning');
+    });
+    renderBcNotifs();
+  }
+  function bcNotifText(e) {
+    if (e.type === 'backup-failed') return { title: 'Backup failed', message: '"' + (e.jobName || 'Unnamed Job') + '" failed on the server.' + (e.error ? ' ' + e.error : '') };
+    if (e.type === 'disk-critical') return { title: 'Server disk nearly full', message: 'Drive ' + (e.drive || '?') + ' is nearly full — ' + formatBytes(e.free || 0) + ' free of ' + formatBytes(e.total || 0) + '. Backups to this drive may fail.' };
+    if (e.type === 'disk-warning') return { title: 'Server disk getting full', message: 'Drive ' + (e.drive || '?') + ' is getting full — ' + formatBytes(e.free || 0) + ' free of ' + formatBytes(e.total || 0) + '.' };
+    return { title: 'Backup notification', message: e.type || '' };
+  }
+  // The persistent notification list, above the tabs: the newest 10
+  // events, so a toast that scrolled away is never lost.
+  function renderBcNotifs() {
+    var wrap = $('bcNotifWrap');
+    if (!wrap) return;
+    if (!bcConn) { wrap.style.display = 'none'; wrap.innerHTML = ''; return; }
+    wrap.style.display = '';
+    wrap.innerHTML = '';
+    var head = document.createElement('div');
+    head.style.cssText = 'display:flex; align-items:center; gap:10px; margin-bottom:4px; flex-wrap:wrap;';
+    var title = document.createElement('h3');
+    title.style.cssText = 'margin:0; font-size:14px;';
+    title.textContent = 'Notifications (' + bcNotifs.length + ')';
+    head.appendChild(title);
+    var hint = document.createElement('span');
+    hint.className = 'bc-note'; hint.style.margin = '0';
+    hint.textContent = 'Failed backups and nearly-full server disks, newest first.';
+    head.appendChild(hint);
+    wrap.appendChild(head);
+    if (!bcNotifs.length) {
+      var none = document.createElement('p');
+      none.className = 'bc-note'; none.style.margin = '0';
+      none.textContent = 'No notifications yet — a failed backup or a nearly-full server disk will appear here.';
+      wrap.appendChild(none);
+      return;
+    }
+    var list = document.createElement('div');
+    list.style.cssText = 'max-height:180px; overflow:auto; display:flex; flex-direction:column; gap:6px;';
+    bcNotifs.slice(0, 10).forEach(function (e) {
+      var t = bcNotifText(e);
+      var item = document.createElement('div');
+      item.style.cssText = 'display:flex; gap:8px; align-items:baseline; font-size:13px;';
+      var when = document.createElement('span');
+      when.className = 'bc-note'; when.style.cssText = 'margin:0; white-space:nowrap;';
+      when.textContent = e.ts ? formatDate(e.ts) : '';
+      var msg = document.createElement('span');
+      var b = document.createElement('b'); b.textContent = t.title + ': ';
+      msg.appendChild(b);
+      msg.appendChild(document.createTextNode(t.message));
+      item.appendChild(when); item.appendChild(msg);
+      list.appendChild(item);
+    });
+    wrap.appendChild(list);
+    if (bcNotifs.length > 10) {
+      var more = document.createElement('p');
+      more.className = 'bc-note'; more.style.margin = '4px 0 0';
+      more.textContent = 'And ' + (bcNotifs.length - 10) + ' older notification' + ((bcNotifs.length - 10 === 1) ? '' : 's') + '.';
+      wrap.appendChild(more);
+    }
   }
 
   async function bcFetchAll() {
@@ -2343,6 +2561,15 @@
       var a = await bcCmd('audit', {});
       if (a && a.success) bcData.audit = a.data;
       else bcData.audit = { error: a ? bcCmdError(a) : 'Could not load the Audit Log.' };
+    }
+    // Phase 3: seed the notifications (recent events, no toasts)
+    // so the persistent list is populated at connect / Refresh.
+    // The 5s poll keeps it live from here.
+    if (api && typeof api.backupClientFetch === 'function') {
+      try {
+        var n = await api.backupClientFetch(bcConn.serverId, 'notifications', '');
+        if (n && n.success) bcHandleNotifications(n.data);
+      } catch (e) {}
     }
     renderBcSection(bcSection);
   }
@@ -2397,22 +2624,26 @@
       var err = document.createElement('p'); err.className = 'bc-note'; err.textContent = data.error; wrap.appendChild(err);
       return;
     }
-    if (section === 'jobs') renderBcJobs(wrap, data.jobs || []);
-    else if (section === 'history') renderBcHistory(wrap, data.runs || []);
+    if (section === 'jobs') { renderBcJobs(wrap, data.jobs || [], data.restricted === true); bcLastJobsFp = bcJobsFingerprint(data); }
+    else if (section === 'history') renderBcHistory(wrap, data.runs || [], data.total);
     else if (section === 'logs') renderBcLogs(wrap, data.lines || []);
-    else if (section === 'running') renderBcRunning(wrap, data.running || []);
+    else if (section === 'running') { renderBcRunning(wrap, data.running || []); bcLastRunningFp = bcRunningFingerprint(data); }
     else if (section === 'drives') renderBcDrives(wrap, data.drives || []);
     else if (section === 'audit') renderBcAudit(wrap, data.entries || []);
   }
 
-  function renderBcJobs(wrap, jobs) {
+  function renderBcJobs(wrap, jobs, restricted) {
     var head = document.createElement('div');
     head.style.cssText = 'display:flex; align-items:center; gap:10px; margin-bottom:4px; flex-wrap:wrap;';
     var title = document.createElement('h3');
     title.style.cssText = 'margin:0; font-size:14px;';
     title.textContent = 'Jobs on the server (' + jobs.length + ')';
     head.appendChild(title);
-    if (bcCanWrite()) {
+    // Phase 3: a restricted user may not create jobs (the server
+    // refuses it with 403) — no Create button for them. Edit, run,
+    // stop, delete and restore stay available for the jobs they
+    // ARE allowed to manage.
+    if (bcCanWrite() && !restricted) {
       var create = bcButton('+ Create job', 'btn-primary', function () { bcOpenJobForm(null); });
       create.id = 'bcCreateJobBtn';
       head.appendChild(create);
@@ -2420,9 +2651,11 @@
     wrap.appendChild(head);
     var note = document.createElement('p');
     note.className = 'bc-note';
-    note.textContent = bcCanWrite()
-      ? 'Jobs run on the server. Create, edit, run, stop, delete and restore from here — the server does the work.'
-      : 'View only — your Backup role (Viewer) does not allow changing jobs.';
+    note.textContent = restricted
+      ? 'You are restricted to specific jobs — you only see and manage the jobs the server admin allowed for you.'
+      : bcCanWrite()
+        ? 'Jobs run on the server. Create, edit, run, stop, delete and restore from here — the server does the work.'
+        : 'View only — your Backup role (Viewer) does not allow changing jobs.';
     wrap.appendChild(note);
     if (!jobs.length) { wrap.appendChild(bcEmpty('No jobs on the server', 'The server has no backup jobs yet.')); return; }
     var headers = ['Job', 'Source', 'Destination', 'Schedule', 'Last run', 'Status'];
@@ -2453,17 +2686,21 @@
     wrap.appendChild(bcBuildTable(headers, rows));
   }
 
-  function renderBcHistory(wrap, runs) {
+  function renderBcHistory(wrap, runs, total) {
+    // Phase 3: the server caps history at 200 and reports the full
+    // count as `total`, so the title still says how many runs there
+    // really are. `total` missing (old payload) = runs.length.
+    var count = (typeof total === 'number') ? total : runs.length;
     var title = document.createElement('h3');
     title.style.cssText = 'margin:0 0 4px;font-size:14px;';
-    title.textContent = 'Run history (' + runs.length + ')';
+    title.textContent = 'Run history (' + count + ')';
     wrap.appendChild(title);
     if (!runs.length) { wrap.appendChild(bcEmpty('No runs yet', 'No backup has run on the server yet.')); return; }
     var shown = runs.slice(0, 200);
-    if (runs.length > shown.length) {
+    if (count > shown.length) {
       var note = document.createElement('p');
       note.className = 'bc-note';
-      note.textContent = 'Showing the newest 200 runs.';
+      note.textContent = 'Showing the newest 200 of ' + count + ' runs.';
       wrap.appendChild(note);
     }
     var rows = shown.map(function (r) {
@@ -6994,13 +7231,28 @@
         if (v) roots.push(v);
       });
       try {
-        var r = await api.cloudUserEdit(cloudEditingUser, {
+        var updates = {
           name: ($('cloudEditName') || {}).value || '',
           password: ($('cloudEditPass') || {}).value || '',
           roots: roots,
           canWrite: $('cloudEditCanWrite') ? $('cloudEditCanWrite').checked : false,
           backupRole: ($('cloudEditBackupRole') || {}).value || undefined,
-        });
+        };
+        // Phase 3: per-job restriction — the checked jobs' stable
+        // keys (both file and id keys per job). Only sent when the
+        // checklist loaded; otherwise the restriction is left
+        // unchanged. No box ticked = [] = unrestricted (all jobs).
+        if (cloudEditJobsLoaded) {
+          var keys = [];
+          document.querySelectorAll('#cloudEditJobs input[type="checkbox"]:checked').forEach(function (cb) {
+            try {
+              var ks = JSON.parse(cb.getAttribute('data-keys') || '[]');
+              if (Array.isArray(ks)) ks.forEach(function (k) { if (keys.indexOf(k) < 0) keys.push(k); });
+            } catch (e) {}
+          });
+          updates.backupJobs = keys;
+        }
+        var r = await api.cloudUserEdit(cloudEditingUser, updates);
         if (r && r.success) {
           var msg = 'User saved.';
           if (r.user && r.user.renamed) {

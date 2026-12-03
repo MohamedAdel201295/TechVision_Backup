@@ -216,8 +216,22 @@ async function backupJobs(conn) {
   return doJson(conn, 'GET', '/api/backup/jobs');
 }
 
-async function backupHistory(conn) {
-  return doJson(conn, 'GET', '/api/backup/history');
+async function backupHistory(conn, limit) {
+  // Phase 3: the server caps history at 200 by default (the client
+  // only shows 200); `limit` asks for more/fewer, 'all' for all.
+  const q = (limit === undefined || limit === null) ? '' : '?limit=' + encodeURIComponent(String(limit));
+  return doJson(conn, 'GET', '/api/backup/history' + q);
+}
+
+// --- Backup Client (Phase 3): notifications ---
+// GET /api/backup/notifications?since=<last event id>. No since
+// (or a stale one) seeds: the server answers with the recent
+// events + seed:true. With a current since it answers with only
+// the newer events + seed:false. Same pinned channel, same token,
+// no new port or protocol.
+async function backupNotifications(conn, since) {
+  const q = since ? '?since=' + encodeURIComponent(String(since)) : '';
+  return doJson(conn, 'GET', '/api/backup/notifications' + q);
 }
 
 async function backupLogs(conn) {
@@ -497,4 +511,4 @@ function parseClipboardFiles(buf) {
   return text.split('\0').map((s) => s.trim()).filter((s) => s && (/^[A-Za-z]:[\\/]/.test(s) || s.startsWith('\\\\')));
 }
 
-module.exports = { probeServer, login, logout, info, list, mkdir, remove, rename, copy, download, upload, uploadPaths, parseClipboardFiles, fingerprintOfDer, derToPem, fingerprintOfPem, CERT_MISMATCH_MESSAGE, backupJobs, backupHistory, backupLogs, backupRunning, backupDrives, backupExplore, backupGetJob, backupCreateJob, backupUpdateJob, backupDeleteJob, backupRunJob, backupStopJob, backupRestoreJob, backupAudit, backupDisks, backupDiskOp };
+module.exports = { probeServer, login, logout, info, list, mkdir, remove, rename, copy, download, upload, uploadPaths, parseClipboardFiles, fingerprintOfDer, derToPem, fingerprintOfPem, CERT_MISMATCH_MESSAGE, backupJobs, backupHistory, backupLogs, backupRunning, backupDrives, backupExplore, backupGetJob, backupCreateJob, backupUpdateJob, backupDeleteJob, backupRunJob, backupStopJob, backupRestoreJob, backupAudit, backupDisks, backupDiskOp, backupNotifications };
