@@ -4203,6 +4203,8 @@ ipcMain.handle('vault-lock', async () => { lockVault(); return { success: true }
 // Config + server status. Passwords and the server private key never
 // leave main; the renderer only sees public config and user names.
 /* The Cloud access mode: how the client reaches the server.
+   'local' = the same network, direct from the program itself — no
+   internet, no VPN, no port forwarding (the new Local tab);
    'normal' = the public address/DDNS + one forwarded port;
    'tailscale' = the Tailscale IP + port, no forwarding; 'wireguard'
    = the WireGuard tunnel address (10.0.0.x) + port, no forwarding
@@ -4210,13 +4212,14 @@ ipcMain.handle('vault-lock', async () => { lockVault(); return { success: true }
    everything inside it). Anything else normalises to 'normal' —
    old records that predate the modes have no field at all. */
 function cloudAccessMode(v) {
+  if (v === 'local') return 'local';
   if (v === 'tailscale') return 'tailscale';
   if (v === 'wireguard') return 'wireguard';
   return 'normal';
 }
 ipcMain.handle('cloud-get-config', async () => {
   // Entry gate (Problem 5): no saved state before the master password.
-  if (!isGateOpen()) return { locked: true, openMode: 'direct', server: { enabled: false, port: 8443, running: false, users: [], fingerprint: null, accessMode: 'normal', ddnsHostname: '' }, clients: [] };
+  if (!isGateOpen()) return { locked: true, openMode: 'direct', server: { enabled: false, port: 8443, running: false, users: [], fingerprint: null, accessMode: 'normal', ddnsHostname: '', lanIPs: [], listenAddress: null, bindInfo: null }, clients: [] };
   const cfg = getCloudConfig();
   const srv = getCloudServer();
   return {
@@ -4229,6 +4232,11 @@ ipcMain.handle('cloud-get-config', async () => {
       fingerprint: cfg.server.cert ? cfg.server.cert.fingerprint : null,
       accessMode: cloudAccessMode(cfg.server.accessMode),
       ddnsHostname: cfg.server.ddnsHostname || '',
+      // Local tab + bind line: the LAN addresses, the address the
+      // shared listener actually bound on, and which app forced it.
+      lanIPs: srv.status().lanIPs || [],
+      listenAddress: srv.status().listenAddress,
+      bindInfo: srv.status().bindInfo,
     },
     clients: (cfg.clients || []).map((c) => ({ id: c.id, name: c.name, host: c.host, port: c.port, user: c.user, fingerprint: c.fingerprint || null, hasPassword: !!c.password || !!c.passwordInVault, accessMode: cloudAccessMode(c.accessMode) })),
   };
@@ -4289,6 +4297,11 @@ ipcMain.handle('cloud-server-save', async (event, opts) => {
   } catch (e) {
     // The server is down: do not leave enabled=true in the config.
     try { cfg.server.enabled = false; saveCloudConfig(); } catch (_) {}
+    // Phase 2: the live on/off flag must match too — start() and
+    // restartListener() already resync it on failure, but resync
+    // here as well so no path leaves a stale true behind to force
+    // the WireGuard bind for the Backup app.
+    try { getCloudServer().syncCloudAppFlag(); } catch (_) {}
     return { success: false, error: e && e.message ? e.message : String(e) };
   }
   return { success: true, status: getCloudServer().status() };
@@ -4310,6 +4323,7 @@ ipcMain.handle('cloud-server-start', async () => {
     // Do not leave enabled=true in the config when the server is
     // actually down — the next launch would fail the same way.
     try { const cfg = getCloudConfig(); cfg.server.enabled = false; saveCloudConfig(); } catch (_) {}
+    try { getCloudServer().syncCloudAppFlag(); } catch (_) {}
     return { success: false, error: e && e.message ? e.message : String(e) };
   }
 });
@@ -4437,7 +4451,7 @@ ipcMain.handle('cloud-user-edit', async (event, name, updates) => {
 // shared too).
 ipcMain.handle('backup-server-get-config', async () => {
   // Entry gate (Problem 5): no saved state before the master password.
-  if (!isGateOpen()) return { locked: true, server: { enabled: false, port: 8443, running: false, users: [], accessMode: 'local', ddnsHostname: '' }, clients: [] };
+  if (!isGateOpen()) return { locked: true, server: { enabled: false, port: 8443, running: false, users: [], accessMode: 'local', ddnsHostname: '', bindInfo: null, lanIPs: [], cloudAccessMode: 'normal', cloudRunning: false }, clients: [] };
   const cfg = getBackupConfig();
   const srv = getBackupServer();
   const cloudCfg = getCloudConfig();
@@ -4454,6 +4468,14 @@ ipcMain.handle('backup-server-get-config', async () => {
       accessMode: backupAccessMode(cfg.server.accessMode),
       ddnsHostname: cloudCfg.server.ddnsHostname || '',
       tailscaleHostname: cloudCfg.server.tailscaleHostname || '',
+      // Bind line: which app forced the shared listener's bind,
+      // the LAN addresses, and the Cloud app's own mode/state —
+      // so this page can say why the listener is tunnel-only when
+      // the Cloud app forced it (and vice versa on that page).
+      bindInfo: getCloudServer().status().bindInfo,
+      lanIPs: getCloudServer().status().lanIPs || [],
+      cloudAccessMode: cloudAccessMode(cloudCfg.server.accessMode),
+      cloudRunning: getCloudServer().status().running,
     },
     clients: (cfg.clients || []).map((c) => ({ id: c.id, name: c.name, host: c.host, port: c.port, user: c.user, fingerprint: c.fingerprint || null, hasPassword: !!c.password || !!c.passwordInVault, accessMode: backupAccessMode(c.accessMode) })),
   };
@@ -5156,8 +5178,13 @@ ipcMain.handle('backup-client-connect', async (event, opts) => {
     /* WireGuard mode: the tunnel has to be up first — a down tunnel
        fails fast here with a clear message instead of waiting out
        the 15s probe timeout. The renderer pre-checks the same way
-       before probing an untrusted server. */
-    if (rec && backupAccessMode(rec.accessMode) === 'wireguard') {
+       before probing an untrusted server. The SELECTED mode wins
+       over the saved record: a new server has no record yet, and a
+       record re-saved under another mode must not keep the old
+       mode's pre-check (or skip the new one's). */
+    const connMode = opts.accessMode ? backupAccessMode(opts.accessMode)
+      : (rec ? backupAccessMode(rec.accessMode) : 'local');
+    if (connMode === 'wireguard') {
       const check = await wgTunnelToPeerCheck(String(opts.host || '').trim(), 'Backup server');
       if (!check.ok) return { success: false, error: check.error };
     }

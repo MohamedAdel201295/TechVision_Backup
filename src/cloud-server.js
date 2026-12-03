@@ -381,10 +381,61 @@ class CloudServer {
       running: this.cloudAppOn && !!this.httpsServer,
       port: this.port,
       listenAddress: this.bindAddress,
+      // Which app's WireGuard mode forced the current (or next)
+      // bind — see bindInfo(). The server pages show it so the
+      // admin sees why the other app's reachability changed.
+      bindInfo: this.bindInfo(),
       users: (this.cfg.server.users || []).length,
       fingerprint: this.cfg.server.cert ? this.cfg.server.cert.fingerprint : null,
       lanIPs: lanIPs(),
     };
+  }
+
+  // Which app forces the shared listener's bind, from the modes of
+  // the apps that are actually on. 'cloud' / 'backup' = that app is
+  // on in WireGuard mode, so the listener binds the tunnel address
+  // only — and the OTHER app inherits that bind (one listener, one
+  // bind: the two apps cannot hold different effective binds).
+  // 'both' = both are on in WireGuard mode. null = no app forces a
+  // tunnel bind (the listener binds 0.0.0.0). The modes are read
+  // live, so a mode switch is reflected at once — and cloudAppOn
+  // must reflect reality (see start()/restartListener()), or a
+  // failed Cloud start would keep forcing the tunnel bind here.
+  // Security: forcedBy describes the EFFECTIVE bind, not the
+  // intended one. After a failed restart the listener stays up on
+  // the old bind (0.0.0.0) while the saved mode already says
+  // wireguard — reporting forcedBy 'cloud' then would claim a
+  // tunnel-only bind that does not exist, i.e. over-state the
+  // restriction. When the listener is actually on 0.0.0.0 nothing
+  // forces a tunnel bind. When the listener is down (bindAddress
+  // null) the mode-derived value stands: it is the bind the next
+  // start would demand.
+  bindInfo() {
+    const cloudMode = String((this._serverCfg().accessMode) || 'normal');
+    const b = this._getBackupApp();
+    const backupMode = (b && typeof b.accessMode === 'function') ? b.accessMode() : 'local';
+    const backupOn = this._backupAppOn();
+    const cloudWg = this.cloudAppOn && cloudMode === 'wireguard';
+    const backupWg = backupOn && backupMode === 'wireguard';
+    const forcedBy = (this.bindAddress === '0.0.0.0') ? null
+      : (cloudWg && backupWg) ? 'both' : cloudWg ? 'cloud' : backupWg ? 'backup' : null;
+    return {
+      listenAddress: this.bindAddress,
+      forcedBy: forcedBy,
+      cloudMode: cloudMode,
+      backupMode: backupMode,
+      cloudOn: !!this.cloudAppOn,
+      backupOn: backupOn,
+    };
+  }
+
+  // The Cloud app's on/off flag, resynced to reality: false whenever
+  // the listener is down. A failed start/restart must not leave the
+  // flag true — a stale true poisons _combinedBindAddress (a failed
+  // Cloud WireGuard start would keep forcing the tunnel bind for
+  // the Backup app). Idempotent: a no-op when the listener is up.
+  syncCloudAppFlag() {
+    if (this.cloudAppOn && !this.httpsServer) this.cloudAppOn = false;
   }
 
   _audit(ip, user, action, detail) {
@@ -810,11 +861,27 @@ class CloudServer {
     // stopped). Cloud sessions are dropped — the Cloud app restarts
     // with the listener, as it did before the separation.
     if (!this.httpsServer && !this.cloudAppOn) return this.status();
+    // Compute the bind BEFORE stopping the listener: a WireGuard
+    // start with no tunnel address throws here, while the working
+    // listener is still up, instead of after it was torn down.
+    // (ensureListener computes it first for the same reason — a
+    // restart must not lose a good listener to a bad bind.)
+    const wasOn = this.cloudAppOn;
+    this._combinedBindAddress();
     if (this.httpsServer) await this._stopListener();
     this.sessions.clear();
     this._davAuthCache.clear();
     this._davLocks.clear();
-    await this.ensureListener();
+    try {
+      await this.ensureListener();
+    } catch (e) {
+      // The restart failed and the listener is down: the Cloud app
+      // flag must say so — a stale true would keep forcing the
+      // WireGuard bind for the Backup app (see syncCloudAppFlag).
+      // When the listener is somehow still up, keep the old flag.
+      this.cloudAppOn = this.httpsServer ? wasOn : false;
+      throw e;
+    }
     return this.status();
   }
 
@@ -822,15 +889,26 @@ class CloudServer {
     // The Cloud app turns on. The listener comes up with it — or
     // rebinds, if the Backup app already had it up on another bind
     // (e.g. the Backup app is on in Local mode and the Cloud app
-    // starts in WireGuard mode). A failed start leaves the app
-    // flag exactly as it was, so a half-started Cloud app never
-    // reports itself on while its listener is bound wrong.
+    // starts in WireGuard mode). A failed start leaves the flag
+    // true only when the listener is still up (the app is still
+    // serving); when the listener is down the flag is cleared, so
+    // a half-started Cloud app never reports itself on while its
+    // listener is bound wrong — and a stale true flag never forces
+    // a tunnel bind for the Backup app.
     const wasOn = this.cloudAppOn;
     this.cloudAppOn = true;
     try {
       await this.ensureListener();
     } catch (e) {
-      this.cloudAppOn = wasOn;
+      // Phase 2 fix: "as it was" is wrong when the listener is
+      // DOWN — wasOn is true at launch (the constructor seeds the
+      // flag from the saved enabled flag), so a failed auto-start
+      // in WireGuard mode with no tunnel address left cloudAppOn
+      // true forever, and _combinedBindAddress kept forcing the
+      // tunnel bind for the Backup app. When the listener is still
+      // up (e.g. serving Backup) keep wasOn; when it is down the
+      // app is off, whatever the flag said before.
+      this.cloudAppOn = this.httpsServer ? wasOn : false;
       throw e;
     }
     return this.status();

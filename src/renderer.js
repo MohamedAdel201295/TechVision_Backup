@@ -753,8 +753,8 @@
   }
 
   function syncCloudNav() {
-    document.querySelectorAll('[data-nav="cloud-server"], [data-nav="cloud-client"], [data-nav="cloud-mapdrive"]').forEach(function (b) { b.classList.remove('active'); });
-    if (cloudPanel === 'server' || cloudPanel === 'client' || cloudPanel === 'mapdrive') {
+    document.querySelectorAll('[data-nav="cloud-local"], [data-nav="cloud-server"], [data-nav="cloud-client"], [data-nav="cloud-mapdrive"]').forEach(function (b) { b.classList.remove('active'); });
+    if (cloudPanel === 'local' || cloudPanel === 'server' || cloudPanel === 'client' || cloudPanel === 'mapdrive') {
       var btn = document.querySelector('[data-nav="cloud-' + cloudPanel + '"]');
       if (btn) btn.classList.add('active');
     }
@@ -775,7 +775,7 @@
     var resView = $('view-restore');
     if (resView && resView.style.display !== 'none') { showView(wizardReturnView || 'dashboard'); return; }
     var cloudView = $('view-cloud');
-    if (cloudView && cloudView.style.display !== 'none' && (cloudPanel === 'server' || cloudPanel === 'client' || cloudPanel === 'mapdrive')) { showCloudPanel('home'); return; }
+    if (cloudView && cloudView.style.display !== 'none' && (cloudPanel === 'local' || cloudPanel === 'server' || cloudPanel === 'client' || cloudPanel === 'mapdrive')) { showCloudPanel('home'); return; }
     showView('dashboard');
   }
 
@@ -1361,7 +1361,7 @@
   var cloudCfg = null;           // last cloud-get-config result
   var cloudSelectedUser = null;  // server user whose card is selected (shows Delete + Edit)
   var cloudEditingUser = null;   // server user open in the Edit form, if any
-  var cloudPanel = 'home';       // 'home' | 'server' | 'client' | 'mapdrive'
+  var cloudPanel = 'home';       // 'home' | 'local' | 'server' | 'client' | 'mapdrive'
   var wgPanel = 'server';        // 'server' | 'nat' — WireGuard tabs
   var cloudSelected = null;      // saved server record being connected to
   var cloudPendingProbe = null;  // { fingerprint, certPem, changed } awaiting trust
@@ -1392,6 +1392,7 @@
       }
       renderCloudOpenMode();
       renderCloudHome();
+      if (cloudPanel === 'local') renderCloudLocal();
       if (cloudPanel === 'server') renderCloudServer();
       if (cloudPanel === 'client') renderCloudClientList();
       if (cloudPanel === 'mapdrive') renderMapdrivePanel();
@@ -1426,9 +1427,11 @@
     // The "your own remote drive" intro belongs to the Cloud home only —
     // inside Server/Client it is just a repeated sentence above the panel.
     var ht = $('cloudViewHeadText'); if (ht) ht.style.display = panel === 'home' ? '' : 'none';
+    var lp = $('cloudLocalPanel'); if (lp) lp.style.display = panel === 'local' ? '' : 'none';
     var sp = $('cloudServerPanel'); if (sp) sp.style.display = panel === 'server' ? '' : 'none';
     var cp = $('cloudClientPanel'); if (cp) cp.style.display = panel === 'client' ? '' : 'none';
     var mp = $('cloudMapPanel'); if (mp) mp.style.display = panel === 'mapdrive' ? '' : 'none';
+    if (panel === 'local') renderCloudLocal();
     if (panel === 'server') renderCloudServer();
     if (panel === 'mapdrive') renderMapdrivePanel();
     if (panel === 'client') {
@@ -1449,7 +1452,7 @@
       var ov = document.querySelector('[data-nav="cloud"]');
       if (ov) ov.classList.add('active');
     }
-    setBackTitle(panel === 'server' ? 'Cloud — Server' : panel === 'client' ? 'Cloud — Client' : panel === 'mapdrive' ? 'Cloud — Map network' : 'Cloud');
+    setBackTitle(panel === 'local' ? 'Cloud — Local' : panel === 'server' ? 'Cloud — Server' : panel === 'client' ? 'Cloud — Client' : panel === 'mapdrive' ? 'Cloud — Map network' : 'Cloud');
   }
 
   function renderCloudHome() {
@@ -1462,6 +1465,17 @@
     }
     var sp = $('cloudServerModePort'); if (sp) sp.textContent = String(s.port || 8443);
     var su = $('cloudServerModeUsers'); if (su) su.textContent = String((s.users || []).length);
+    var lb = $('cloudLocalModeBadge');
+    if (lb) {
+      // Local is the shared listener on the LAN, not the Cloud app
+      // alone: the badge says Running while EITHER app serves (the
+      // Backup server shares this address, port and certificate).
+      var listening = !!(s.bindInfo && s.bindInfo.listenAddress);
+      lb.textContent = listening ? 'Running' : 'Stopped';
+      lb.className = 'pill ' + (listening ? 'pill-completed' : 'pill-pending');
+    }
+    var la = $('cloudLocalModeAddr'); if (la) la.textContent = (s.lanIPs && s.lanIPs.length) ? s.lanIPs[0] : '—';
+    var lpo = $('cloudLocalModePort'); if (lpo) lpo.textContent = String(s.port || 8443);
     var cb = $('cloudClientModeBadge');
     var _liveCount = Object.keys(cloudConns).length;
     if (cb) {
@@ -1524,14 +1538,17 @@
   }
 
   function setServerAccess(mode) {
-    cloudServerAccess = mode === 'tailscale' ? 'tailscale' : mode === 'wireguard' ? 'wireguard' : 'normal';
+    cloudServerAccess = mode === 'local' ? 'local' : mode === 'tailscale' ? 'tailscale' : mode === 'wireguard' ? 'wireguard' : 'normal';
     document.querySelectorAll('#cloudServerAccessSeg .seg-btn').forEach(function (b) { b.classList.toggle('active', b.getAttribute('data-access') === cloudServerAccess); });
     var hint = $('cloudServerAccessHint');
-    if (hint) hint.textContent = cloudServerAccess === 'tailscale'
-      ? 'Clients on the same Tailscale network use the Tailscale address below + this port. No port forwarding needed.'
-      : cloudServerAccess === 'wireguard'
-        ? 'Clients on the same WireGuard tunnel use the tunnel address below + this port. No port forwarding needed.'
-        : 'Clients use your public static IP or DDNS + this port (forward the port in your router).';
+    if (hint) hint.textContent = cloudServerAccess === 'local'
+      ? 'Clients on the same network use the LAN address below + this port. No internet, no VPN, no port forwarding.'
+      : cloudServerAccess === 'tailscale'
+        ? 'Clients on the same Tailscale network use the Tailscale address below + this port. No port forwarding needed.'
+        : cloudServerAccess === 'wireguard'
+          ? 'Clients on the same WireGuard tunnel use the tunnel address below + this port. No port forwarding needed.'
+          : 'Clients use your public static IP or DDNS + this port (forward the port in your router).';
+    var li = $('cloudLocalInfo'); if (li) li.style.display = cloudServerAccess === 'local' ? '' : 'none';
     var ti = $('cloudTailscaleInfo'); if (ti) ti.style.display = cloudServerAccess === 'tailscale' ? '' : 'none';
     var wi = $('cloudWireguardInfo'); if (wi) wi.style.display = cloudServerAccess === 'wireguard' ? '' : 'none';
     var fg = $('cloudForwardGuide'); if (fg) fg.style.display = cloudServerAccess === 'normal' ? '' : 'none';
@@ -1541,16 +1558,39 @@
     // port that needs no forwarding. Same for the Addresses block:
     // in VPN modes the public and LAN addresses are useless here
     // (the tunnel address above is the only one clients need), so
-    // hide the whole block.
+    // hide the whole block. Local mode has its own LAN-address field
+    // above instead (the Addresses block's DDNS input does not apply
+    // to it).
     var ph = $('cloudServerPortHint');
-    if (ph) ph.textContent = cloudServerAccess === 'tailscale'
-      ? 'The port this server listens on. Clients connect to the Tailscale address above + this port — no port forwarding needed.'
-      : cloudServerAccess === 'wireguard'
-        ? 'The port this server listens on. Clients connect to the WireGuard tunnel address above + this port — no port forwarding needed.'
-        : 'Forward this TCP port in your router to this computer. Do not open DMZ — forward this one port only.';
+    if (ph) ph.textContent = cloudServerAccess === 'local'
+      ? 'The port this server listens on. Clients connect to the LAN address above + this port — no port forwarding needed.'
+      : cloudServerAccess === 'tailscale'
+        ? 'The port this server listens on. Clients connect to the Tailscale address above + this port — no port forwarding needed.'
+        : cloudServerAccess === 'wireguard'
+          ? 'The port this server listens on. Clients connect to the WireGuard tunnel address above + this port — no port forwarding needed.'
+          : 'Forward this TCP port in your router to this computer. Do not open DMZ — forward this one port only.';
     var af = $('cloudServerAddrsField'); if (af) af.style.display = cloudServerAccess === 'normal' ? '' : 'none';
+    if (cloudServerAccess === 'local') refreshCloudLocalIp();
     if (cloudServerAccess === 'tailscale') refreshCloudTailscaleIp();
     if (cloudServerAccess === 'wireguard') refreshCloudWireguardIp();
+  }
+
+  /* Local mode: the LAN address clients need is this computer's own
+     LAN address — from the config when it has one, otherwise detected
+     on the spot (the config only learns it through Detect). */
+  async function refreshCloudLocalIp() {
+    var el = $('cloudLocalIp'); if (!el) return;
+    var port = String((cloudCfg && cloudCfg.server && cloudCfg.server.port) || 8443);
+    var ips = (cloudCfg && cloudCfg.server && cloudCfg.server.lanIPs) || (cloudDetectedAddresses && cloudDetectedAddresses.lanIPs) || [];
+    if (!ips.length) {
+      el.textContent = 'Detecting…';
+      if (api && typeof api.cloudDetectIP === 'function') {
+        try { var r = await api.cloudDetectIP(); if (r) { cloudDetectedAddresses = r; ips = r.lanIPs || []; } } catch (e) { /* fall through */ }
+      }
+    }
+    el.textContent = ips.length
+      ? ips.join(', ') + ' — give clients this address + port ' + port + '.'
+      : 'No LAN address found — is this computer on a network?';
   }
 
   async function refreshCloudTailscaleIp() {
@@ -1587,23 +1627,26 @@
   }
 
   function setClientAccess(mode) {
-    cloudClientAccess = mode === 'tailscale' ? 'tailscale' : mode === 'wireguard' ? 'wireguard' : 'normal';
+    cloudClientAccess = mode === 'local' ? 'local' : mode === 'tailscale' ? 'tailscale' : mode === 'wireguard' ? 'wireguard' : 'normal';
     document.querySelectorAll('#cloudClientAccessSeg .seg-btn').forEach(function (b) { b.classList.toggle('active', b.getAttribute('data-access') === cloudClientAccess); });
     var hint = $('cloudClientAccessHint');
-    if (hint) hint.textContent = cloudClientAccess === 'tailscale'
-      ? 'Tailscale IP (100.x.x.x) of the server — pick a device below.'
-      : cloudClientAccess === 'wireguard'
-        ? 'WireGuard tunnel address (10.0.0.x) of the server — pick a device below.'
-        : 'Public IP, DDNS hostname or LAN IP of the server.';
+    if (hint) hint.textContent = cloudClientAccess === 'local'
+      ? 'LAN address of the server on the same network — no internet, no VPN.'
+      : cloudClientAccess === 'tailscale'
+        ? 'Tailscale IP (100.x.x.x) of the server — pick a device below.'
+        : cloudClientAccess === 'wireguard'
+          ? 'WireGuard tunnel address (10.0.0.x) of the server — pick a device below.'
+          : 'Public IP, DDNS hostname or LAN IP of the server.';
     var host = $('cloudClientHost');
-    if (host) host.placeholder = cloudClientAccess === 'tailscale' ? '100.64.0.1' : cloudClientAccess === 'wireguard' ? '10.0.0.1' : '203.0.113.10';
-    var pf = $('cloudClientPeerField'); if (pf) pf.style.display = cloudClientAccess === 'normal' ? 'none' : '';
+    if (host) host.placeholder = cloudClientAccess === 'local' ? '192.168.1.10' : cloudClientAccess === 'tailscale' ? '100.64.0.1' : cloudClientAccess === 'wireguard' ? '10.0.0.1' : '203.0.113.10';
+    var pf = $('cloudClientPeerField'); if (pf) pf.style.display = (cloudClientAccess === 'tailscale' || cloudClientAccess === 'wireguard') ? '' : 'none';
     /* Round 2 #7: the address field is the picker's output in VPN
        modes — typing it is redundant — so it hides there and shows
        only in Normal mode, where it is the only way to enter an
        address. The hidden input still holds the picker's value, so
-       the connect logic reads it unchanged. */
-    var hf = $('cloudClientHostField'); if (hf) hf.style.display = cloudClientAccess === 'normal' ? '' : 'none';
+       the connect logic reads it unchanged. Local mode types the
+       address too, so the field shows there as well. */
+    var hf = $('cloudClientHostField'); if (hf) hf.style.display = (cloudClientAccess === 'normal' || cloudClientAccess === 'local') ? '' : 'none';
     var apb = $('cloudClientWgAddPeerBtn'); if (apb) apb.style.display = cloudClientAccess === 'wireguard' ? '' : 'none';
     var pl = $('cloudClientPeerLabel');
     if (pl) pl.textContent = cloudClientAccess === 'wireguard' ? 'Pick a device from your WireGuard tunnel' : 'Pick a device from your Tailscale network';
@@ -1698,6 +1741,52 @@
     addrs.textContent = lines.join(' — ') || 'Detect your addresses to see them here.';
   }
 
+  // One shared listener, one bind: the text both server pages show
+  // about the effective listen address (Phase 2). When an app in
+  // WireGuard mode forces the tunnel-only bind, the OTHER app
+  // inherits it — the admin sees which app forced it and why the
+  // other app's reachability changed. Switching that app's mode
+  // back restores the other app; nothing is weakened silently.
+  function bindListenText(bindInfo, port) {
+    if (!bindInfo || !bindInfo.listenAddress) return 'Listener is down — start a server to bring it up.';
+    var p = String(port || 8443);
+    if (bindInfo.listenAddress === '0.0.0.0') return 'Listening on all addresses (0.0.0.0:' + p + ') — reachable on the LAN and, in Normal mode, from outside.';
+    var who = bindInfo.forcedBy === 'both' ? 'Both servers are' : bindInfo.forcedBy === 'backup' ? 'The Backup server is' : 'The Cloud server is';
+    return 'Listening on ' + bindInfo.listenAddress + ':' + p + ' only — ' + who + ' in WireGuard mode, so this server is reachable only inside the tunnel too. Switch that server back to Local, Normal or Tailscale to reach it on the LAN again.';
+  }
+
+  /* Local tab (Phase 2): the same-network way into this computer's
+     own server — LAN address + port + fingerprint, straight from
+     the server config (no new endpoint: the Local tab reads what
+     cloud-get-config already returns). */
+  function renderCloudLocal() {
+    if (!cloudCfg) return;
+    var s = cloudCfg.server || {};
+    // Local is the shared listener on the LAN, not the Cloud app
+    // alone: Running while EITHER app serves (the Backup server
+    // shares this address, port and certificate). Showing the
+    // Cloud app's pill here would say Stopped while the Backup
+    // server is answering on the LAN.
+    var listening = !!(s.bindInfo && s.bindInfo.listenAddress);
+    var pill = $('cloudLocalPill');
+    if (pill) {
+      pill.textContent = listening ? 'Running' : 'Stopped';
+      pill.className = 'pill ' + (listening ? 'pill-completed' : 'pill-pending');
+    }
+    var ips = (s.lanIPs && s.lanIPs.length) ? s.lanIPs : (cloudDetectedAddresses && cloudDetectedAddresses.lanIPs) || [];
+    var addr = $('cloudLocalAddr'); if (addr) addr.textContent = ips.length ? ips.join(', ') : '—';
+    var port = $('cloudLocalPort'); if (port) port.textContent = String(s.port || 8443);
+    var info = $('cloudLocalInfo');
+    if (info) {
+      info.textContent = listening
+        ? (ips.length ? ('Running — open it from any computer on the same network at ' + ips[0] + ':' + (s.port || 8443)) : 'Running — detect your addresses to see the LAN address.')
+        : 'Not running — start the Cloud or Backup server first.';
+    }
+    var fp = $('cloudLocalFingerprint'); if (fp) fp.textContent = s.fingerprint || '—';
+    var bl = $('cloudLocalBindLine'); if (bl) bl.textContent = bindListenText(s.bindInfo, s.port);
+    var btn = $('cloudLocalConnectBtn'); if (btn) btn.disabled = !listening || !ips.length;
+  }
+
   function renderCloudServer() {
     if (!cloudCfg) return;
     var s = cloudCfg.server || {};
@@ -1712,6 +1801,7 @@
         ? ('Listening on port ' + (s.port || 8443) + ' — ' + (s.users || []).length + ' user(s)' + (s.fingerprint ? ' — fingerprint ' + s.fingerprint.slice(0, 16) + '…' : ''))
         : 'Not running';
     }
+    var bl = $('cloudBindLine'); if (bl) bl.textContent = bindListenText(s.bindInfo, s.port);
     var en = $('cloudServerEnabled'); if (en) en.checked = !!s.enabled;
     var port = $('cloudServerPort'); if (port) port.value = String(s.port || 8443);
     var dd = $('cloudServerDdns'); if (dd) dd.value = s.ddnsHostname || '';
@@ -1848,7 +1938,7 @@
     if (!servers.length) {
       var empty = document.createElement('div');
       empty.className = 'empty-state'; empty.style.display = '';
-      var label = mode === 'wireguard' ? 'No WireGuard servers yet' : mode === 'tailscale' ? 'No Tailscale servers yet' : 'No servers yet';
+      var label = mode === 'wireguard' ? 'No WireGuard servers yet' : mode === 'tailscale' ? 'No Tailscale servers yet' : mode === 'local' ? 'No Local servers yet' : 'No servers yet';
       empty.innerHTML = '<div class="big">☁️</div><h3>' + label + '</h3><p>Add the server you want to open below.</p>';
       list.appendChild(empty);
     }
@@ -1858,7 +1948,7 @@
       var body = document.createElement('div'); body.className = 'job-body';
       var h = document.createElement('h3'); h.className = 'job-name'; h.textContent = srv.name;
       var meta = document.createElement('div'); meta.className = 'job-meta';
-      meta.textContent = (srv.accessMode === 'tailscale' ? '🛡️ Tailscale' : srv.accessMode === 'wireguard' ? '🔐 WireGuard' : '🌐 Normal') + ' — ' + srv.host + ':' + srv.port + ' — user ' + (srv.user || '—') + (srv.fingerprint ? ' — certificate trusted' : ' — not trusted yet') + (srv.hasPassword ? ' — password saved on this device' : '');
+      meta.textContent = (srv.accessMode === 'tailscale' ? '🛡️ Tailscale' : srv.accessMode === 'wireguard' ? '🔐 WireGuard' : srv.accessMode === 'local' ? '🏠 Local' : '🌐 Normal') + ' — ' + srv.host + ':' + srv.port + ' — user ' + (srv.user || '—') + (srv.fingerprint ? ' — certificate trusted' : ' — not trusted yet') + (srv.hasPassword ? ' — password saved on this device' : '');
       var acts = document.createElement('div'); acts.className = 'drawer-actions';
       // Already connected to this server: say so instead of offering
       // Connect again — Disconnect lives here on the card too (round
@@ -1972,6 +2062,7 @@
         ? ('Listening on port ' + (s.port || 8443) + ' — ' + (s.users || []).length + ' user(s)')
         : 'Not running';
     }
+    var bl = $('bsBindLine'); if (bl) bl.textContent = bindListenText(s.bindInfo, s.port);
     var en = $('bsEnabled'); if (en) en.checked = !!s.enabled;
     var pd = $('bsPortDisplay'); if (pd) pd.textContent = String(s.port || 8443);
     var dd = $('bsDdns'); if (dd) dd.textContent = s.ddnsHostname || '—';
@@ -2256,6 +2347,7 @@
   // job's password is sent once and stored in the SERVER vault.
   var bcServers = [];        // saved Backup servers (backupServerGetConfig)
   var bcConn = null;         // { serverId, name, host, port, user, backupRole }
+  var bcClientAccess = 'local'; // picked Connection mode for the Backup client (Phase 2): 'local' | 'normal' | 'tailscale' | 'wireguard'
   var bcSection = 'jobs';    // jobs | history | logs | running | drives | audit
   var bcPendingProbe = null; // fingerprint waiting for the user to compare
   var bcData = {};           // section -> server payload (or { error, code })
@@ -2425,6 +2517,9 @@
   function bcFillFromSelection() {
     if (bcConn) return; // the form shows the live connection while connected
     var saved = bcSelectedTarget();
+    // A saved server brings its own mode with it; a new server
+    // keeps whatever mode the picker already shows.
+    if (saved) setBcAccess(saved.accessMode || 'local');
     var host = $('bcHost'), port = $('bcPort'), user = $('bcUser'), name = $('bcName');
     if (saved) {
       if (host) { host.value = saved.host; host.disabled = true; }
@@ -2478,6 +2573,9 @@
     var np = $('bcNoPerm');
     if (np) np.style.display = (bcConn && bcConn.backupRole === 'none') ? '' : 'none';
     if (!bcPendingProbe) { var fp = $('bcFingerprintBox'); if (fp) fp.style.display = 'none'; }
+    // The mode seg follows the selected mode (saved record's mode
+    // on pick, the picker's own mode for a new server).
+    setBcAccess(bcClientAccess);
   }
 
   function bcOfferTrust(probe, changed) {
@@ -2511,6 +2609,29 @@
     return r.error || 'Could not complete the command.';
   }
 
+  // Backup Client connection mode (Phase 2): mirrors the Cloud
+  // client's #cloudClientAccessSeg pattern — one seg, one hint and
+  // one host placeholder per mode. Local = LAN host, Normal =
+  // static IP/host, Tailscale = MagicDNS, WireGuard = tunnel
+  // address. No peer picker here (the Cloud client's pickers list
+  // Cloud peers); the address is typed, with the right suggestion
+  // per mode. The WireGuard tunnel pre-check in bcConnect reads
+  // this selected mode, not only a saved record.
+  function setBcAccess(mode) {
+    bcClientAccess = mode === 'normal' ? 'normal' : mode === 'tailscale' ? 'tailscale' : mode === 'wireguard' ? 'wireguard' : 'local';
+    document.querySelectorAll('#bcAccessSeg .seg-btn').forEach(function (b) { b.classList.toggle('active', b.getAttribute('data-access') === bcClientAccess); });
+    var hint = $('bcAccessHint');
+    if (hint) hint.textContent = bcClientAccess === 'local'
+      ? 'LAN address of the Backup server on the same network — no internet, no VPN.'
+      : bcClientAccess === 'tailscale'
+        ? 'Tailscale IP (100.x.x.x) or MagicDNS name of the Backup server.'
+        : bcClientAccess === 'wireguard'
+          ? 'WireGuard tunnel address (10.0.0.x) of the Backup server.'
+          : 'Public static IP, DDNS hostname or LAN IP of the Backup server.';
+    var host = $('bcHost');
+    if (host) host.placeholder = bcClientAccess === 'local' ? '192.168.1.10' : bcClientAccess === 'tailscale' ? '100.64.0.1' : bcClientAccess === 'wireguard' ? '10.0.0.1' : 'e.g. 192.168.1.10 or server.ddns.net';
+  }
+
   async function bcConnect() {
     if (bcBusy) return;
     if (!api || typeof api.backupClientProbe !== 'function' || typeof api.backupClientConnect !== 'function') return cloudMissing();
@@ -2529,8 +2650,11 @@
     try {
       // WireGuard mode: the tunnel has to be up before probing — a
       // down tunnel fails fast here instead of waiting out the 15s
-      // probe timeout (same pre-check the Cloud client makes).
-      if (saved && (saved.accessMode || 'normal') === 'wireguard') {
+      // probe timeout (same pre-check the Cloud client makes). The
+      // SELECTED mode drives it: a new server has no saved record
+      // yet, and a saved record's mode is already the selected one
+      // (bcFillFromSelection sets it on pick).
+      if (bcClientAccess === 'wireguard') {
         var wgCheck = await wgTunnelUpFor(host);
         if (!wgCheck.ok) { toast('WireGuard tunnel is down', wgCheck.error, 'error'); return; }
       }
@@ -2564,7 +2688,7 @@
         var savedRec = await api.backupClientSave({
           id: targetId, name: name, host: host, port: port, user: user,
           fingerprint: probe.fingerprint, certPem: probe.certPem,
-          accessMode: saved ? (saved.accessMode || 'local') : 'local',
+          accessMode: bcClientAccess,
           password: password || undefined,
         });
         if (!savedRec || !savedRec.success) { toast('Save failed', (savedRec && savedRec.error) || 'Could not save server.', 'error'); return; }
@@ -2577,6 +2701,7 @@
       if (btn) btn.textContent = 'Connecting…';
       var r = await api.backupClientConnect({
         serverId: targetId, host: host, port: port, certPem: certPem, user: user, password: password || null,
+        accessMode: bcClientAccess,
       });
       if (!r || !r.success) {
         var connErr = (r && r.error) || 'Wrong user name or password.';
@@ -3620,6 +3745,9 @@
     var db = $('bcDisconnectBtn'); if (db) db.addEventListener('click', bcDisconnect);
     var rb = $('bcRefreshBtn'); if (rb) rb.addEventListener('click', function () { bcFetchAll(); });
     var sel = $('bcServerSelect'); if (sel) sel.addEventListener('change', bcFillFromSelection);
+    document.querySelectorAll('#bcAccessSeg .seg-btn').forEach(function (b) {
+      b.addEventListener('click', function () { setBcAccess(b.getAttribute('data-access')); });
+    });
     document.querySelectorAll('[data-bc-tab]').forEach(function (t) {
       t.addEventListener('click', function () { bcShowTab(t.getAttribute('data-bc-tab')); });
     });
@@ -7078,6 +7206,7 @@
         // (No 'wireguard-nat' item: it was a duplicate shortcut to the
         // same Site-to-Site panel — removed in round 2 #2.)
         if (nav === 'cloud-server') { showCloudPanel('server'); setModule('cloud'); }
+        if (nav === 'cloud-local') { showCloudPanel('local'); setModule('cloud'); }
         if (nav === 'cloud-client') { showCloudPanel('client'); setModule('cloud'); }
         if (nav === 'cloud-mapdrive') { showCloudPanel('mapdrive'); setModule('cloud'); }
       });
@@ -7382,6 +7511,33 @@
     if (crb) crb.addEventListener('click', function () { playManualRefreshAnim(); loadCloud(); });
     var cms = $('cloudModeServer');
     if (cms) cms.addEventListener('click', function () { showCloudPanel('server'); });
+    var cml = $('cloudModeLocal');
+    if (cml) cml.addEventListener('click', function () { showCloudPanel('local'); });
+    var clc = $('cloudLocalConnectBtn');
+    if (clc) clc.addEventListener('click', function () {
+      // Open the Client tab prefilled for this server on the LAN:
+      // Local mode + the first LAN address + the shared port. The
+      // user still types their own user + password there.
+      var s = (cloudCfg && cloudCfg.server) || {};
+      var ips = (s.lanIPs && s.lanIPs.length) ? s.lanIPs : (cloudDetectedAddresses && cloudDetectedAddresses.lanIPs) || [];
+      if (!ips.length) { toast('No LAN address yet', 'Detect your addresses first — there is no LAN address to connect to.', 'error'); return; }
+      setClientAccess('local');
+      var h = $('cloudClientHost'); if (h) h.value = ips[0];
+      var p = $('cloudClientPort'); if (p) p.value = String(s.port || 8443);
+      showCloudPanel('client');
+    });
+    var cld = $('cloudLocalDetectBtn');
+    if (cld) cld.addEventListener('click', async function () {
+      if (!api || typeof api.cloudDetectIP !== 'function') return cloudMissing();
+      try {
+        cld.disabled = true; cld.textContent = 'Detecting…';
+        cloudDetectedAddresses = await api.cloudDetectIP();
+        await loadCloud();
+      } catch (e) { toast('Detect error', e && e.message ? e.message : 'Could not detect addresses.', 'error'); }
+      finally { cld.disabled = false; cld.textContent = 'Detect my addresses'; }
+    });
+    var cls = $('cloudLocalServerBtn');
+    if (cls) cls.addEventListener('click', function () { showCloudPanel('server'); });
     var cmc = $('cloudModeClient');
     if (cmc) cmc.addEventListener('click', function () { showCloudPanel('client'); });
     var css = $('cloudServerStartBtn');
