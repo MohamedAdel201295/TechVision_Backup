@@ -425,6 +425,11 @@ function getCloudServer() {
         stopJob: (id) => backupClientStopJob(id),
         restoreJob: (id, destination) => backupClientRestoreJob(id, destination),
       },
+      // F3: the Backup read endpoints gate-check the Master
+      // Password lock (see cloud-server.js) — a session
+      // authenticated before the lock gets empty reads while
+      // locked, like the job/history reads already do.
+      isBackupGateLocked: () => !isGateOpen(),
       // Phase 2: the persistent Backup Audit Log lives next to
       // cloud.json (backup-audit.json).
       backupAuditFile: path.join(app.getPath('userData'), '.techvision', 'backup-audit.json'),
@@ -2096,7 +2101,20 @@ function persistLastScheduledRun(job) {
     if (job.id) candidates.push(`${job.id}.json`);
     if (job.name) candidates.push(`${job.name}.json`);
     for (const file of candidates) {
+      // F1: history.json / waiting.json are record files, not job
+      // templates — a job plain-named 'history' or 'waiting' must
+      // never have its run record written into them. They live
+      // inside jobsDir, so containment alone does not exclude them.
+      const _base = String(file).split(/[\\/]/).pop().toLowerCase();
+      if (_base === 'history.json' || _base === 'waiting.json') continue;
       const p = path.join(jobsDir, file);
+      // F1: a traversal-named job used to make this rewrite a file
+      // OUTSIDE jobsDir (e.g. ../../cloud.json gained a
+      // lastScheduledRun field on every scheduled run). A candidate
+      // that does not resolve inside jobsDir is skipped, never
+      // written — a plain name still resolves inside and persists
+      // exactly as before.
+      if (!isPathInsideDir(jobsDir, p)) continue;
       if (!fs.existsSync(p)) continue;
       let raw;
       try { raw = JSON.parse(fs.readFileSync(p, 'utf-8')); } catch (e) { continue; }
@@ -3508,6 +3526,16 @@ ipcMain.handle('get-drives', async () => {
   try { return await driveResolver.listDrives(); } catch (e) { return []; }
 });
 
+// F1: containment — is the resolved path inside the resolved dir?
+// A traversal name (../../cloud) resolves outside jobsDir; this is
+// the last line of defence wherever a job-controlled name becomes a
+// file path (saveJobTemplate, persistLastScheduledRun).
+function isPathInsideDir(dir, p) {
+  const base = path.resolve(dir);
+  const target = path.resolve(p);
+  return target === base || target.startsWith(base + path.sep);
+}
+
 // Save a job template to disk + the in-memory list. Shared by the
 // local wizard (job-save-config) and the Backup Client provider
 // (backupClientCreateJob / backupClientUpdateJob) — one code path
@@ -3517,6 +3545,17 @@ ipcMain.handle('get-drives', async () => {
 // bumps the edit-conflict revision (rev) and stamps updatedAt.
 // Returns { success, path, error }.
 async function saveJobTemplate(jobConfig) {
+  // F1 (HIGH, defence in depth): the server validates the name in
+  // validateBackupJobConfig, but a local caller reaches this
+  // function directly — reject a traversal name here too, before
+  // it becomes a file path. No legitimate job name contains a
+  // slash, a backslash, a control character, or is exactly . / ...
+  if (!jobConfig || typeof jobConfig.name !== 'string') return { success: false, error: 'Job name is required.' };
+  const _name = jobConfig.name.trim();
+  if (!_name) return { success: false, error: 'Job name is required.' };
+  if (/[/\\\x00-\x1f\x7f]/.test(_name) || _name === '.' || _name === '..') {
+    return { success: false, error: 'Job name must not contain / or \\ or control characters.' };
+  }
   // A job password must never reach disk in a job file: strip every
   // password field before writing, whatever the caller sent.
   if (jobConfig) {
@@ -3549,6 +3588,10 @@ async function saveJobTemplate(jobConfig) {
   const fileId = jobConfig.id || ('job-' + jobConfig.name);
   jobConfig.id = fileId;
   const jobPath = path.join(jobsDir, `${fileId}.json`);
+  // F1: the file id is job-controlled too (a forged id could carry
+  // traversal) — the template must resolve inside jobsDir, or the
+  // save is refused before anything is written.
+  if (!isPathInsideDir(jobsDir, jobPath)) return { success: false, error: 'Job name must not contain / or \\ or control characters.' };
   // Review 1b #1: a re-save (edit) must not wipe lastScheduledRun —
   // the wizard config does not carry it, so without this an edit
   // would reset the template and the job would refire after a
@@ -3591,13 +3634,27 @@ async function saveJobTemplate(jobConfig) {
     // stored id is this job's, or it carries no id and no other live
     // job shares the name. An unreadable file is left alone.
     const oldNamePath = path.join(jobsDir, `${jobConfig.name}.json`);
-    if (oldNamePath !== jobPath && fs.existsSync(oldNamePath)) {
+    // F1: resolve + require inside jobsDir before the unlink — the
+    // legacy-migration delete must never reach outside it. (The
+    // name check above already forbids traversal, so this is
+    // defence in depth; a plain legacy name still resolves inside
+    // jobsDir and unlinks exactly as before.)
+    if (oldNamePath !== jobPath && isPathInsideDir(jobsDir, oldNamePath) && fs.existsSync(oldNamePath)) {
       let ownLegacy = true;
       try {
         const old = JSON.parse(fs.readFileSync(oldNamePath, 'utf-8'));
-        const oldId = old && old.id;
-        if (oldId && oldId !== fileId) ownLegacy = false;
-        else if (!oldId && jobHistory.some(j => j.loaded && j.name === jobConfig.name && j.id !== fileId)) ownLegacy = false;
+        // F1: only a genuine legacy job template may be unlinked
+        // here — history.json / waiting.json are ARRAYS of run /
+        // wait records, not templates, so a job plain-named
+        // 'history' or 'waiting' must never delete them (that leg
+        // needs no traversal at all). A non-object or array file
+        // is left alone, exactly like an unreadable one.
+        if (!old || typeof old !== 'object' || Array.isArray(old)) ownLegacy = false;
+        else {
+          const oldId = old.id;
+          if (oldId && oldId !== fileId) ownLegacy = false;
+          else if (!oldId && jobHistory.some(j => j.loaded && j.name === jobConfig.name && j.id !== fileId)) ownLegacy = false;
+        }
       } catch (e) { ownLegacy = false; console.error(`[Main] Skipping unreadable legacy job file during save: ${oldNamePath} (${e.message})`); }
       if (ownLegacy) { try { fs.unlinkSync(oldNamePath); } catch (e) {} }
     }

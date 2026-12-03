@@ -198,6 +198,21 @@ function isBootSystemVolume(inv, vol) {
   return !!(mine && (mine.isBoot || mine.isSystem));
 }
 
+// F4: fail CLOSED. The boot/system guard can only run on a readable
+// inventory — when the inventory cannot be read (PowerShell failed,
+// empty result) the mutation is refused instead of proceeding
+// unguarded. Returns an error string, or null when the inventory
+// is usable and the volume is not boot/system. `what` is the verb
+// phrase for the message ('change the drive letter of', 'format',
+// 'extend', 'shrink').
+function guardNotBootSystem(inv, vol, what) {
+  if (!inv || inv.error || !Array.isArray(inv.partitions) || !inv.partitions.length) {
+    return 'Could not read the disk inventory — refusing to ' + what + ' without the boot/system check.';
+  }
+  if (isBootSystemVolume(inv, vol)) return 'Refusing to ' + what + ' the boot/system volume.';
+  return null;
+}
+
 // Detailed disk inventory for the Admin Disk Management screen.
 // Windows: real disks/partitions/volumes. Anywhere else:
 // { supported: false } — the caller shows "not supported here".
@@ -230,14 +245,13 @@ async function setDriveLetter(volume, newLetter) {
   // the server. The inventory records each partition's volume GUID,
   // so a letter-less GUID volume is checked by its partition flags
   // too (isBootSystemVolume matches GUID volumes, not just letters).
+  // F4: fail closed — an unreadable inventory refuses the change
+  // instead of skipping the guard.
   const inv = await listServerDisks();
-  if (!inv.error && inv.partitions && inv.partitions.length) {
-    if (isBootSystemVolume(inv, vol)) {
-      return { ok: false, error: 'Refusing to change the drive letter of the boot/system volume.' };
-    }
-    if (inv.partitions.some((p) => p.driveLetter === letter.value)) {
-      return { ok: false, error: 'Drive letter ' + letter.value + ': is already in use.' };
-    }
+  const guardErr = guardNotBootSystem(inv, vol, 'change the drive letter of');
+  if (guardErr) return { ok: false, error: guardErr };
+  if (inv.partitions.some((p) => p.driveLetter === letter.value)) {
+    return { ok: false, error: 'Drive letter ' + letter.value + ': is already in use.' };
   }
   const target = vol.kind === 'letter'
     ? 'Get-Partition -DriveLetter ' + psQuote(vol.value.replace(':', ''))
@@ -258,6 +272,12 @@ async function extendVolume(volume, sizeMB) {
     if (!sizeCheck.ok) return { ok: false, error: sizeCheck.error };
   }
   if (process.platform !== 'win32') return { ok: false, supported: false, error: SUPPORTED_ERROR };
+  // F4: the boot/system guard applies to extend too — growing the
+  // boot/system volume is a mutation of the volume Windows runs
+  // from — and it fails closed on an unreadable inventory.
+  const inv = await listServerDisks();
+  const guardErr = guardNotBootSystem(inv, vol, 'extend');
+  if (guardErr) return { ok: false, error: guardErr };
   let growBytes = null;
   if (sizeCheck) growBytes = sizeCheck.value * 1024 * 1024;
   const target = vol.kind === 'letter'
@@ -267,7 +287,6 @@ async function extendVolume(volume, sizeMB) {
   if (growBytes !== null) {
     // Resize-Partition -Size is the NEW total size, not the growth:
     // read the current size first and add the growth to it.
-    const inv = await listServerDisks();
     const cur = vol.kind === 'letter'
       ? (inv.volumes || []).find((v) => v.driveLetter === vol.value.replace(':', ''))
       : null;
@@ -287,6 +306,12 @@ async function shrinkVolume(volume, sizeMB) {
   const s = validateSizeMB(sizeMB, 'New size');
   if (!s.ok) return { ok: false, error: s.error };
   if (process.platform !== 'win32') return { ok: false, supported: false, error: SUPPORTED_ERROR };
+  // F4: the boot/system guard applies to shrink too — shrinking
+  // the volume Windows runs from can brick the server — and it
+  // fails closed on an unreadable inventory.
+  const inv = await listServerDisks();
+  const guardErr = guardNotBootSystem(inv, vol, 'shrink');
+  if (guardErr) return { ok: false, error: guardErr };
   const target = vol.kind === 'letter'
     ? 'Get-Partition -DriveLetter ' + psQuote(vol.value.replace(':', ''))
     : 'Get-Volume -UniqueId ' + psQuote(vol.value) + ' | Get-Partition';
@@ -315,11 +340,18 @@ async function createVolume(diskNumber, sizeMB, letter, filesystem, label) {
   }
   if (process.platform !== 'win32') return { ok: false, supported: false, error: SUPPORTED_ERROR };
   let sizeBytes = sizeCheck ? sizeCheck.value * 1024 * 1024 : null;
+  // F4 (same fail-closed principle): creating a partition without
+  // a readable inventory cannot check the letter or the disk, so
+  // it is refused instead of letting PowerShell fail later with a
+  // murkier error.
   const inv = await listServerDisks();
-  if (!inv.error && inv.partitions && inv.partitions.some((p) => p.driveLetter === letV.value)) {
+  if (inv.error || !Array.isArray(inv.partitions) || !inv.partitions.length || !Array.isArray(inv.disks)) {
+    return { ok: false, error: 'Could not read the disk inventory — refusing to create a volume without checking it.' };
+  }
+  if (inv.partitions.some((p) => p.driveLetter === letV.value)) {
     return { ok: false, error: 'Drive letter ' + letV.value + ': is already in use.' };
   }
-  if (!inv.error && inv.disks && !inv.disks.some((d) => d.number === disk.value)) {
+  if (!inv.disks.some((d) => d.number === disk.value)) {
     return { ok: false, error: 'No disk number ' + disk.value + ' on this server.' };
   }
   const sizeArg = sizeBytes !== null ? ' -Size ' + String(sizeBytes) : ' -UseMaximumSize';
@@ -351,11 +383,12 @@ async function formatVolume(volume, filesystem, label, quick) {
   // Refuse the boot/system volume for BOTH kinds, before branching:
   // the check used to sit inside the letter branch only, so a GUID
   // boot/system volume could be formatted. Letter behavior is
-  // unchanged — the same refusal, now shared.
+  // unchanged — the same refusal, now shared. F4: fail closed —
+  // an unreadable inventory refuses the format instead of skipping
+  // the guard.
   const inv = await listServerDisks();
-  if (!inv.error && inv.partitions && isBootSystemVolume(inv, vol)) {
-    return { ok: false, error: 'Refusing to format the boot/system volume.' };
-  }
+  const guardErr = guardNotBootSystem(inv, vol, 'format');
+  if (guardErr) return { ok: false, error: guardErr };
   if (vol.kind === 'letter') {
     const r = await execPs(
       'Format-Volume -DriveLetter ' + psQuote(vol.value.replace(':', '')) +
@@ -379,5 +412,5 @@ async function formatVolume(volume, filesystem, label, quick) {
 module.exports = {
   listServerDisks, setDriveLetter, extendVolume, shrinkVolume, createVolume, formatVolume,
   validateDriveLetter, validateVolumeId, validateSizeMB, validateDiskNumber, validateLabel, validateFilesystem,
-  parsePsDisks, findVolumePartition, isBootSystemVolume, FILESYSTEMS, SUPPORTED_ERROR,
+  parsePsDisks, findVolumePartition, isBootSystemVolume, guardNotBootSystem, FILESYSTEMS, SUPPORTED_ERROR,
 };

@@ -60,6 +60,15 @@ const DAV_AUTH_CACHE_MAX = 128;
 const MAX_JSON_BYTES = 1024 * 1024;
 const MAX_AUDIT_ENTRIES = 1000;
 
+// F6: light per-session throttle for GET /api/backup/drives —
+// listServerDrives spawns PowerShell on Windows, so the same
+// session re-reading drives inside this window gets its cached
+// answer instead of a fresh enumeration. 5s is short enough that
+// the Drives view never looks stale, long enough to blunt a
+// polling loop. The cache rides on the session object, so it dies
+// with the session (logout / expiry) and never leaks across users.
+const DRIVES_THROTTLE_MS = 5000;
+
 // --- Backup Client (Phase 2): job-config validation ---
 // The server never trusts a client-built job: every field is
 // validated here before the provider sees it. Returns { error } or
@@ -84,6 +93,16 @@ function validateBackupJobConfig(body, isUpdate) {
   const name = String(body.name == null ? '' : body.name).trim();
   if (!name) return { error: 'Job name is required.' };
   if (name.length > 128) return { error: 'Job name must be at most 128 characters.' };
+  // F1 (HIGH): a job name is also a file name on the server — the
+  // template is saved as <name>.json under jobsDir and the legacy
+  // migration unlinks <name>.json. A name with a slash or
+  // backslash (../../cloud, ..\vault, history) escapes jobsDir and
+  // deletes the server's own files, so it is rejected here, before
+  // the provider ever sees it. saveJobTemplate enforces the same
+  // rule as defence in depth. No legitimate job name contains a
+  // slash, a backslash, a control character, or is exactly . / ...
+  if (/[/\\\x00-\x1f\x7f]/.test(name)) return { error: 'Job name must not contain / or \\ or control characters.' };
+  if (name === '.' || name === '..') return { error: 'Job name must not be . or ...' };
   const source = String(body.source == null ? '' : body.source).trim();
   const destination = String(body.destination == null ? '' : body.destination).trim();
   if (!source) return { error: 'Source folder is required.' };
@@ -550,6 +569,11 @@ class CloudServer {
     this.tunnelAddress = (opts && opts.tunnelAddress) || null;
     this.backup = (opts && opts.backup) || null;
     this.backupAuditFile = (opts && opts.backupAuditFile) || null;
+    // F3: the server's Master Password gate, as seen by the Backup
+    // read endpoints. The app passes () => !isGateOpen(); without
+    // it (standalone / harness use) the gate is never locked, so
+    // reads behave exactly as before.
+    this.isBackupGateLocked = (opts && typeof opts.isBackupGateLocked === 'function') ? opts.isBackupGateLocked : (() => false);
     this._backupAuditMemory = []; // used when no audit file is configured
     // Backup Client (Phase 3): in-memory notification state. Events
     // are detected lazily, on each /api/backup/notifications fetch
@@ -632,6 +656,13 @@ class CloudServer {
       fs.writeFileSync(tmp, JSON.stringify(entries, null, 2));
       fs.renameSync(tmp, this.backupAuditFile);
     } catch (e) { this._backupAuditMemory = entries.slice(); }
+  }
+  // F3: is the server's Master Password gate locked right now?
+  // The app wires this to () => !isGateOpen(); standalone /
+  // harness servers never lock, so this is false there.
+  _backupGateLocked() {
+    try { return !!(this.isBackupGateLocked && this.isBackupGateLocked()); }
+    catch (e) { return true; } // gate state unknown: fail closed
   }
   _backupAuditAppend(entry) {
     const safe = (v) => String(v == null ? '' : v).replace(/[\r\n]+/g, ' ').slice(0, 500);
@@ -1616,6 +1647,54 @@ class CloudServer {
         catch (e) { this._sendJson(res, 400, { error: e.message }); return null; }
       };
       try {
+        // F3 (gate-check variant): while the server's Master
+        // Password gate is locked, a session authenticated BEFORE
+        // the lock must not keep live read access to server state
+        // that the locked job store no longer holds. Job and
+        // history reads already come back empty while locked (the
+        // gate blanks the in-memory store); the live reads —
+        // logs, drives, disks, explore, audit, notifications,
+        // running, one job — return the same empty shape instead.
+        // The role check still runs first, exactly as each
+        // endpoint checks it, so a forbidden role still gets 403
+        // (not a misleading empty 200). Writes are untouched:
+        // they keep their existing SERVER_LOCKED refusal in the
+        // provider. Session revocation was NOT chosen: the gate
+        // state is a single synchronous boolean, the check closes
+        // the exposure window completely, and a legitimately
+        // authenticated session working again after the server is
+        // unlocked is the same behaviour as the local UI (which
+        // also just re-reads after unlock) — revoking would force
+        // every remote client to re-login after every lock, for
+        // no additional protection while locked.
+        if (req.method === 'GET' && this._backupGateLocked()) {
+          if (parts[0] === 'audit') {
+            if (!needRole(BACKUP_ADMIN_ROLES, 'read the Audit Log')) return;
+            this._sendJson(res, 200, { entries: [] });
+            return;
+          }
+          if (BACKUP_VIEW_ROLES.indexOf(role) < 0) {
+            this._audit(ip, session.user, 'backup denied', pathname + ' — no Backup permission');
+            auditCmd('denied: view', null, null, 'refused', pathname + ' (role ' + role + ')');
+            this._sendJson(res, 403, { error: 'This user has no Backup permission. Ask the server admin to grant Backup access for this user.' });
+            return;
+          }
+          if (parts[0] === 'explore') { this._sendJson(res, 200, { path: u.searchParams.get('path') || '', entries: [], canBrowseAll: role === 'admin', absPath: null }); return; }
+          if (parts[0] === 'disks') { this._sendJson(res, 200, []); return; }
+          if (parts[0] === 'notifications') {
+            const st = this._backupNotif;
+            this._sendJson(res, 200, { events: [], latestId: 'evt-' + st.boot + '-' + st.seq, seed: false });
+            return;
+          }
+          if (parts[0] === 'jobs' && parts.length === 1) { this._sendJson(res, 200, { jobs: [], restricted: allowedKeys !== null }); return; }
+          if (parts[0] === 'jobs' && parts.length === 2) { this._sendJson(res, 404, { error: 'Job not found.' }); return; }
+          if (parts[0] === 'history') { this._sendJson(res, 200, { runs: [], total: 0 }); return; }
+          if (parts[0] === 'logs') { this._sendJson(res, 200, { lines: [] }); return; }
+          if (parts[0] === 'running') { this._sendJson(res, 200, { running: [] }); return; }
+          if (parts[0] === 'drives') { this._sendJson(res, 200, { drives: [], platform: process.platform }); return; }
+          // Unknown section while locked: fall through to the
+          // normal 404 below.
+        }
         // --- GET: explore (server folder browser) ---
         // ?path= is RELATIVE to the user's Cloud roots for
         // Operator/Viewer ('' = the virtual root, first segment =
@@ -1907,8 +1986,21 @@ class CloudServer {
             return;
           }
           if (section === 'drives') {
+            // F6: light per-session throttle — a repeat read inside
+            // DRIVES_THROTTLE_MS gets the session's cached answer
+            // instead of a fresh enumeration (PowerShell on
+            // Windows). The cache rides on the session object, so
+            // it dies with the session.
+            const now = Date.now();
+            if (session._drivesCache && (now - (session._drivesAt || 0)) < DRIVES_THROTTLE_MS) {
+              this._sendJson(res, 200, session._drivesCache);
+              return;
+            }
             const drives = await backupDrives.listServerDrives();
-            this._sendJson(res, 200, { drives, platform: process.platform });
+            const payload = { drives, platform: process.platform };
+            session._drivesAt = now;
+            session._drivesCache = payload;
+            this._sendJson(res, 200, payload);
             return;
           }
           if (!this.backup || typeof this.backup.listJobs !== 'function') {

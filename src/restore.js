@@ -611,13 +611,40 @@ class RestoreEngine {
         if (dstAbs === srcAbs || dstAbs.startsWith(srcAbs + path.sep)) {
           throw new Error('Cannot restore into the backup folder itself.');
         }
+        // F2: the realpath containment root for the plain-copy walk
+        // — the same realpath-parent rule the ZIP path uses.
+        // restoreDir itself may be reached through a symlink; the
+        // guard is relative to where it really is.
+        const realBase = fs.realpathSync(restoreDir);
         const walk = async (dir) => {
           for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
             const src = path.join(dir, entry.name);
             const rel = path.relative(zipPath, src);
             const dest = path.join(restoreDir, rel);
             try {
-              if (entry.isDirectory()) { fs.mkdirSync(dest, { recursive: true }); await walk(src); }
+              if (entry.isDirectory()) {
+                // F2: a pre-existing symlink (or junction) inside
+                // the restore target must not redirect the restore
+                // outside it. The parent must already resolve
+                // inside the target, and an existing destination
+                // must resolve inside it too and really be a
+                // directory — otherwise the whole subtree is
+                // skipped with an error, like the ZIP path skips
+                // an unsafe entry.
+                let dirOk = true;
+                try {
+                  const realParent = fs.realpathSync(path.dirname(dest));
+                  if (realParent !== realBase && !realParent.startsWith(realBase + path.sep)) dirOk = false;
+                  else if (fs.existsSync(dest)) {
+                    const realDest = fs.realpathSync(dest);
+                    if ((realDest !== realBase && !realDest.startsWith(realBase + path.sep)) || !fs.statSync(realDest).isDirectory()) dirOk = false;
+                  }
+                } catch (e) { dirOk = false; }
+                if (!dirOk) {
+                  result.errors.push('Skipped unsafe path: ' + rel);
+                  prog.bump(rel);
+                } else { fs.mkdirSync(dest, { recursive: true }); await walk(src); }
+              }
               else if (entry.isSymbolicLink()) { result.errors.push('Skipped symbolic link: ' + rel); prog.bump(rel); }
               else if (rel === MANIFEST_NAME) {
                 // The integrity manifest is metadata, not user data —
@@ -626,10 +653,30 @@ class RestoreEngine {
               }
               else {
                 fs.mkdirSync(path.dirname(dest), { recursive: true });
+                // F2: resolve the parent and check the real location
+                // before writing — the same guard the ZIP path uses.
+                // A pre-existing symlink inside the restore target
+                // must not redirect this write outside it. The file
+                // is written through its real parent, never the
+                // lexical path.
+                let writeDest = dest;
+                try {
+                  const realParent = fs.realpathSync(path.dirname(dest));
+                  if (realParent !== realBase && !realParent.startsWith(realBase + path.sep)) {
+                    result.errors.push('Skipped unsafe path: ' + rel);
+                    prog.bump(rel);
+                    continue;
+                  }
+                  writeDest = path.join(realParent, path.basename(dest));
+                } catch (e) {
+                  result.errors.push('Failed to restore ' + rel + ': ' + e.message);
+                  prog.bump(rel);
+                  continue;
+                }
                 // Copy to a temp file, verify against the manifest,
                 // then rename: a corrupt backup file must never
                 // overwrite a good file at the destination.
-                const tmp = tempPathFor(dest);
+                const tmp = tempPathFor(writeDest);
                 const copied = await copyFileHashed(src, tmp);
                 if (manifest) {
                   const want = manifest.files[rel.replace(/\\/g, '/')];
@@ -647,22 +694,22 @@ class RestoreEngine {
                     // which case the good file there is left alone.
                     // A failed rename must not leave the temp file
                     // behind: remove it and report the error.
-                    if (!skipIfExists(tmp, dest, rel.replace(/\\/g, '/'))) {
-                      try { fs.renameSync(tmp, dest); } catch (e) {
+                    if (!skipIfExists(tmp, writeDest, rel.replace(/\\/g, '/'))) {
+                      try { fs.renameSync(tmp, writeDest); } catch (e) {
                         unlinkWithRetry(tmp);
                         throw e;
                       }
-                      if (opts.chainWritten) opts.chainWritten.add(path.resolve(dest));
+                      if (opts.chainWritten) opts.chainWritten.add(path.resolve(writeDest));
                       result.files_restored++; result.files_verified++; result.total_bytes += copied.size;
                     }
                   }
                 } else {
-                  if (!skipIfExists(tmp, dest, rel.replace(/\\/g, '/'))) {
-                    try { fs.renameSync(tmp, dest); } catch (e) {
+                  if (!skipIfExists(tmp, writeDest, rel.replace(/\\/g, '/'))) {
+                    try { fs.renameSync(tmp, writeDest); } catch (e) {
                       unlinkWithRetry(tmp);
                       throw e;
                     }
-                    if (opts.chainWritten) opts.chainWritten.add(path.resolve(dest));
+                    if (opts.chainWritten) opts.chainWritten.add(path.resolve(writeDest));
                     result.files_restored++; result.total_bytes += copied.size;
                   }
                 }
