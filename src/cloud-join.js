@@ -467,6 +467,12 @@ function attachJoinRoutes(cloudServer, opts) {
       || (req.method === 'POST' && pathname === '/api/wg-join-cancel');
     if (!isJoin) return origHandle(req, res);
     const send = (code, obj) => { try { cloudServer._sendJson(res, code, obj); } catch (e) {} };
+    // LAN-only (Phase 3): the join routes bypass origHandle, so
+    // they need the same door check the Cloud app gets in _handle
+    // — a Cloud app in Local mode refuses non-LAN join requests
+    // before auth, exactly like its login. (In WireGuard mode the
+    // gate never fires: _localSourceAllowed is true off-Local.)
+    if (typeof cloudServer._localSourceAllowed === 'function' && !cloudServer._localSourceAllowed(req, 'cloud')) { send(403, { error: 'This server only accepts clients on the same network (Local mode).' }); return; }
     try {
       const session = cloudServer._auth(req);
       if (!session) { send(401, { error: 'Not signed in.' }); return; }

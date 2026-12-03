@@ -293,6 +293,72 @@ function lanIPs() {
   return out;
 }
 
+// LAN-only gate (Phase 3, 2026-12-03 — Mohamed: Local = LAN ONLY).
+// The two apps share ONE listener on one bind (0.0.0.0, or the tunnel
+// address when an app is in WireGuard mode), so Local cannot be
+// enforced by binding: the listener cannot hold a different bind per
+// app, and binding one LAN address would break multi-interface
+// machines. Instead each app refuses non-LAN sources at its own
+// door (_localSourceAllowed, called from _handle): an app in Local
+// mode answers only to clients on one of this machine's LAN subnets.
+// What counts as LAN: an IPv4 address in the same subnet as one of
+// this machine's non-internal interfaces (netmask-compared, so a
+// second interface's subnet counts too). NOT LAN: the rest of
+// 127.0.0.0/8, Tailscale 100.x, WireGuard tunnel addresses, public
+// IPs, and any IPv6 address except the single loopback ::1.
+// LOOPBACK: exactly 127.0.0.1 is allowed, because in-app flows need
+// it — the media proxy fetches upstream DAV with the saved record's
+// host (cloud-media-proxy.js), and a saved client record may point
+// at 127.0.0.1/localhost (main.js localServerHosts). 127.0.0.2 and
+// every other 127.x address are refused. ::1 is the IPv6 loopback
+// single address, listed for completeness (unreachable on today's
+// IPv4-only listener, allowed if the bind ever goes dual-stack).
+// The source is always the SOCKET address (_clientIP, no
+// X-Forwarded-For — a client-sent header must never widen the LAN).
+function _ipv4Int(ip) {
+  const parts = String(ip).split('.');
+  if (parts.length !== 4) return null;
+  let n = 0;
+  for (const p of parts) {
+    if (!/^\d{1,3}$/.test(p)) return null;
+    const v = parseInt(p, 10);
+    if (v > 255) return null;
+    n = (n * 256 + v) >>> 0;
+  }
+  return n;
+}
+
+function lanSubnets() {
+  const out = [];
+  try {
+    const ifs = os.networkInterfaces();
+    for (const name of Object.keys(ifs)) {
+      for (const a of ifs[name] || []) {
+        if (a.family !== 'IPv4' || a.internal) continue;
+        const addr = _ipv4Int(a.address);
+        if (addr === null) continue;
+        // A missing netmask means "this host only" (/32).
+        const mask = a.netmask ? _ipv4Int(a.netmask) : 0xFFFFFFFF;
+        if (mask === null) continue;
+        out.push({ address: a.address, netmask: a.netmask || '255.255.255.255', network: (addr & mask) >>> 0, mask: mask >>> 0 });
+      }
+    }
+  } catch (e) {}
+  return out;
+}
+
+function isLanSource(ip) {
+  let v = String(ip || '').trim().toLowerCase().replace(/^::ffff:/, '');
+  if (v === '127.0.0.1' || v === '::1') return true;
+  const n = _ipv4Int(v);
+  if (n === null) return false;
+  if (n >>> 24 === 127) return false; // the rest of 127.0.0.0/8
+  for (const s of lanSubnets()) {
+    if (((n & s.mask) >>> 0) === s.network) return true;
+  }
+  return false;
+}
+
 // Public IP, asked from an external service on demand (5s timeout).
 // Returns null when it cannot be determined.
 function detectPublicIP() {
@@ -326,8 +392,11 @@ class CloudServer {
   //   Used ONLY when an active app is in 'wireguard' mode; see
   //   _combinedBindAddress() (the shared listener binds the tunnel
   //   address ONLY then — Normal / Tailscale / Local all bind
-  //   0.0.0.0, unchanged: LAN, DDNS and Tailscale clients all
-  //   reach it the way they always did).
+  //   0.0.0.0. That bind is NOT the whole story for Local: a Local
+  //   app refuses non-LAN sources at its own door (LAN-only gate,
+  //   Phase 3 — see _localSourceAllowed), so DDNS / Tailscale
+  //   clients reach a Normal app the way they always did, but never
+  //   a Local one.
   //   backupApp: the Backup server app — a BackupServer instance,
   //   or a () => BackupServer lazy getter (main passes the getter:
   //   the Backup server is created after the Cloud server, so the
@@ -419,6 +488,22 @@ class CloudServer {
     const backupWg = backupOn && backupMode === 'wireguard';
     const forcedBy = (this.bindAddress === '0.0.0.0') ? null
       : (cloudWg && backupWg) ? 'both' : cloudWg ? 'cloud' : backupWg ? 'backup' : null;
+    // LAN-only (Phase 3): per-app Local restriction, mode-based, so
+    // the server pages can show it. lanOnly says the app's MODE is
+    // Local (its requests are LAN-gated at the door — see
+    // _localSourceAllowed); listenerLanOnly says the LISTENER as a
+    // whole only serves Local apps right now (every ON app is in
+    // Local mode and at least one app is on) — that is what the
+    // Local tab's bind line reports, since the tab describes the
+    // shared listener, not one app. The Cloud mode is normalized
+    // (trim + lowercase) here, as the Backup side already does in
+    // accessMode(): a hand-edited ' Local ' is still LAN-gated
+    // (fail-closed direction). The BIND itself still uses the raw
+    // Cloud mode string (Phase 2 report-only item 5, untouched).
+    const cloudLocal = cloudMode.trim().toLowerCase() === 'local';
+    const backupLocal = backupMode === 'local';
+    const anyOn = !!(this.cloudAppOn || backupOn);
+    const listenerLanOnly = anyOn && (!this.cloudAppOn || cloudLocal) && (!backupOn || backupLocal);
     return {
       listenAddress: this.bindAddress,
       forcedBy: forcedBy,
@@ -426,7 +511,45 @@ class CloudServer {
       backupMode: backupMode,
       cloudOn: !!this.cloudAppOn,
       backupOn: backupOn,
+      lanOnly: { cloud: cloudLocal, backup: backupLocal },
+      listenerLanOnly: listenerLanOnly,
     };
+  }
+
+  // This app's access mode, normalized (trim + lowercase). The
+  // Cloud config string is normalized here only — the bind decision
+  // still uses the raw string (Phase 2 item 5, untouched).
+  _localMode(app) {
+    if (app === 'backup') {
+      const b = this._getBackupApp();
+      return (b && typeof b.accessMode === 'function') ? b.accessMode() : 'local';
+    }
+    return String((this._serverCfg().accessMode) || 'normal').trim().toLowerCase();
+  }
+
+  // LAN-only gate (Phase 3): true when this request may reach the
+  // named app. An app NOT in Local mode is unaffected (always
+  // true); an app in Local mode admits only LAN clients — refused
+  // requests never reach login, auth, DAV or any endpoint, so a
+  // non-LAN client cannot even learn whether a user exists. The
+  // gate runs AFTER the app's on/off check in _handle, so an off
+  // app still answers 503 (not 403) as before.
+  // BOTH ends of the socket are checked, because the source alone
+  // cannot see which local address the client aimed at: a client
+  // on this machine connecting to 127.0.0.2 carries source
+  // 127.0.0.1 (the kernel picks the primary loopback address), so
+  // a source-only check would still let "login via 127.0.0.2"
+  // through. The destination must therefore ALSO be the LAN (or
+  // exactly 127.0.0.1): a connection aimed at 127.0.0.2, a public
+  // IP, a 100.x address or a tunnel address is refused even when
+  // its source looks local. Legitimate flows all aim at a LAN
+  // address or 127.0.0.1 (LAN clients, the media proxy upstream,
+  // saved localhost records), so none of them trips the
+  // destination check.
+  _localSourceAllowed(req, app) {
+    if (this._localMode(app) !== 'local') return true;
+    const sock = req.socket || {};
+    return isLanSource(this._clientIP(req)) && isLanSource(sock.localAddress || '');
   }
 
   // The Cloud app's on/off flag, resynced to reality: false whenever
@@ -737,14 +860,22 @@ class CloudServer {
   // BIND DECISION (recorded here, 2026-12-03): the listener bind
   // respects the MOST RESTRICTIVE ACTIVE mode of the two apps.
   // WireGuard mode binds the tunnel address ONLY; Normal /
-  // Tailscale / Local all bind 0.0.0.0 (Local IS the LAN — same
-  // bind as Normal, only the client addressing differs: the LAN
-  // IP, no internet / VPN / port-forward). So: if EITHER active
-  // app is in WireGuard mode -> bind the tunnel address (fail
-  // closed with no tunnel address, exactly as the Cloud server did
-  // alone); otherwise bind 0.0.0.0. An OFF app contributes no
-  // mode. The port is always the Cloud port (default 8443); the
-  // Backup app has no port of its own.
+  // Tailscale / Local all bind 0.0.0.0. So: if EITHER active app is
+  // in WireGuard mode -> bind the tunnel address (fail closed with
+  // no tunnel address, exactly as the Cloud server did alone);
+  // otherwise bind 0.0.0.0. An OFF app contributes no mode. The
+  // port is always the Cloud port (default 8443); the Backup app
+  // has no port of its own.
+  //
+  // LOCAL IS LAN-ONLY (Phase 3, 2026-12-03 — Mohamed's decision):
+  // the 0.0.0.0 bind above does NOT mean a Local app answers the
+  // world. A Local app refuses non-LAN clients at its own door
+  // (_localSourceAllowed in _handle, per app, per request): only
+  // clients on this machine's LAN subnets, AIMED at a LAN address
+  // or exactly 127.0.0.1 — plus exactly 127.0.0.1 as the source
+  // for in-app flows (media proxy, saved localhost records) — ever
+  // reach a Local app's login or endpoints. A Normal / Tailscale /
+  // WireGuard app is unaffected by the other app's Local gate.
   //
   //   start()           — the Cloud app turns on (+ listener up /
   //                       rebinds to the combined bind).
@@ -1137,6 +1268,11 @@ class CloudServer {
     if (pathname === '/api/backup/login' || pathname === '/api/backup/logout' || pathname.startsWith('/api/backup/')) {
       const b = this._getBackupApp();
       if (!b || typeof b.isAppOn !== 'function' || !b.isAppOn()) { this._sendJson(res, 503, { error: 'Backup server is not running.' }); return; }
+      // LAN-only (Phase 3): a Backup app in Local mode refuses
+      // non-LAN sources before login or any endpoint (403, never a
+      // login success). Checked after the on/off gate, so an off
+      // app still answers 503 as before.
+      if (!this._localSourceAllowed(req, 'backup')) { this._sendJson(res, 403, { error: 'This server only accepts clients on the same network (Local mode).' }); return; }
       await b.handleBackup(req, res, ip);
       return;
     }
@@ -1145,6 +1281,11 @@ class CloudServer {
     // because the Backup app is on). Fail-closed AND: both the live
     // switch and the saved flag must say on.
     if (!this.cloudAppOn || !this._serverCfg().enabled) { this._sendJson(res, 503, { error: 'Cloud server is not running.' }); return; }
+
+    // LAN-only (Phase 3): a Cloud app in Local mode refuses
+    // non-LAN sources before login, DAV or any endpoint (403).
+    // Same placement as the Backup gate: after the on/off gate.
+    if (!this._localSourceAllowed(req, 'cloud')) { this._sendJson(res, 403, { error: 'This server only accepts clients on the same network (Local mode).' }); return; }
 
     if (req.method === 'POST' && pathname === '/api/login') {
       // 2026-11-30: a 429 used to leave NO audit line, so lockout
@@ -2188,4 +2329,4 @@ class CloudServer {
   }
 }
 
-module.exports = { CloudServer, defaultServerConfig, ensureCert, certSans, certCoversHost, certNeedsRegen, certIsCA, fingerprintOfCertPem, hashPassword, verifyPassword, verifyPasswordDetailed, lanIPs, detectPublicIP, MAX_UPLOAD_BYTES };
+module.exports = { CloudServer, defaultServerConfig, ensureCert, certSans, certCoversHost, certNeedsRegen, certIsCA, fingerprintOfCertPem, hashPassword, verifyPassword, verifyPasswordDetailed, lanIPs, lanSubnets, isLanSource, detectPublicIP, MAX_UPLOAD_BYTES };

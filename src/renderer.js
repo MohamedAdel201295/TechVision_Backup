@@ -1747,10 +1747,21 @@
   // inherits it — the admin sees which app forced it and why the
   // other app's reachability changed. Switching that app's mode
   // back restores the other app; nothing is weakened silently.
-  function bindListenText(bindInfo, port) {
+  // LAN-only (Phase 3): the listener still binds 0.0.0.0, but an
+  // app in Local mode answers only to the LAN (plus this computer
+  // itself, 127.0.0.1) — so the 0.0.0.0 line must say LAN-only,
+  // not "all addresses", when it describes a LAN-gated app.
+  // `lanOnly` is per line: the Cloud page passes the Cloud app's
+  // flag, the Backup page the Backup app's, and the Local tab the
+  // listener-wide flag (every ON app Local) — the tab describes
+  // the shared listener, not one app.
+  function bindListenText(bindInfo, port, lanOnly) {
     if (!bindInfo || !bindInfo.listenAddress) return 'Listener is down — start a server to bring it up.';
     var p = String(port || 8443);
-    if (bindInfo.listenAddress === '0.0.0.0') return 'Listening on all addresses (0.0.0.0:' + p + ') — reachable on the LAN and, in Normal mode, from outside.';
+    if (bindInfo.listenAddress === '0.0.0.0') {
+      if (lanOnly) return 'Listening on 0.0.0.0:' + p + ' — LAN-only: this server answers only to computers on the same network (plus this computer itself, 127.0.0.1). Computers outside the LAN are refused.';
+      return 'Listening on all addresses (0.0.0.0:' + p + ') — reachable on the LAN and, in Normal mode, from outside.';
+    }
     var who = bindInfo.forcedBy === 'both' ? 'Both servers are' : bindInfo.forcedBy === 'backup' ? 'The Backup server is' : 'The Cloud server is';
     return 'Listening on ' + bindInfo.listenAddress + ':' + p + ' only — ' + who + ' in WireGuard mode, so this server is reachable only inside the tunnel too. Switch that server back to Local, Normal or Tailscale to reach it on the LAN again.';
   }
@@ -1783,7 +1794,7 @@
         : 'Not running — start the Cloud or Backup server first.';
     }
     var fp = $('cloudLocalFingerprint'); if (fp) fp.textContent = s.fingerprint || '—';
-    var bl = $('cloudLocalBindLine'); if (bl) bl.textContent = bindListenText(s.bindInfo, s.port);
+    var bl = $('cloudLocalBindLine'); if (bl) bl.textContent = bindListenText(s.bindInfo, s.port, s.bindInfo && s.bindInfo.listenerLanOnly);
     var btn = $('cloudLocalConnectBtn'); if (btn) btn.disabled = !listening || !ips.length;
   }
 
@@ -1801,7 +1812,7 @@
         ? ('Listening on port ' + (s.port || 8443) + ' — ' + (s.users || []).length + ' user(s)' + (s.fingerprint ? ' — fingerprint ' + s.fingerprint.slice(0, 16) + '…' : ''))
         : 'Not running';
     }
-    var bl = $('cloudBindLine'); if (bl) bl.textContent = bindListenText(s.bindInfo, s.port);
+    var bl = $('cloudBindLine'); if (bl) bl.textContent = bindListenText(s.bindInfo, s.port, s.bindInfo && s.bindInfo.lanOnly && s.bindInfo.lanOnly.cloud);
     var en = $('cloudServerEnabled'); if (en) en.checked = !!s.enabled;
     var port = $('cloudServerPort'); if (port) port.value = String(s.port || 8443);
     var dd = $('cloudServerDdns'); if (dd) dd.value = s.ddnsHostname || '';
@@ -2062,7 +2073,7 @@
         ? ('Listening on port ' + (s.port || 8443) + ' — ' + (s.users || []).length + ' user(s)')
         : 'Not running';
     }
-    var bl = $('bsBindLine'); if (bl) bl.textContent = bindListenText(s.bindInfo, s.port);
+    var bl = $('bsBindLine'); if (bl) bl.textContent = bindListenText(s.bindInfo, s.port, s.bindInfo && s.bindInfo.lanOnly && s.bindInfo.lanOnly.backup);
     var en = $('bsEnabled'); if (en) en.checked = !!s.enabled;
     var pd = $('bsPortDisplay'); if (pd) pd.textContent = String(s.port || 8443);
     var dd = $('bsDdns'); if (dd) dd.textContent = s.ddnsHostname || '—';
