@@ -1029,6 +1029,12 @@
     if (fullBox) fullBox.style.display = isFull ? '' : 'none';
     list.style.display = isFull ? 'none' : '';
     if (isFull) { loadFullLog(); if (empty) empty.style.display = 'none'; return; }
+    // Server audit tabs (2026-12-04): the Audit Log cards moved
+    // off the Server pages and live here now — Backup Server Audit
+    // + Cloud Server Audit, newest first, same row presentation
+    // as the old Cloud card. The recording is untouched (the
+    // servers still append to backup-audit.json / cloud-audit.json).
+    if (currentLogTab === 'cloud-audit' || currentLogTab === 'backup-audit') { renderLogAudit(currentLogTab); return; }
     var runs = collectRuns();
     var items = [];
     if (currentLogTab === 'today') {
@@ -1076,6 +1082,86 @@
     items.forEach(function (it) {
       var status = it.waiting ? 'WAITING' : null;
       list.appendChild(runRow(it, status));
+    });
+  }
+  // Server audit tabs: one cache per server, throttled to one IPC
+  // read per 30s — the Logs view re-renders every 10s while open,
+  // so without this every refresh would re-read the audit file.
+  var logAuditCache = {
+    cloud: { entries: null, loadedAt: 0, loading: false },
+    backup: { entries: null, loadedAt: 0, loading: false },
+  };
+  function renderLogAudit(tab) {
+    var which = tab === 'backup-audit' ? 'backup' : 'cloud';
+    var list = $('logsList'); var empty = $('logsEmptyState'); var emptyText = $('logsEmptyText');
+    if (!list) return;
+    var cache = logAuditCache[which];
+    if (emptyText) emptyText.textContent = 'No audit entries recorded yet.';
+    if (!cache.entries && !cache.loading) {
+      cache.loading = true;
+      var apiFn = api ? (which === 'backup' ? api.backupGetAudit : api.cloudGetAudit) : null;
+      if (!apiFn || typeof apiFn !== 'function') {
+        cache.loading = false;
+        list.innerHTML = '';
+        var na = document.createElement('div');
+        na.className = 'cloud-muted';
+        na.textContent = 'Audit API is not available.';
+        list.appendChild(na);
+        if (empty) empty.style.display = 'none';
+        return;
+      }
+      apiFn().then(function (r) {
+        cache.loading = false;
+        if (r && r.success) { cache.entries = r.entries || []; cache.loadedAt = Date.now(); }
+        if (currentLogTab === tab) renderLogs(tab);
+      }).catch(function () {
+        cache.loading = false;
+        if (currentLogTab === tab) renderLogs(tab);
+      });
+    }
+    if (cache.entries && (Date.now() - cache.loadedAt) >= 30000 && !cache.loading) {
+      // Cache expired: re-read in the background, keep showing the
+      // previous list until the fresh one lands.
+      cache.loading = true;
+      var refreshFn = api ? (which === 'backup' ? api.backupGetAudit : api.cloudGetAudit) : null;
+      if (refreshFn && typeof refreshFn === 'function') {
+        refreshFn().then(function (r) {
+          cache.loading = false;
+          if (r && r.success) { cache.entries = r.entries || []; cache.loadedAt = Date.now(); }
+          if (currentLogTab === tab) renderLogs(tab);
+        }).catch(function () {
+          cache.loading = false;
+          if (currentLogTab === tab) renderLogs(tab);
+        });
+      } else cache.loading = false;
+    }
+    // Silent background refresh: same entries means the DOM is
+    // left alone — no flash, no scroll jump.
+    var sig = tab + '|' + (cache.entries ? cache.entries.map(function (e) { return (e.ts || '') + '|' + (e.user || '') + '|' + (e.action || '') + '|' + (e.result || '') + '|' + (e.detail || ''); }).join('\n') : (cache.loading ? 'loading' : 'unloaded'));
+    if (sig === lastLogsSig) {
+      if (empty) empty.style.display = cache.entries && cache.entries.length ? 'none' : 'block';
+      return;
+    }
+    lastLogsSig = sig;
+    list.innerHTML = '';
+    if (!cache.entries) {
+      if (empty) empty.style.display = 'none';
+      var loading = document.createElement('div');
+      loading.className = 'cloud-muted';
+      loading.textContent = cache.loading ? 'Loading…' : 'Could not load the Audit Log.';
+      list.appendChild(loading);
+      return;
+    }
+    if (!cache.entries.length) { if (empty) empty.style.display = 'block'; return; }
+    if (empty) empty.style.display = 'none';
+    // Same row presentation as the old Cloud card: time — user —
+    // action — result — detail. Entries arrive newest first.
+    cache.entries.forEach(function (e) {
+      var row = document.createElement('div');
+      row.className = 'job-meta';
+      row.style.cssText = 'padding:4px 0;border-top:1px solid var(--border);';
+      row.textContent = (e.ts ? formatDate(e.ts) : '—') + ' — ' + (e.user || '—') + ' — ' + (e.action || '—') + ' — ' + (e.result || '—') + (e.detail ? ' — ' + e.detail : '');
+      list.appendChild(row);
     });
   }
   async function loadFullLog() {
@@ -1832,73 +1918,6 @@
     // The edited user vanished (deleted from another view): close
     // the form instead of editing a ghost.
     if (cloudEditingUser && !(users || []).some(function (x) { return x.name === cloudEditingUser; })) closeCloudUserEdit();
-    // Cloud Audit Log (Phase 4): lockouts + mode changes, loaded
-    // with the Server panel — throttled inside loadCloudAudit.
-    loadCloudAudit();
-  }
-
-  /* Cloud Audit Log (Phase 4): the persistent admin audit for the
-     Cloud app — login lockouts (one entry per lockout, never per
-     429) and access-mode switches. Same entry shape as the Backup
-     Audit Log, newest first. The card is built here (no new
-     markup in index.html) and reuses the page's own classes, so
-     the Server panel keeps its design; the list shows the latest
-     8 so the panel stays compact. */
-  var cloudAuditEntries = null;
-  var cloudAuditLoading = false;
-  var cloudAuditLoadedAt = 0;
-  async function loadCloudAudit() {
-    if (!api || typeof api.cloudGetAudit !== 'function') return;
-    if (cloudAuditLoading) return;
-    if (cloudAuditEntries && (Date.now() - cloudAuditLoadedAt) < 30000) { renderCloudAudit(); return; }
-    cloudAuditLoading = true;
-    try {
-      var r = await api.cloudGetAudit();
-      if (r && r.success) { cloudAuditEntries = r.entries || []; cloudAuditLoadedAt = Date.now(); }
-    } catch (e) { /* keep the previous list; the card says so */ }
-    cloudAuditLoading = false;
-    renderCloudAudit();
-  }
-  function renderCloudAudit() {
-    var panel = $('cloudServerPanel'); if (!panel) return;
-    var card = $('cloudAuditCard');
-    if (!card) {
-      card = document.createElement('div');
-      card.className = 'card cloud-section';
-      card.id = 'cloudAuditCard';
-      panel.appendChild(card);
-    }
-    card.innerHTML = '';
-    var title = document.createElement('h3');
-    title.style.cssText = 'margin:0 0 4px;font-size:14px;';
-    title.textContent = 'Audit Log — lockouts and mode changes' + (cloudAuditEntries ? ' (' + cloudAuditEntries.length + ')' : '');
-    card.appendChild(title);
-    var note = document.createElement('p');
-    note.className = 'cloud-muted';
-    note.style.cssText = 'margin:0 0 8px;';
-    note.textContent = 'Recorded on this server: who was locked out, and when the access mode changed. Passwords are never written here.';
-    card.appendChild(note);
-    if (!cloudAuditEntries) {
-      var loading = document.createElement('div');
-      loading.className = 'cloud-muted';
-      loading.textContent = cloudAuditLoading ? 'Loading…' : 'Could not load the Audit Log.';
-      card.appendChild(loading);
-      return;
-    }
-    if (!cloudAuditEntries.length) {
-      var empty = document.createElement('div');
-      empty.className = 'cloud-muted';
-      empty.textContent = 'No lockouts or mode changes recorded yet.';
-      card.appendChild(empty);
-      return;
-    }
-    cloudAuditEntries.slice(0, 8).forEach(function (e) {
-      var row = document.createElement('div');
-      row.className = 'job-meta';
-      row.style.cssText = 'padding:4px 0;border-top:1px solid var(--border);';
-      row.textContent = (e.ts ? formatDate(e.ts) : '—') + ' — ' + (e.user || '—') + ' — ' + (e.action || '—') + ' — ' + (e.result || '—') + (e.detail ? ' — ' + e.detail : '');
-      card.appendChild(row);
-    });
   }
 
   // --- Edit user form (Server tab) ---

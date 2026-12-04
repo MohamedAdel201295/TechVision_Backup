@@ -141,6 +141,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // its own login, its own audit. Shares the Cloud listener (port
   // 8443, one cert) but nothing else.
   backupServerGetConfig: () => ipcRenderer.invoke('backup-server-get-config'),
+  backupGetAudit: () => ipcRenderer.invoke('backup-get-audit'),
   backupServerSave: (cfg) => ipcRenderer.invoke('backup-server-save', cfg),
   backupServerStart: () => ipcRenderer.invoke('backup-server-start'),
   backupServerStop: () => ipcRenderer.invoke('backup-server-stop'),

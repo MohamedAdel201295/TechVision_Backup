@@ -1014,15 +1014,11 @@ body[data-theme="light"] .log-box { background: #0f1e2e; }
    rows stay one line tall. */
 .vpn-devices .vpn-peer .btn { padding: 6px 10px; font-size: 12px; }
 @media (min-width: 981px) {
-  /* Cloud server: status + users in the left column, settings
-     spanning both rows on the right. minmax(0, …) keeps the column
-     split fixed — without it a wide card (e.g. the 3-button seg
-     control) hogs the free space and squeezes the other column. */
-  #cloudServerPanel.cloud-server-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; grid-template-areas: "status settings" "users settings"; align-items: start; }
-  #cloudServerPanel.cloud-server-grid > .card { margin-bottom: 0; }
-  #cloudServerPanel .cloud-server-status { grid-area: status; }
-  #cloudServerPanel .cloud-server-settings { grid-area: settings; }
-  #cloudServerPanel .cloud-server-users { grid-area: users; }
+  /* Cloud server: single-column stacked full-width cards, like
+     the Backup Server page (status / settings / users in DOM
+     order). No grid here on purpose: the panel used to be two
+     columns (status + users left, settings right) and the restyle
+     (2026-12-04) matched it to the Backup Server layout. */
   /* Cloud client: the add-server fields pair up, two per row. */
   .cloud-form-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 16px; }
   .cloud-form-grid .field { margin-bottom: 8px; }
@@ -1191,7 +1187,6 @@ body[data-theme="light"] .log-box { background: #0f1e2e; }
   .toggle-row .t-label, .toggle-row .t-sub { line-height: 1.3; }
   .vpn-peer { padding: 6px 12px; margin-bottom: 4px; }
   #cloudServerPanel .card { padding: 8px 12px; }
-  #cloudServerPanel.cloud-server-grid { gap: 8px; }
 }
 
 /* ---------- Backup Client (Phase 1) ---------- */

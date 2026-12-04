@@ -4288,6 +4288,20 @@ ipcMain.handle('cloud-get-audit', async () => {
   }
 });
 
+// Backup Audit Log (2026-12-04): the persistent admin audit for
+// the Backup app — job create/edit/delete/run, disk ops, mode
+// changes, lockouts. Same shape and cap as the Cloud audit, read
+// back for the Logs view (local admin only, behind the entry
+// gate); the recording itself is untouched.
+ipcMain.handle('backup-get-audit', async () => {
+  if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
+  try {
+    return { success: true, entries: getBackupServer().readBackupAudit(500) };
+  } catch (e) {
+    return { success: false, error: e && e.message ? e.message : 'Could not read the Backup Audit Log.' };
+  }
+});
+
 ipcMain.handle('cloud-server-save', async (event, opts) => {
   // Entry gate (Problem 5): no saved state before the master password.
   if (!isGateOpen()) return { success: false, error: 'GATE_LOCKED' };
