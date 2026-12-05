@@ -1014,15 +1014,11 @@ body[data-theme="light"] .log-box { background: #0f1e2e; }
    rows stay one line tall. */
 .vpn-devices .vpn-peer .btn { padding: 6px 10px; font-size: 12px; }
 @media (min-width: 981px) {
-  /* Cloud server: status + users in the left column, settings
-     spanning both rows on the right. minmax(0, …) keeps the column
-     split fixed — without it a wide card (e.g. the 3-button seg
-     control) hogs the free space and squeezes the other column. */
-  #cloudServerPanel.cloud-server-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; grid-template-areas: "status settings" "users settings"; align-items: start; }
-  #cloudServerPanel.cloud-server-grid > .card { margin-bottom: 0; }
-  #cloudServerPanel .cloud-server-status { grid-area: status; }
-  #cloudServerPanel .cloud-server-settings { grid-area: settings; }
-  #cloudServerPanel .cloud-server-users { grid-area: users; }
+  /* Cloud server: single-column stacked full-width cards, like
+     the Backup Server page (status / settings / users in DOM
+     order). No grid here on purpose: the panel used to be two
+     columns (status + users left, settings right) and the restyle
+     (2026-12-04) matched it to the Backup Server layout. */
   /* Cloud client: the add-server fields pair up, two per row. */
   .cloud-form-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 16px; }
   .cloud-form-grid .field { margin-bottom: 8px; }
@@ -1191,5 +1187,29 @@ body[data-theme="light"] .log-box { background: #0f1e2e; }
   .toggle-row .t-label, .toggle-row .t-sub { line-height: 1.3; }
   .vpn-peer { padding: 6px 12px; margin-bottom: 4px; }
   #cloudServerPanel .card { padding: 8px 12px; }
-  #cloudServerPanel.cloud-server-grid { gap: 8px; }
 }
+
+/* ---------- Backup Client (Phase 1) ---------- */
+.bc-log-list { font-family: monospace; font-size: 12px; line-height: 1.5; max-height: 320px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; }
+.bc-log-list div { padding: 1px 0; border-bottom: 1px solid var(--border); }
+.bc-drive-bar { height: 8px; border-radius: 4px; background: var(--surface-3); overflow: hidden; min-width: 90px; }
+.bc-drive-fill { height: 100%; border-radius: 4px; background: var(--success); }
+.bc-drive-fill.warn { background: var(--warning); }
+.bc-drive-fill.crit { background: var(--danger); }
+.bc-warn-text { color: var(--warning); font-size: 12px; }
+.bc-crit-text { color: var(--danger); font-size: 12px; }
+.bc-note { color: var(--muted); font-size: 13px; margin: 0 0 10px; }
+.bc-table tbody tr { cursor: default; }
+.bc-table tbody tr:hover { background: transparent; }
+
+/* ---------- Backup Client (Phase 2) ---------- */
+.bc-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.bc-explorer-list { max-height: 300px; overflow-y: auto; border: 1px solid var(--border); border-radius: 6px; margin-bottom: 10px; }
+.bc-explorer-row { display: block; width: 100%; text-align: left; padding: 7px 10px; background: none; border: none; border-bottom: 1px solid var(--border); color: var(--text); cursor: pointer; font-size: 13px; }
+.bc-explorer-row:hover { background: var(--surface-3); }
+.bc-explorer-row:last-child { border-bottom: none; }
+.bc-conflict { background: var(--warning-bg); color: var(--warning); border: 1px solid var(--warning); border-radius: 6px; padding: 10px 12px; font-size: 13px; margin-bottom: 10px; white-space: pre-wrap; }
+.bc-progress { min-width: 140px; }
+.bc-progress-bar { height: 8px; border-radius: 4px; background: var(--surface-3); overflow: hidden; }
+.bc-progress-fill { height: 100%; border-radius: 4px; background: var(--info); }
+.bc-progress-text { font-size: 12px; color: var(--muted); margin-top: 3px; }

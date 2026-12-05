@@ -2128,7 +2128,9 @@ class BackupEngine {
    * Collect all files from directory. Symlinked directories are
    * skipped (a symlink loop used to recurse until the stack overflowed
    * and the same file landed in the ZIP dozens of times); symlinked
-   * files are backed up by content, as before. `excludePaths` are
+   * files are skipped too (F5) — the engine used to back up the
+   * target's content under the link's name, following the link out of
+   * the source tree. `excludePaths` are
    * absolute paths (the backup folder itself, the logs folder, the
    * state file) that must never be collected when the destination
    * lives inside the source. The engine's own metadata filenames
