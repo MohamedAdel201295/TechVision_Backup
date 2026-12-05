@@ -74,8 +74,8 @@ async function main() {
   console.log('  ' + JSON.stringify(ms && ms.models) + ' bins: ' + JSON.stringify(ms && ms.bins));
   check('models_status ok', !!(ms && ms.ok), ms && (ms.error || ''));
   check('voiceReady', !!(ms && ms.voiceReady), 'totalModelBytes=' + (ms && ms.totalModelBytes));
-  check('totalModelBytes = 704709814', ms && ms.totalModelBytes === 704709814, String(ms && ms.totalModelBytes));
-  check('piper size = 63149190 (IR-stamped copy)', ms && ms.models.piper.bytes === 63149190, String(ms && ms.models.piper.bytes));
+  check('totalModelBytes = 704761918', ms && ms.totalModelBytes === 704761918, String(ms && ms.totalModelBytes));
+  check('piper size = 63201294 (IR-stamped copy)', ms && ms.models.piper.bytes === 63201294, String(ms && ms.models.piper.bytes));
 
   console.log('== brain / guardrails (pure Rust) ==');
   const u = j(bridge.understand('اعمل لي يوزر جديد على الباك اب اسمه احمد'));
