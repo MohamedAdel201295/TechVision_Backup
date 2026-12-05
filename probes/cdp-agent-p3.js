@@ -323,6 +323,14 @@ async function main() {
   check('modelsStatus voiceReady true in the live app', !!(ms && ms.voiceReady), JSON.stringify(ms && { voiceReady: ms.voiceReady, totalModelBytes: ms.totalModelBytes }));
 
   /* --- Bot on every page: visible, gear clear, explain names the page --- */
+  /* Text-only narration for this loop: each explain starts a speaking
+     tour, and the probe fires 11 of them in seconds — the in-flight
+     Piper syntheses pile up (a stopped tour's synthesis still runs
+     to completion) and starve the Whisper turn later (voice turn 1
+     heard line: 10s clean -> 34s+ under the backlog, past its 40s
+     budget). Speaking tours are covered by the p234 probe; here the
+     loop asserts the explain TEXT, so silence it. */
+  await ev(`window.__tvAgentTest.Lang.setNarrate('text')`);
   const pages = [
     ['jobs', 'navGroupBackup', 'صفحة الـ Jobs'],
     ['logs', 'navGroupBackup', 'صفحة الـ Logs'],
@@ -370,6 +378,8 @@ async function main() {
   check('explain names restore correctly', typeof resAns === 'string' && resAns.indexOf('استرجاع') !== -1, String(resAns).slice(0, 60));
 
   /* --- Phase 3: conversation mode + multi-turn + voice turns --- */
+  /* Narration back to both: the voice section needs speaking. */
+  await ev(`window.__tvAgentTest.Lang.setNarrate('both')`);
   await navTo('dashboard'); await sleep(400);
   await ev(`document.getElementById('tvAgentBot').click()`); await sleep(500);
   const convBtn = await rectOf('#tvAgentConv');
@@ -381,7 +391,11 @@ async function main() {
   /* Start the loop: in the sandbox there is no mic device, so the
      loop arms with micLive=false and typed/voice turns drive it. */
   await ev(`document.getElementById('tvAgentConv').click()`);
-  await sleep(1500);
+  /* start() awaits the native voiceReady IPC first — on a loaded
+     machine that can take longer than a fixed sleep, so poll for
+     the on-state instead of reading it once after 1500 ms (a
+     read of on=false + state=listening straddles that await). */
+  await pollFor(`window.__tvAgentTest.ConvMode.on`, (v) => v === true, 10000);
   const convOn = await ev(`window.__tvAgentTest.ConvMode.on`);
   const convState = await ev(`window.__tvAgentTest.ConvMode.state`);
   const convMicLive = await ev(`window.__tvAgentTest.ConvMode.micLive`);
