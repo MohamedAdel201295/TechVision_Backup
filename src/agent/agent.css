@@ -1,0 +1,290 @@
+/* ============================================================================
+   TechVision Agent — Phase 1 ("Show me / Explain")
+   ----------------------------------------------------------------------------
+   Standalone module. ALL Agent code lives in src/agent/ and the program
+   links it with ONE line in index.html:
+       <script src="agent/agent.js"></script>
+   agent.js injects this stylesheet itself. Remove the folder + that one
+   line and the program is exactly as it was — no other program file is
+   touched by the Agent.
+
+   Phase 1 is READ-ONLY: the bot explains pages, highlights elements and
+   answers questions from a local knowledge base + read-only live state.
+   It never clicks, types into, or changes anything in the program.
+   No execution, no writes, no network. (See agent.js for the rules.)
+   ============================================================================ */
+
+/* ---------- The floating bot ---------- */
+#tvAgentBot {
+  position: fixed;
+  /* Top-right, BELOW the topbar row: the Settings gear (the only way into
+     Settings) lives in the topbar, so the bot never sits on top of it.
+     On wizard/restore pages the back bar pushes the topbar down, and the
+     gear's lowest edge is ~94px — the bot starts at 100px, clear of it
+     on every page. It floats over the view area, outside any layout. */
+  top: 100px;
+  right: 14px;
+  width: 46px;
+  height: 46px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  cursor: pointer;
+  z-index: 2002; /* above the panel (2001), the gate overlay (30) and toasts */
+  opacity: .55; /* transparent at rest — what is behind it shows through */
+  transition: opacity .2s ease, transform .2s ease, top .25s ease, right .25s ease, width .25s ease, height .25s ease;
+}
+#tvAgentBot:hover, #tvAgentBot:focus-visible {
+  opacity: 1;
+  transform: scale(1.1);
+  outline: none;
+}
+#tvAgentBot svg { display: block; width: 100%; height: 100%; filter: drop-shadow(0 2px 6px rgba(0,0,0,.45)); }
+/* Idle life: gentle bob + look-around + blink. Calm mode kills all of it. */
+#tvAgentBot .tv-bot-bob { animation: tvBotBob 3.2s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
+#tvAgentBot .tv-bot-look { animation: tvBotLook 7s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
+#tvAgentBot .tv-bot-eyes { animation: tvBotBlink 4.2s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
+@keyframes tvBotBob { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-3px); } }
+@keyframes tvBotLook { 0%,55%,100% { transform: rotate(0deg); } 65% { transform: rotate(-5deg); } 75% { transform: rotate(4deg); } 85% { transform: rotate(0deg); } }
+@keyframes tvBotBlink { 0%,92%,100% { transform: scaleY(1); } 95% { transform: scaleY(.08); } 98% { transform: scaleY(1); } }
+body.tv-agent-calm #tvAgentBot .tv-bot-bob,
+body.tv-agent-calm #tvAgentBot .tv-bot-look,
+body.tv-agent-calm #tvAgentBot .tv-bot-eyes { animation: none !important; }
+/* While the panel is open the bot docks at the top-right corner, above the
+   panel header (the header leaves room for it), and works as the close. */
+#tvAgentBot.tv-agent-bot-open {
+  top: 10px;
+  right: 10px;
+  width: 40px;
+  height: 40px;
+  opacity: 1;
+}
+
+/* ---------- The panel ---------- */
+#tvAgentPanel {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(420px, 94vw);
+  z-index: 2001;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface, #1a2129);
+  color: var(--text, #eef2f6);
+  border-left: 1px solid var(--border, #2a3440);
+  box-shadow: -12px 0 32px rgba(0,0,0,.4);
+  transform: translateX(103%);
+  transition: transform .25s ease;
+  font-family: var(--font, "Segoe UI", system-ui, sans-serif);
+  font-size: 14px;
+  direction: rtl;
+  text-align: right;
+}
+#tvAgentPanel.tv-agent-open { transform: translateX(0); }
+.tv-agent-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 60px 10px 14px; /* right room for the docked bot */
+  border-bottom: 1px solid var(--border, #2a3440);
+  flex: 0 0 auto;
+}
+.tv-agent-head-bot { width: 34px; height: 34px; flex: 0 0 auto; }
+.tv-agent-head-bot svg { display: block; width: 100%; height: 100%; }
+/* While the panel is open the bot itself docks above the header (top:10px),
+   so the decorative header icon hides — two identical robots looked like a bug. */
+#tvAgentPanel.tv-agent-open .tv-agent-head-bot { display: none; }
+.tv-agent-title { font-weight: 700; font-size: 16px; line-height: 1.2; }
+.tv-agent-status { font-size: 12px; color: var(--muted, #94a3b8); margin-top: 2px; }
+.tv-agent-status .dot { color: var(--success, #22c55e); }
+.tv-agent-x {
+  position: absolute;
+  left: 10px;
+  top: 12px;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid var(--border, #2a3440);
+  background: transparent;
+  color: var(--muted, #94a3b8);
+  cursor: pointer;
+  font-size: 14px;
+}
+.tv-agent-x:hover { color: var(--text, #eef2f6); border-color: var(--accent, #3b82f6); }
+.tv-agent-lock {
+  flex: 0 0 auto;
+  margin: 10px 12px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--warning, #f59e0b);
+  border-radius: 10px;
+  background: rgba(245, 158, 11, .1);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.tv-agent-quick {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 12px 4px;
+}
+.tv-agent-quick button {
+  border: 1px solid var(--border, #2a3440);
+  background: var(--surface-2, #202932);
+  color: var(--text, #eef2f6);
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-size: 13px;
+  cursor: pointer;
+  font-family: inherit;
+}
+.tv-agent-quick button:hover { border-color: var(--accent, #3b82f6); background: var(--hover, #26313d); }
+.tv-agent-msgs {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.tv-agent-msg {
+  max-width: 92%;
+  padding: 9px 12px;
+  border-radius: 12px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.tv-agent-msg-agent {
+  align-self: flex-start;
+  background: var(--surface-2, #202932);
+  border: 1px solid var(--border, #2a3440);
+  border-start-start-radius: 4px;
+}
+.tv-agent-msg-user {
+  align-self: flex-end;
+  background: var(--accent, #3b82f6);
+  color: #fff;
+  border-start-end-radius: 4px;
+}
+.tv-agent-msg-note { font-size: 12px; color: var(--muted, #94a3b8); background: transparent; border: none; padding: 2px 4px; }
+.tv-agent-chip-row { display: flex; flex-wrap: wrap; gap: 6px; align-self: flex-start; }
+.tv-agent-chip-row button {
+  border: 1px solid var(--accent, #3b82f6);
+  background: transparent;
+  color: var(--accent, #3b82f6);
+  border-radius: 999px;
+  padding: 5px 11px;
+  font-size: 12.5px;
+  cursor: pointer;
+  font-family: inherit;
+}
+.tv-agent-chip-row button:hover { background: var(--accent-bg, rgba(59,130,246,.16)); }
+.tv-agent-steps {
+  flex: 0 0 auto;
+  margin: 0 12px 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border, #2a3440);
+  border-radius: 12px;
+  background: var(--surface-2, #202932);
+  max-height: 220px;
+  overflow-y: auto;
+}
+.tv-agent-steps-title { font-weight: 700; margin-bottom: 6px; }
+.tv-agent-steps ol { margin: 0; padding-inline-start: 20px; line-height: 1.7; }
+.tv-agent-steps-note { margin-top: 8px; font-size: 12px; color: var(--muted, #94a3b8); }
+.tv-agent-input-row {
+  flex: 0 0 auto;
+  display: flex;
+  gap: 8px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--border, #2a3440);
+  align-items: center;
+}
+.tv-agent-input-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border, #2a3440);
+  background: var(--input-bg, #141a20);
+  color: var(--text, #eef2f6);
+  font-size: 14px;
+  font-family: inherit;
+  outline: none;
+}
+.tv-agent-input-row input:focus { border-color: var(--accent, #3b82f6); }
+.tv-agent-mic, .tv-agent-send {
+  flex: 0 0 auto;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  border: 1px solid var(--border, #2a3440);
+  background: var(--surface-2, #202932);
+  color: var(--text, #eef2f6);
+  font-size: 17px;
+  cursor: pointer;
+}
+.tv-agent-send { background: var(--accent, #3b82f6); border-color: var(--accent, #3b82f6); color: #fff; }
+.tv-agent-mic:hover, .tv-agent-send:hover { transform: translateY(-1px); }
+/* Phase 3 — continuous conversation mode toggle. Pill-shaped (not a
+   round icon) so its on/off label is readable at a glance. */
+.tv-agent-conv {
+  flex: 0 0 auto;
+  height: 40px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border, #2a3440);
+  background: var(--surface-2, #202932);
+  color: var(--text, #eef2f6);
+  font-size: 13px;
+  cursor: pointer;
+  font-family: inherit;
+  white-space: nowrap;
+}
+.tv-agent-conv:hover { transform: translateY(-1px); }
+.tv-agent-conv-on {
+  background: var(--accent, #3b82f6);
+  border-color: var(--accent, #3b82f6);
+  color: #fff;
+}
+/* While the conversation loop is listening, the mic pulses gently. */
+.tv-agent-mic-live {
+  border-color: var(--accent, #3b82f6);
+  animation: tv-agent-mic-pulse 1.6s ease-in-out infinite;
+}
+@keyframes tv-agent-mic-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(59, 130, 246, 0.45); }
+  50% { box-shadow: 0 0 0 6px rgba(59, 130, 246, 0); }
+}
+.tv-agent-foot {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px 12px;
+  font-size: 12px;
+  color: var(--muted, #94a3b8);
+}
+.tv-agent-stop {
+  border: 1px solid var(--border, #2a3440);
+  background: var(--surface-2, #202932);
+  color: var(--muted, #94a3b8);
+  border-radius: 8px;
+  padding: 6px 12px;
+  font-size: 12.5px;
+  cursor: not-allowed;
+  font-family: inherit;
+}
+.tv-agent-calm { margin-inline-start: auto; display: flex; align-items: center; gap: 5px; cursor: pointer; }
+.tv-agent-calm input { accent-color: var(--accent, #3b82f6); }
+
+/* ---------- Highlight: outline only, never clicks or moves anything ---------- */
+.tv-agent-highlight {
+  outline: 3px solid #2dd4bf !important;
+  outline-offset: 3px;
+  border-radius: 8px;
+  box-shadow: 0 0 0 7px rgba(45, 212, 191, .22) !important;
+}
