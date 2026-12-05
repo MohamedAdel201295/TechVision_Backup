@@ -170,6 +170,57 @@ fn count_hits(q: &str, words: &[&str]) -> usize {
     words.iter().filter(|w| q.contains(&norm(w))).count()
 }
 
+// Edit distance (Levenshtein) over chars — the typo-tolerance core.
+// Used ONLY for the task nouns/verbs in understand(); confirm/cancel
+// words are never fuzzy-matched (a fuzzy "اعملها" would be a safety
+// hole: a typo could confirm a write).
+fn levenshtein(a: &str, b: &str) -> usize {
+    let av: Vec<char> = a.chars().collect();
+    let bv: Vec<char> = b.chars().collect();
+    if av.is_empty() {
+        return bv.len();
+    }
+    if bv.is_empty() {
+        return av.len();
+    }
+    let mut prev: Vec<usize> = (0..=bv.len()).collect();
+    let mut cur: Vec<usize> = vec![0; bv.len() + 1];
+    for i in 1..=av.len() {
+        cur[0] = i;
+        for j in 1..=bv.len() {
+            let cost = if av[i - 1] == bv[j - 1] { 0 } else { 1 };
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[bv.len()]
+}
+
+// Fuzzy word match: exact substring first; otherwise a token of q
+// within edit distance 1 of a single-word target (>= 3 chars).
+// Multi-word targets ("باك اب") only match exactly — their words are
+// too short to fuzzy-match safely ("اب" would match everything).
+fn fuzzy_has(q: &str, words: &[&str]) -> bool {
+    for w in words {
+        let nw = norm(w);
+        if q.contains(&nw) {
+            return true;
+        }
+        if nw.contains(' ') || nw.chars().count() < 3 {
+            continue;
+        }
+        for tok in q.split(' ') {
+            if tok.is_empty() || tok.chars().count() < 3 {
+                continue;
+            }
+            if levenshtein(tok, &nw) <= 1 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // ---------------------------------------------------------------------------
 // Dialect detection — Egyptian (arz) first, then MSA (ar), then English.
 // Returns { dialect, confidence, markers[] }.
@@ -292,18 +343,17 @@ fn extract_name(q: &str) -> Option<String> {
             }
         }
     }
-    // "اسمه X" / "اسم X" / "name X" — take the next word.
-    // "يوزر X" — X is the name UNLESS it is a preposition or a
-    // location word: "يوزر على الكلاود" used to extract "على" (norm:
-    // "علي") as the name (Phase 3 catch — it broke the "بنفس الاسم"
-    // carry-over, which never fired because the slot looked filled).
-    // "جديد" is skipped ahead ("يوزر جديد احمد"). After "اسمه" the
-    // word IS the name whatever it is — even "علي" (a real name).
+    // "اسمه X" / "اسم X" / "name X" / "named X" — take the next word.
+    // "named" must come before "name": "named test" contains "name"
+    // as a substring, and the old order took the "d" after it, then
+    // fell through to the "user" marker and returned "on" (Finding 2:
+    // the English chip question "create a user on the backup named
+    // test" extracted the name "on").
     let not_a_name: &[&str] = &[
         "علي", "في", "فيه", "من", "الي", "بنفس", "نفس", "الكلاود", "cloud", "الباك", "backup",
         "السيرفر", "server", "بتاع", "بتاعه", "لل", "مع", "احنا",
     ];
-    for (mi, marker) in ["اسمه", "اسم", "name", "يوزر", "user"].iter().enumerate() {
+    for (mi, marker) in ["اسمه", "اسم", "named", "name", "يوزر", "user"].iter().enumerate() {
         if let Some(pos) = q.find(&norm(marker)) {
             let rest = q[pos + norm(marker).len()..].trim_start();
             let mut words = rest.split(' ').filter(|w| !w.is_empty());
@@ -316,7 +366,7 @@ fn extract_name(q: &str) -> Option<String> {
             if first.is_empty() {
                 continue;
             }
-            if mi <= 2 {
+            if mi <= 3 {
                 // "احنا" is never a name — it is "we". Whisper hears
                 // "احمد" as "احنا" from the Jordanian TTS voice, so
                 // without this guard the task would carry a wrong name
@@ -330,6 +380,13 @@ fn extract_name(q: &str) -> Option<String> {
                 }
                 continue;
             }
+            // "يوزر X" — X is the name UNLESS it is a preposition or a
+            // location word: "يوزر على الكلاود" used to extract "على"
+            // (norm: "علي") as the name (Phase 3 catch — it broke the
+            // "بنفس الاسم" carry-over, which never fired because the
+            // slot looked filled). "جديد" is skipped ahead ("يوزر
+            // جديد احمد"). After "اسمه" the word IS the name whatever
+            // it is — even "علي" (a real name).
             let mut cand = first;
             if cand == "جديد" || cand == "جديده" {
                 cand = words
@@ -680,27 +737,39 @@ pub fn understand(text: String, context: Option<String>) -> String {
     // Ready tasks — intent first, slots second. Order matters: the most
     // specific pattern wins (cloud user before backup user).
     // Whisper-garble aliases (measured 2026-12-05, Piper ar_JO voice ->
-    // Whisper base): "يوزر" is heard as "ليزر", "باك اب" as "باكب" or
+    // Whisper base): "يوزر" is heard as "ليزر" or "ليوز" ("لي يوزر"
+    // merged into one word), "باك اب" as "باكب" or
     // "الباكي" (so "الباك" covers it as a substring). They only matter
     // next to the task verb + target, so a typed "ليزر" alone can never
     // start a task — and "ليزر"/"باكب" have no other meaning in this app.
-    let task: Option<&str> = if (has(&q, &["اعمل", "انشئ", "ضيف", "create", "add", "اعمل لي", "اعملي"])
-        && has(&q, &["يوزر", "user", "مستخدم", "ليزر"]))
-        && has(&q, &["كلاود", "cloud"])
+    // Typo tolerance (Finding 2, 2026-12-05): "اعمل create jop" must
+    // still start the create-job task — "jop" is edit-distance 1 from
+    // "job". Fuzzy matching applies ONLY to the task verbs and nouns
+    // below; confirm/cancel words stay exact (see the follow-up block
+    // above — no fuzzy there, ever). "كريت" is the Arabic spelling of
+    // "create" he uses ("كريت لي يوزر").
+    let task: Option<&str> = if (fuzzy_has(&q, &["اعمل", "انشئ", "ضيف", "create", "add", "اعمل لي", "اعملي", "كريت"])
+        && fuzzy_has(&q, &["يوزر", "user", "مستخدم", "ليزر", "ليوز"]))
+        && fuzzy_has(&q, &["كلاود", "cloud"])
     {
         Some("create-cloud-user")
-    } else if (has(&q, &["اعمل", "انشئ", "ضيف", "create", "add", "اعمل لي", "اعملي"])
-        && has(&q, &["يوزر", "user", "مستخدم", "ليزر"]))
-        && has(&q, &["باك اب", "backup", "باكب", "الباك"])
+    } else if (fuzzy_has(&q, &["اعمل", "انشئ", "ضيف", "create", "add", "اعمل لي", "اعملي", "كريت"])
+        && fuzzy_has(&q, &["يوزر", "user", "مستخدم", "ليزر", "ليوز"]))
+        && fuzzy_has(&q, &["باك اب", "backup", "باكب", "الباك"])
     {
         Some("create-backup-user")
-    } else if has(&q, &["شغل", "شغّل", "نفذ", "run", "اعمل"])
-        && has(&q, &["باك اب", "backup", "باكب", "الباك"])
-        && (has(&q, &["دلوقتي", "حالا", "النهارده", "الان", "now"]) || has(&q, &["job", "شغلانه", "جوب"]))
+    } else if fuzzy_has(&q, &["شغل", "شغّل", "نفذ", "run", "اعمل"])
+        && fuzzy_has(&q, &["باك اب", "backup", "باكب", "الباك"])
+        && (has(&q, &["دلوقتي", "حالا", "النهارده", "الان", "now"]) || fuzzy_has(&q, &["job", "شغلانه", "جوب"]))
+        // "فيه باك اب شغال دلوقتي؟" is a STATE question (is a backup
+        // running?), not a command: fuzzy "شغل" also matches the
+        // adjective "شغال" (edit distance 1), so question markers
+        // must veto the run command here.
+        && !has(&q, &["فيه", "هل", "ايه اللي", "ايه اللى"])
     {
         Some("run-backup")
-    } else if (has(&q, &["اعمل", "انشئ", "create", "اعمل لي", "اعملي"])
-        && has(&q, &["job", "شغلانه", "جوب", "باك اب جديد", "backup"]))
+    } else if (fuzzy_has(&q, &["اعمل", "انشئ", "create", "اعمل لي", "اعملي", "كريت"])
+        && fuzzy_has(&q, &["job", "شغلانه", "جوب", "باك اب جديد", "backup"]))
     {
         Some("create-job")
     } else {
@@ -713,6 +782,23 @@ pub fn understand(text: String, context: Option<String>) -> String {
     let howto = has(&q, &["ازاي", "كيف", "how"]);
     let delegated = has(&q, &["اعمل لي", "اعملي", "اعمللي", "اعملها لي", "سوي لي"]);
     let task: Option<&str> = if howto && !delegated { None } else { task };
+    // "اعمل لي يوزر" with NO target (no Backup, no Cloud): never
+    // guess which one — ask. Same how-to guard as the tasks above
+    // ("ازاي اعمل يوزر" stays a how-to question).
+    let ask_target = task.is_none()
+        && fuzzy_has(&q, &["اعمل", "انشئ", "ضيف", "create", "add", "اعمل لي", "اعملي", "كريت"])
+        && fuzzy_has(&q, &["يوزر", "user", "مستخدم", "ليزر", "ليوز"])
+        && !fuzzy_has(&q, &["كلاود", "cloud", "باك اب", "backup", "باكب", "الباك"])
+        && !(howto && !delegated);
+    if ask_target {
+        let mut slots: HashMap<String, String> = HashMap::new();
+        if let Some(n) = extract_name(&q) {
+            slots.insert("name".to_string(), n);
+        }
+        return json_ok(&serde_json::json!({
+            "ok": true, "kind": "ask-user-target", "slots": slots, "dialect": dialect,
+        }));
+    }
     if let Some(t) = task {
         let (mut slots, mut missing) = task_slots(t, &q);
         // Phase 3 — slot carry-over: "بنفس الاسم" / "زي اللي فات"
