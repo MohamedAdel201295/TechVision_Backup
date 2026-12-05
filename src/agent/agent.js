@@ -63,6 +63,276 @@
 
   var api = (typeof window !== 'undefined') ? window.electronAPI : null;
 
+  /* ------------------------------------------------------------------ */
+  /* 0b. Language — Arabic / English toggle (Finding 4a, 2026-12-05).    */
+  /*     The panel chrome + the canned replies switch; the knowledge    */
+  /*     base (page descriptions, how-to guides) stays Arabic-first —   */
+  /*     it is the program's own wording, translated only where a      */
+  /*     short template exists. The understand engine accepts both     */
+  /*     languages either way, and the guided-tour narration follows    */
+  /*     the selected language (its scripts are written in both).      */
+  /* ------------------------------------------------------------------ */
+  var I18N = {
+    ar: {
+      statusReady: 'جاهز — اكتب له',
+      statusLocked: 'البرنامج مقفول — الشرح شغال، والحالة بعد الـ Master Password',
+      lockNote: '🔒 البرنامج مقفول — اكتب الـ Master Password الأول عشان أشوف حالة الشغل الحقيقية. الشرح والأسئلة العامة شغالة عادي.',
+      quickExplain: 'اشرح لي الصفحة دي', quickHow: 'اعملها ازاي؟', quickShow: 'ورّيني أهم حاجة في الصفحة',
+      placeholder: 'اكتب سؤالك…', micTitle: 'تكلّم بالصوت',
+      convTitle: 'محادثة صوتية مستمرة — اتكلم وأنا أرد عليك من غير ما تدوس حاجة',
+      convBtn: '💬 محادثة صوتية', convBtnOn: '💬 شغالة', sendAria: 'ابعت', closeAria: 'إغلاق',
+      stopBtn: '⏹ إيقاف', stopNote: 'الإيقاف بيوقف المهمة اللي شغالة',
+      stopTitleOn: 'إيقاف المهمة اللي شغالة', stopTitleOff: 'مفيش مهمة شغالة دلوقتي',
+      calmLabel: 'هدّي حركة البوت', stepsTitle: 'الخطوات',
+      stepsNote: 'دي الخطوات اللي هنفّذها قدامك — كل خطوة هتتعلم وهي شغالة. دوس «إيقاف» في أي وقت عشان أوقف.',
+      tourStepsNote: 'الجولة شغالة — دوس «إيقاف» في أي وقت عشان أوقفها.',
+      planTitle: 'المهمة', tourTab: 'شرح البرنامج كامل', tourTabStop: 'إيقاف الجولة',
+      narrateLabel: 'الشرح:', narrateBoth: 'صوت + كتابة', narrateVoice: 'صوت بس', narrateText: 'كتابة بس',
+      botTitle: 'TechVision Agent — دوس عليّا',
+      greeting: 'أهلاً بيك! أنا TechVision Agent.\nأنا بشرح أي صفحة، وبنفّذ المهام الجاهزة بموافقتك خطوة خطوة قدامك: اعمل يوزر على الـ Backup أو الـ Cloud، اعمل Backup Job، أو شغّل باك اب دلوقتي. وأي حاجة تانية اسألني وأنا أرد عليك كتابة أو بالصوت لو الصوت جاهز.\nالقاعدة: مفيش حاجة بتتحفظ أو بتشتغل قبل ما تدوس «اعملها» — والباسورد انت اللي بتكتبه بنفسك دايماً.',
+      greetingHint: 'جرّب: «اشرح لي الصفحة دي» — أو دوس على الزرار اللي فوق.',
+      tourTitle: 'جولة في الصفحة', tourWholeTitle: 'جولة في البرنامج كله',
+      tourWholeIntro: 'دي جولة في البرنامج كله — هنعدّي على كل صفحة، واحدة واحدة، وأنا هشرح لك كل حاجة فيها. دوس «إيقاف» في أي وقت عشان أوقف.',
+      tourDone: 'خلصت جولة صفحة {page} — لو عاوز أشرح حاجة تانية قولي.',
+      tourWholeDone: 'خلصت جولة البرنامج كله — عدّينا على كل الصفحات. لو عاوز أرجع لأي صفحة وأشرحها بالتفصيل قولي.',
+      tourStopped: 'وقفت الجولة — زي ما طلبت.',
+      voiceNotReadyNote: 'الصوت مش جاهز دلوقتي — الموديلات لسه ما اتركّبتش، فالشرح كتابة بس.',
+      thanks: 'العفو — أي وقت تحتاجني دوس عليّا.',
+      whoami: 'أنا TechVision Agent — مساعد جوّه البرنامج.\nأنا بشرح أي صفحة، وبنفّذ المهام الجاهزة بموافقتك خطوة خطوة قدامك: اعمل يوزر على الـ Backup أو الـ Cloud، اعمل Backup Job، أو شغّل باك اب دلوقتي.\nمش بلمس الكود خالص، ومش بعمل حاجة من نفسي — كل خطوة بتتأكد منها الأول، والباسورد انت اللي بتكتبه بنفسك دايماً.',
+      voiceReady: 'الصوت جاهز — دوس على المايك 🎙 واتكلم، وأنا هرد عليك بالصوت كمان. (ملحوظة: صوت الرد دلوقتي أردني — صوت مصري حقيقي لسه بندوّر عليه.)',
+      voicePending: 'الصوت لسه بيتجرب على جهازك الأول (المرحلة صفر) — المايك والمخ والصوت لسه ما اتركّبوش في البرنامج. اكتب لي دلوقتي وأنا أرد عليك كتابة.',
+      voiceNotReadyEngine: 'الصوت مش جاهز لسه — المخ أو الموديلات مش متركّبة في النسخة دي. اكتب لي دلوقتي وأنا أرد عليك كتابة.',
+      voiceNotReadyDetail: 'الصوت لسه مش جاهز: {detail} — اكتب لي دلوقتي.',
+      modelsIncomplete: 'الموديلات مش كاملة',
+      greetShort: 'أهلاً بيك! أنا TechVision Agent — أشرح لك أي صفحة في البرنامج وأجاوب على أسئلتك.\nجرّب: «اشرح لي الصفحة دي» أو «إزاي أعمل Backup Job جديد؟»',
+      gateLockedNote: '🔒 البرنامج مقفول دلوقتي — اكتب الـ Master Password الأول (زرار «Enter master password») وبعدين اسألني تاني.',
+      askUserTargetQ: 'على الـ Backup ولا الـ Cloud؟',
+      planReady: 'الخطة جاهزة:\n{summary}\nالخطوات:\n{steps}\nلو تمام دوس «اعملها» عشان أبدأ — ومفيش حاجة هتتحفظ قبل ما تدوسها.',
+      planReadyShort: 'الخطة جاهزة — {n} خطوات. دوس «اعملها» عشان أبدأ.',
+      taskCancelled: 'ألغيت المهمة — مفيش حاجة اتعملت.',
+      taskStopped: 'وقفت المهمة.',
+      taskDone: 'خلصت ✅ — {summary}\nاتسجلت في سجلّي (اسألني «سجل مهامي» عشان تشوفه).',
+      preSave: 'الملخص قبل الحفظ:\n{summary}\nلو تمام دوس «اعملها»، ولو عاوز تلغي دوس «إلغاء».',
+      waitPw: 'دلوقتي اكتب الباسورد بنفسك في الخانة اللي ظلّلتها لك بالأخضر — أنا مش هلمسه ولا هحفظه. ولما تخلص دوس «كتبته — كمّل».',
+      pwEmpty: 'الخانة لسه فاضية — اكتب الباسورد الأول وبعدين دوس «كتبته — كمّل».',
+      typedBtn: 'كتبته — كمّل', cancelTaskBtn: 'إلغاء المهمة', cancelBtn: 'إلغاء',
+      planFailed: 'مش قادر أجهّز الخطة — جرّب تاني.',
+      planRejected: 'الخطة اترفضت من الـ guardrail: {errors}',
+      needAdmin: 'المهمة دي محتاجة أدمن، والبرنامج مقفول دلوقتي. هفتح لك نافذة البرنامج نفسه عشان تكتب الـ Master Password — وأنا هستنى. (لو لغيت، المهمة هتقف.)',
+      stillLocked: 'لسه البرنامج مقفول — افتحه بالـ Master Password وبعدين قولي «كمّل» عشان أبدأ المهمة.',
+      roleInvalid: 'الصلاحية لازم تبقى viewer أو operator أو admin — اختار واحدة من اللي فوق.',
+      cantSee: 'مش قادر أشوف الحالة دلوقتي — جرّب تاني.',
+      liveCurrent: 'الحالة الحالية:',
+      livePort: 'البورت الحالي: {port}', livePortShared: 'البورت: {port} (مشترك مع الـ Cloud)',
+      livePortCloud: 'البورت: {port}', livePortUnknown: 'البورت: مش معروف دلوقتي',
+      liveAddress: 'عنوان السيرفر: {addr}', liveAddrUnknown: 'عنوان السيرفر: مش معروف دلوقتي',
+      liveServerRunning: 'السيرفر: شغال', liveServerStopped: 'السيرفر: واقف',
+      livePeers: 'الأجهزة المتصلة: {n}', liveMode: 'وضع الوصول: {mode}',
+      liveUsers: 'اليوزرات: {n}', liveClients: 'الكلاينتس المحفوظين: {n}', liveMappings: 'الديسكات الموصّلة: {n}',
+      jobsNone: 'مفيش باك اب متسجل لسه — اعمل أول باك اب من «Create Backup Job».',
+      jobCount: 'عندك {n} شغلانة (job) متسجلة{list}، و{m} عملية باك اب متسجلة في السجل.',
+      lastBackup: 'آخر باك اب: «{name}» — {result}{when}{size}.',
+      lastBackupOk: 'نجح', lastBackupFail: 'فشل',
+      runningNone: 'مفيش باك اب شغال دلوقتي — كل حاجة واقفة.',
+      runningSome: 'شغال دلوقتي: {names}.',
+      cloudServer: 'سيرفر الـ Cloud: {state}، البورت {port}، وعندك {users} يوزر.{mode}',
+      backupServer: 'الـ Backup Server: {state}، البورت {port}، وعندك {users} يوزر.{mode}',
+      srvRunning: 'شغال', srvEnabledStopped: 'متفعّل بس واقف', srvStopped: 'واقف',
+      vpnNotInstalled: 'الـ Tailscale VPN: مش متسطب على الجهاز ده — من صفحة الـ VPN فيه زرار «Download Tailscale» و«Install».',
+      vpnState: 'الـ Tailscale VPN: {state}.', vpnConnected: 'متصل', vpnNotConnected: 'مش متصل',
+      wgState: 'الـ WireGuard: السيرفر {state}{peers}.', wgPeers: '، وعليه {n} جهاز متصل',
+      drives: 'الديسكات على الجهاز:\n{lines}\nوالمساحة الفاضية لكل ديسك باينة في كارت «Backup Storage» على الـ Dashboard.',
+      drivesNone: 'مش قادر أشوف الديسكات دلوقتي — جرّب تاني.',
+      lastLogEmpty: 'الـ Logs فاضية دلوقتي.', lastLog: 'آخر حاجة في الـ Logs:\n{lines}',
+      dontKnow: 'مش عارف أجاوب على دي — ومش هخترع إجابة.\nأنا أقدر: أشرح لك أي صفحة في البرنامج، وأورّيك أي زرار أو حاجة فيها، وأقولك تعمل حاجة إزاي خطوة خطوة، وأقولك حالة الشغل الحقيقية (كام job، آخر باك اب إمتى، السيرفرات شغالة ولا لأ).\nجرّب: «اشرح لي الصفحة دي» أو «إزاي أعمل Backup Job جديد؟» أو «آخر باك اب إمتى؟»',
+      emptyQ: 'اكتب سؤالك وأنا أرد عليك.',
+      answerProblem: 'حصلت مشكلة وأنا بجاوب — جرّب تاني.',
+      convStart: 'المحادثة الصوتية شغالة — اتكلم وأنا هسمعك وأرد عليك بالصوت، من غير ما تدوس حاجة. قول «خلاص» أو «كفاية» لما تخلص، أو دوس «إيقاف».',
+      convStopped: 'وقفت المحادثة الصوتية.',
+      convNotReady: 'الصوت مش جاهز لسه — المحادثة الصوتية محتاجة الموديلات. اكتب لي دلوقتي.',
+      convBye: 'تمام — وقفت المحادثة الصوتية. أي وقت تحتاجني دوس عليّا.',
+      convByeShort: 'تمام، وقفت المحادثة. أي وقت تحتاجني دوس عليّا.',
+      convCap: 'كمّلنا 30 جولة صوتية — وقفت المحادثة عشان ما تفضلش شغالة على طول. دوس على زرار المحادثة تاني لو عاوز نكمّل.',
+      convEmpty: 'مش سامعك خالص — وقفت المحادثة الصوتية. دوس على زرار المحادثة تاني لما تبقى جاهز.',
+      convMicGone: 'المايك وقف — كمّل كتابة وأنا هرد عليك بالصوت.',
+      convMicUnavailable: 'المايك مش متاح هنا — اكتب لي وأنا هرد عليك بالصوت.',
+      listening: 'بسمعك دلوقتي — اتكلم، ودوس على المايك تاني لما تخلص. (أقصى حاجة 60 ثانية.)',
+      transcribing: 'سمعتك — ثانية واحدة بترجم اللي قولته…',
+      stopConvAndRec: 'وقفت المحادثة الصوتية والتسجيل.',
+      stopRec: 'وقفت التسجيل.',
+      stopConvAndTask: 'وقفت المحادثة الصوتية والمهمة — هقولك اللي اتعمل واللي فاضل.',
+      stopTask: 'وقفت المهمة — هقولك اللي اتعمل واللي فاضل.',
+      stopConvOnly: 'وقفت المحادثة الصوتية.',
+      stopNothing: 'مفيش مهمة شغالة دلوقتي.',
+      stopTourMsg: 'وقفت الجولة.',
+      pageIntro: 'دي صفحة {name}.',
+      wholePageIntro: 'دلوقتي في صفحة {name} — {short}', wholePageIntroEn: 'Now on the {name} page — {short}',
+      tourPageOf: 'صفحة {i} من {n}',
+      slotNameUser: 'اسم اليوزر إيه؟', slotNameUserHint: 'اكتب الاسم زي ما عاوزه يظهر.',
+      slotNameJob: 'اسم الشغلانة إيه؟', slotNameJobHint: 'مثال: MyDocs — الاسم اللي هتشوفه في قايمة الـ Jobs.',
+      slotRole: 'صلاحيته إيه؟ (viewer ولا operator ولا admin)',
+      slotRoot: 'الفولدر بتاعه إيه؟ (اكتب المسار كامل، زي D:\\HR)', slotRootHint: 'لازم يكون فولدر موجود فعلاً على الجهاز.',
+      slotSource: 'المصدر إيه؟ (اكتب مسار الفولدر أو الملف اللي عاوز تنسخه)', slotSourceHint: 'مثال: D:\\Docs',
+      slotDest: 'الوجهة إيه؟ (اكتب مسار الفولدر اللي هيتخزن فيه)', slotDestHint: 'مثال: E:\\Backups',
+      slotJobName: 'أنهي شغلانة؟ (اكتب اسمها)', slotJobNameHint: 'لو مش فاكر الاسم، اسألني «عندي كام job؟» الأول.',
+      roleViewer: 'Viewer (يشوف بس)', roleOperator: 'Operator', roleAdmin: 'Admin',
+      summaryBackupUser: 'هعمل يوزر جديد على الـ Backup Server: الاسم «{name}»، والصلاحية «{role}»{root}.',
+      summaryCloudUser: 'هعمل يوزر جديد على الـ Cloud: الاسم «{name}»، والفولدر «{root}»، و{write} كتابة.',
+      summaryJob: 'هعمل Backup Job جديد: الاسم «{name}»، والمصدر «{source}»، والوجهة «{dest}».',
+      summaryRun: 'هشغّل باك اب «{job}» دلوقتي.',
+      withWrite: 'معاه', withoutWrite: 'من غير'
+    },
+    en: {
+      statusReady: 'Ready — type to me',
+      statusLocked: 'The program is locked — explanations work, live state after the Master Password',
+      lockNote: '🔒 The program is locked — enter the Master Password first so I can see the real state. Explanations and general questions still work.',
+      quickExplain: 'Explain this page', quickHow: 'How do I do it?', quickShow: 'Show me the main thing',
+      placeholder: 'Type your question…', micTitle: 'Speak by voice',
+      convTitle: 'Continuous voice conversation — talk and I will answer without you pressing anything',
+      convBtn: '💬 Voice conversation', convBtnOn: '💬 On', sendAria: 'Send', closeAria: 'Close',
+      stopBtn: '⏹ Stop', stopNote: 'Stop ends the running task',
+      stopTitleOn: 'Stop the running task', stopTitleOff: 'No task running right now',
+      calmLabel: 'Calm the bot', stepsTitle: 'Steps',
+      stepsNote: 'These are the steps I will run in front of you — each one lights up as it runs. Tap “Stop” any time to stop me.',
+      tourStepsNote: 'The tour is running — tap “Stop” any time to stop it.',
+      planTitle: 'Task', tourTab: 'Explain the whole program', tourTabStop: 'Stop the tour',
+      narrateLabel: 'Explain:', narrateBoth: 'Voice + text', narrateVoice: 'Voice only', narrateText: 'Text only',
+      botTitle: 'TechVision Agent — tap me',
+      greeting: 'Hello! I’m TechVision Agent.\nI explain any page, and I run the ready tasks with your approval, step by step in front of you: create a user on the Backup or the Cloud, create a Backup Job, or run a backup now. Anything else, ask me and I will answer in writing, or by voice when voice is ready.\nThe rule: nothing is saved or run before you tap “اعملها” — and the password is always typed by you.',
+      greetingHint: 'Try: “Explain this page” — or tap the button above.',
+      tourTitle: 'Page tour', tourWholeTitle: 'Whole-program tour',
+      tourWholeIntro: 'This is a tour of the whole program — we will go through every page, one by one, and I will explain everything in it. Tap “Stop” any time to stop.',
+      tourDone: 'That was the tour of the {page} page. If you want me to explain something else, just ask.',
+      tourWholeDone: 'That was the tour of the whole program — we went through every page. If you want me to go back to any page and explain it in detail, just ask.',
+      tourStopped: 'I stopped the tour, as you asked.',
+      voiceNotReadyNote: 'Voice isn’t ready right now — the models aren’t installed yet, so this explanation is text only.',
+      thanks: 'You’re welcome — tap me any time you need me.',
+      whoami: 'I’m TechVision Agent — an assistant inside the program.\nI explain any page, and I run the ready tasks with your approval, step by step in front of you: create a user on the Backup or the Cloud, create a Backup Job, or run a backup now.\nI never touch the code, and I never do anything on my own — every step is confirmed by you first, and the password is always typed by you.',
+      voiceReady: 'Voice is ready — tap the mic 🎙 and talk, and I will answer by voice too. (Note: the reply voice is Jordanian for now — a real Egyptian voice is still being looked for.)',
+      voicePending: 'Voice is still being tested on your machine first (phase zero) — the mic, the brain, and the voice are not installed in the program yet. Type to me for now and I will answer in writing.',
+      voiceNotReadyEngine: 'Voice isn’t ready yet — the brain or the models are not installed in this build. Type to me for now and I will answer in writing.',
+      voiceNotReadyDetail: 'Voice isn’t ready yet: {detail} — type to me for now.',
+      modelsIncomplete: 'the models are incomplete',
+      greetShort: 'Welcome! I’m TechVision Agent — I explain any page in the program and answer your questions.\nTry: “Explain this page” or “How do I create a new Backup Job?”',
+      gateLockedNote: '🔒 The program is locked right now — enter the Master Password first (the “Enter master password” button), then ask me again.',
+      askUserTargetQ: 'On the Backup Server or the Cloud?',
+      planReady: 'The plan is ready:\n{summary}\nSteps:\n{steps}\nIf it looks right, tap “اعملها” to start — nothing will be saved before you do.',
+      planReadyShort: 'The plan is ready — {n} steps. Tap “اعملها” to start.',
+      taskCancelled: 'I cancelled the task — nothing was done.',
+      taskStopped: 'I stopped the task.',
+      taskDone: 'Done ✅ — {summary}\nIt is recorded in my journal (ask me “my task journal” to see it).',
+      preSave: 'Summary before saving:\n{summary}\nIf it looks right tap “اعملها”, or tap “Cancel” to cancel.',
+      waitPw: 'Now type the password yourself in the field I highlighted green — I will not touch it or save it. When you are done, tap “I typed it — continue”.',
+      pwEmpty: 'The field is still empty — type the password first, then tap “I typed it — continue”.',
+      typedBtn: 'I typed it — continue', cancelTaskBtn: 'Cancel the task', cancelBtn: 'Cancel',
+      planFailed: 'I can’t prepare the plan — try again.',
+      planRejected: 'The plan was rejected by the guardrail: {errors}',
+      needAdmin: 'This task needs an admin, and the program is locked right now. I will open the program’s own window so you can type the Master Password — and I will wait. (If you cancel, the task stops.)',
+      stillLocked: 'The program is still locked — unlock it with the Master Password, then tell me “continue” so I can start the task.',
+      roleInvalid: 'The role must be viewer, operator, or admin — pick one of the above.',
+      cantSee: 'I can’t see the state right now — try again.',
+      liveCurrent: 'Current state:',
+      livePort: 'Current listen port: {port}', livePortShared: 'Port: {port} (shared with Cloud)',
+      livePortCloud: 'Port: {port}', livePortUnknown: 'Listen port: unknown right now',
+      liveAddress: 'Server address: {addr}', liveAddrUnknown: 'Server address: unknown right now',
+      liveServerRunning: 'Server: running', liveServerStopped: 'Server: stopped',
+      livePeers: 'Connected devices: {n}', liveMode: 'Access mode: {mode}',
+      liveUsers: 'Users: {n}', liveClients: 'Saved clients: {n}', liveMappings: 'Mapped drives: {n}',
+      jobsNone: 'No backup recorded yet — create your first backup from “Create Backup Job”.',
+      jobCount: 'You have {n} job(s) recorded{list}, and {m} backup runs recorded.',
+      lastBackup: 'Last backup: “{name}” — {result}{when}{size}.',
+      lastBackupOk: 'succeeded', lastBackupFail: 'failed',
+      runningNone: 'No backup is running right now — everything is idle.',
+      runningSome: 'Running right now: {names}.',
+      cloudServer: 'Cloud server: {state}, port {port}, {users} user(s).{mode}',
+      backupServer: 'Backup server: {state}, port {port}, {users} user(s).{mode}',
+      srvRunning: 'running', srvEnabledStopped: 'enabled but stopped', srvStopped: 'stopped',
+      vpnNotInstalled: 'Tailscale VPN: not installed on this machine — the VPN page has a “Download Tailscale” and an “Install” button.',
+      vpnState: 'Tailscale VPN: {state}.', vpnConnected: 'connected', vpnNotConnected: 'not connected',
+      wgState: 'WireGuard: server {state}{peers}.', wgPeers: ', with {n} device(s) connected',
+      drives: 'Disks on this machine:\n{lines}\nThe free space of each disk is shown in the “Backup Storage” card on the Dashboard.',
+      drivesNone: 'I can’t see the disks right now — try again.',
+      lastLogEmpty: 'The Logs are empty right now.', lastLog: 'Last entries in the Logs:\n{lines}',
+      dontKnow: 'I don’t know how to answer that — and I won’t invent an answer.\nI can: explain any page in the program, show you any button or thing in it, tell you how to do something step by step, and tell you the real state of the work (how many jobs, when the last backup was, whether the servers are running).\nTry: “Explain this page” or “How do I create a new Backup Job?” or “When was the last backup?”',
+      emptyQ: 'Type your question and I will answer.',
+      answerProblem: 'Something went wrong while I was answering — try again.',
+      convStart: 'Voice conversation is on — talk and I will hear you and answer by voice, without you pressing anything. Say “that’s enough” or “stop” when you are done, or tap “Stop”.',
+      convStopped: 'I stopped the voice conversation.',
+      convNotReady: 'Voice isn’t ready yet — voice conversation needs the models. Type to me for now.',
+      convBye: 'OK — I stopped the voice conversation. Tap me any time you need me.',
+      convByeShort: 'OK, I stopped the conversation. Tap me any time you need me.',
+      convCap: 'We did 30 voice turns — I stopped the conversation so it doesn’t run forever. Tap the conversation button again if you want to continue.',
+      convEmpty: 'I can’t hear you at all — I stopped the voice conversation. Tap the conversation button again when you are ready.',
+      convMicGone: 'The mic stopped — keep typing and I will answer by voice.',
+      convMicUnavailable: 'The mic isn’t available here — type to me and I will answer by voice.',
+      listening: 'I’m listening now — talk, and tap the mic again when you are done. (60 seconds max.)',
+      transcribing: 'Heard you — one second while I transcribe what you said…',
+      stopConvAndRec: 'I stopped the voice conversation and the recording.',
+      stopRec: 'I stopped the recording.',
+      stopConvAndTask: 'I stopped the voice conversation and the task — I will tell you what was done and what is left.',
+      stopTask: 'I stopped the task — I will tell you what was done and what is left.',
+      stopConvOnly: 'I stopped the voice conversation.',
+      stopNothing: 'No task is running right now.',
+      stopTourMsg: 'I stopped the tour.',
+      pageIntro: 'This is the {name} page.',
+      wholePageIntro: 'Now on the {name} page — {short}', wholePageIntroEn: 'Now on the {name} page — {short}',
+      tourPageOf: 'Page {i} of {n}',
+      slotNameUser: 'What is the user’s name?', slotNameUserHint: 'Type the name as you want it to appear.',
+      slotNameJob: 'What is the job’s name?', slotNameJobHint: 'Example: MyDocs — the name you will see in the Jobs list.',
+      slotRole: 'What role? (viewer, operator, or admin)',
+      slotRoot: 'Which folder is his? (type the full path, e.g. D:\\HR)', slotRootHint: 'It must be a folder that actually exists on the machine.',
+      slotSource: 'What is the source? (type the path of the folder or file you want to copy)', slotSourceHint: 'Example: D:\\Docs',
+      slotDest: 'What is the destination? (type the path of the folder it will be stored in)', slotDestHint: 'Example: E:\\Backups',
+      slotJobName: 'Which job? (type its name)', slotJobNameHint: 'If you don’t remember the name, ask me “how many jobs do I have?” first.',
+      roleViewer: 'Viewer (view only)', roleOperator: 'Operator', roleAdmin: 'Admin',
+      summaryBackupUser: 'I will create a new user on the Backup Server: name “{name}”, role “{role}”{root}.',
+      summaryCloudUser: 'I will create a new user on the Cloud: name “{name}”, folder “{root}”, {write} write access.',
+      summaryJob: 'I will create a new Backup Job: name “{name}”, source “{source}”, destination “{dest}”.',
+      summaryRun: 'I will run the backup “{job}” now.',
+      withWrite: 'with', withoutWrite: 'without'
+    }
+  };
+  function t(key) {
+    var L = I18N[Lang.current] || I18N.ar;
+    var v = L[key];
+    if (v === undefined) v = I18N.ar[key];
+    return (v === undefined) ? key : v;
+  }
+  function tf(key, vars) {
+    var s = t(key);
+    if (vars) Object.keys(vars).forEach(function (k) { s = s.split('{' + k + '}').join(String(vars[k])); });
+    return s;
+  }
+  var Lang = {
+    current: 'ar',
+    narrate: 'both', // 'both' | 'voice' | 'text' — the user's choice for explain/tour narration
+    init: function () {
+      try {
+        var l = window.localStorage.getItem('tv-agent-lang');
+        if (l === 'en' || l === 'ar') this.current = l;
+        var n = window.localStorage.getItem('tv-agent-narrate');
+        if (n === 'voice' || n === 'text' || n === 'both') this.narrate = n;
+      } catch (e) {}
+    },
+    set: function (l) {
+      if (l !== 'ar' && l !== 'en') return;
+      this.current = l;
+      try { window.localStorage.setItem('tv-agent-lang', l); } catch (e) {}
+      applyLang();
+    },
+    setNarrate: function (m) {
+      if (m !== 'both' && m !== 'voice' && m !== 'text') return;
+      this.narrate = m;
+      try { window.localStorage.setItem('tv-agent-narrate', m); } catch (e) {}
+    },
+    // Effective narration mode for an explain/tour: a voice mode the
+    // engines cannot serve falls back to text (never silence).
+    effectiveNarrate: function (voiceReady) {
+      if (this.narrate === 'text') return 'text';
+      return voiceReady ? this.narrate : 'text';
+    }
+  };
+
   /* Call one allowlisted IPC method with a timeout. Returns a Promise
      that resolves to the result, or null on any failure / timeout. */
   function safeCall(name, ms) {
@@ -109,7 +379,7 @@
   /* ------------------------------------------------------------------ */
   var botEl = null, panelEl = null, msgsEl = null, inputEl = null,
       stepsEl = null, stepsListEl = null, lockEl = null, statusEl = null,
-      stopBtn = null, calmChk = null;
+      stopBtn = null, calmChk = null, spotEl = null;
   var panelOpen = false;
   var greeted = false;
 
@@ -128,9 +398,19 @@
     panelEl.innerHTML =
       '<div class="tv-agent-head">' +
         '<span class="tv-agent-head-bot">' + ROBOT_SVG + '</span>' +
-        '<div><div class="tv-agent-title">TechVision Agent</div>' +
+        '<div style="flex:1 1 auto; min-width:0;"><div class="tv-agent-title">TechVision Agent</div>' +
         '<div class="tv-agent-status" id="tvAgentStatus"><span class="dot">●</span> جاهز — اكتب له</div></div>' +
+        '<button class="tv-agent-lang" type="button" id="tvAgentLang" title="غيّر اللغة / Change language">English</button>' +
         '<button class="tv-agent-x" type="button" id="tvAgentClose" aria-label="إغلاق">✕</button>' +
+      '</div>' +
+      '<div class="tv-agent-tools">' +
+        '<button type="button" class="tv-agent-tour-tab" id="tvAgentTourTab">شرح البرنامج كامل</button>' +
+        '<label class="tv-agent-narrate"><span id="tvAgentNarrateLabel">الشرح:</span>' +
+        '<select id="tvAgentNarrate">' +
+        '<option value="both">صوت + كتابة</option>' +
+        '<option value="voice">صوت بس</option>' +
+        '<option value="text">كتابة بس</option>' +
+        '</select></label>' +
       '</div>' +
       '<div class="tv-agent-lock" id="tvAgentLock" style="display:none;">🔒 البرنامج مقفول — اكتب الـ Master Password الأول عشان أشوف حالة الشغل الحقيقية. الشرح والأسئلة العامة شغالة عادي.</div>' +
       '<div class="tv-agent-quick">' +
@@ -152,10 +432,18 @@
       '</div>' +
       '<div class="tv-agent-foot">' +
         '<button type="button" class="tv-agent-stop" id="tvAgentStop" disabled title="مفيش مهمة شغالة دلوقتي">⏹ إيقاف</button>' +
-        '<span>الإيقاف بيوقف المهمة اللي شغالة</span>' +
-        '<label class="tv-agent-calm"><input type="checkbox" id="tvAgentCalm"> هدّي حركة البوت</label>' +
+        '<span id="tvAgentStopNote">الإيقاف بيوقف المهمة اللي شغالة</span>' +
+        '<label class="tv-agent-calm"><input type="checkbox" id="tvAgentCalm"> <span id="tvAgentCalmText">هدّي حركة البوت</span></label>' +
       '</div>';
     document.body.appendChild(panelEl);
+
+    /* The tour spotlight: one fixed div whose huge box-shadow dims
+       everything except the rectangle it frames. The page stays
+       faintly visible behind the dim — never blacked out. */
+    spotEl = document.createElement('div');
+    spotEl.id = 'tvAgentSpot';
+    spotEl.style.display = 'none';
+    document.body.appendChild(spotEl);
 
     msgsEl = panelEl.querySelector('#tvAgentMsgs');
     inputEl = panelEl.querySelector('#tvAgentInput');
@@ -329,6 +617,17 @@
         { label: 'زرار «Add peer»', text: 'Add peer' }
       ]
     },
+    'wireguard-site': {
+      name: 'الـ WireGuard — Site-to-Site',
+      short: 'دي صفحة ربط شبكتين ببعض (Site-to-Site) — من تاب الـ WireGuard.',
+      text: 'دي صفحة الـ Site-to-Site بتاعة الـ WireGuard — بتربط شبكتين كاملين ببعض.\n' +
+        '• أي جهاز في شبكتك يشوف أي جهاز في الشبكة التانية — عن طريق جهاز TechVision في كل شبكة.\n' +
+        '• الـ NAT بتاعها بيشتغل من هنا: نفس الشبكة الفرعية أو شبكتين مختلفتين.',
+      els: [
+        { label: 'كارت الـ NAT', sel: '#wgNatCard' },
+        { label: 'حالة الـ NAT', sel: '#wgNatStatus' }
+      ]
+    },
     'wizard': {
       name: 'إنشاء Backup Job جديد (الـ Wizard)',
       short: 'دي صفحة إنشاء شغلانة باك اب جديدة — 5 خطوات.',
@@ -356,6 +655,110 @@
       ]
     }
   };
+
+  /* Tour scripts (Finding 4b + point 6, 2026-12-05): one guided step
+     per part of the page — "here is this, here is that" — written in
+     both languages. The spotlight frames spec.sel / spec.text; a step
+     whose element is not on the page still narrates (no spotlight)
+     instead of dying. The knowledge base above stays Arabic-first;
+     the tour is the translated narration. */
+  var SHORT_EN = {
+    dashboard: 'This is the home page — a summary of everything.',
+    jobs: 'This is the list of backup jobs — each one with its state.',
+    logs: 'These are the program’s logs — everything that happened is written here.',
+    settings: 'These are the settings — opened from the gear at the top right.',
+    cloud: 'This is the Cloud — share a folder from your machine, or open a folder from another machine.',
+    'cloud-server': 'This is the Cloud server page — from here you start sharing and add users.',
+    'cloud-client': 'This is the Cloud client page — from here you open a folder shared from another machine.',
+    'cloud-mapdrive': 'This is the Map page — connect the shared folder as a drive letter (like O:).',
+    'backup-client': 'This is the Backup Client page — manage the backups of another server from here.',
+    'backup-server': 'This is the Backup Server page — this machine shares its backups with other machines.',
+    vpn: 'This is the Tailscale VPN page — it connects your machines without port forwarding.',
+    wireguard: 'This is the WireGuard VPN page — a tunnel between two networks (site-to-site).',
+    'wireguard-site': 'This is the WireGuard Site-to-Site page — connect two networks to each other.',
+    wizard: 'This is the new Backup Job page — 5 steps.',
+    restore: 'This is the restore page — bring files back from an old backup.'
+  };
+  var TOURS = {
+    dashboard: [
+      { spec: { sel: '#dashNewJob' }, ar: 'هنا زرار «Create Backup Job» — من هنا بتبدأ باك اب جديد لأي ملفات أو فولدرات.', en: 'Here is the “Create Backup Job” button — this is where a new backup starts, for any files or folders.' },
+      { spec: { sel: '#dashDonutArc' }, ar: 'وهنا كارت «Backup Storage» — الدايرة دي بتوريك مساحة الديسك اللي بيتخزن عليه الباك اب: المستعمل والفاضي.', en: 'And here is the “Backup Storage” card — this circle shows the disk where backups are stored: how much is used and how much is free.' },
+      { spec: { sel: '#dashLastBackup' }, ar: 'وهنا «آخر باك اب» — إمتى آخر مرة اتعمل باك اب، ونجح ولا فشل.', en: 'And here is the last backup — when the last backup ran, and whether it succeeded or failed.' },
+      { spec: { sel: '#dashViewJobs' }, ar: 'وزرار «View Jobs» بيودّيك لقايمة كل الشغلانات.', en: 'And the “View Jobs” button takes you to the list of all your jobs.' }
+    ],
+    jobs: [
+      { spec: { sel: '#jobsSearchInput' }, ar: 'هنا خانة البحث — دوّر على أي job بالاسم.', en: 'Here is the search box — find any job by name.' },
+      { spec: { sel: '#jobsRunBtn' }, ar: 'زرار «Run Now» بيشغّل الشغلانة المختارة دلوقتي.', en: 'The “Run Now” button runs the selected job right now.' },
+      { spec: { text: 'New Job' }, ar: 'وزرار «New Job» بيعمل شغلانة جديدة — بيفتح الـ wizard في 5 خطوات.', en: 'And the “New Job” button creates a new job — it opens the wizard in 5 steps.' },
+      { spec: { text: 'Delete All Jobs' }, ar: 'و«Delete All Jobs» بيمسح كل الـ jobs — والمسح هنا مسح بجد، مفيهوش رجعة.', en: 'And “Delete All Jobs” deletes every job — and here delete really means delete, there is no undo.' }
+    ],
+    logs: [
+      { spec: { text: 'Today' }, ar: 'تاب «Today» بيوريك اللي حصل النهاردة بس.', en: 'The “Today” tab shows only what happened today.' },
+      { spec: { text: 'Full log' }, ar: 'وتاب «Full log» هو السجل الكامل — كل حاجة من الأول.', en: 'And the “Full log” tab is the complete log — everything from the beginning.' },
+      { spec: { text: 'Backup Server Audit' }, ar: 'وتاب «Backup Server Audit» بيسجّل مين عمل إيه على الـ Backup Server — للأدمن بس.', en: 'And the “Backup Server Audit” tab records who did what on the Backup Server — for the admin only.' },
+      { spec: { text: 'Cloud Server Audit' }, ar: 'ونفس الحكاية في «Cloud Server Audit» — سجل اللي حصل على سيرفر الـ Cloud.', en: 'And the same in “Cloud Server Audit” — the record of what happened on the Cloud server.' }
+    ],
+    settings: [
+      { spec: { text: 'General' }, ar: 'تاب «General» فيه الإعدادات العامة.', en: 'The “General” tab has the general settings.' },
+      { spec: { text: 'Security' }, ar: 'وتاب «Security» فيه الـ Master Password — من هنا بتغيّره.', en: 'And the “Security” tab has the Master Password — this is where you change it.' },
+      { spec: { text: 'Save Settings' }, ar: 'وأي تغيير لازم تدوس «Save Settings» عشان يتحفظ.', en: 'And any change needs “Save Settings” to be saved.' }
+    ],
+    cloud: [
+      { spec: { sel: '#cloudModeServer' }, ar: 'كارت «Server» — من هنا جهازك ده بيشارك فولدر مع الأجهزة التانية.', en: 'The “Server” card — from here this machine shares a folder with other machines.' },
+      { spec: { sel: '#cloudModeClient' }, ar: 'وكارت «Client» — من هنا بتفتح فولدر متشارك من جهاز تاني.', en: 'And the “Client” card — from here you open a folder shared from another machine.' },
+      { spec: { text: 'Map network' }, ar: 'وتاب «Map network» بيوصّل الفولدر المتشارك كـ drive على جهازك (حرف زي O:).', en: 'And the “Map network” tab connects the shared folder as a drive on your machine (a letter like O:).' }
+    ],
+    'cloud-server': [
+      { spec: { sel: '#cloudServerStartBtn' }, ar: 'زرار «Start server» بيشغّل السيرفر — وبيقفله لما تدوس تاني.', en: 'The “Start server” button starts the server — and stops it when you tap it again.' },
+      { spec: { sel: '#cloudServerAccessSeg' }, ar: 'وهنا أوضاع الوصول الأربعة: Local (من نفس الشبكة بس)، وNormal، وTailscale، وWireGuard.', en: 'And here are the four access modes: Local (same network only), Normal, Tailscale, and WireGuard.' },
+      { spec: { text: 'Add user' }, ar: 'وزرار «Add user» بيضيف يوزر: اسم وباسورد وفولدر خاص بيه وصلاحية قراءة أو كتابة.', en: 'And the “Add user” button adds a user: a name and password, a folder of his own, and read or write permission.' }
+    ],
+    'cloud-client': [
+      { spec: { text: 'Connect' }, ar: 'زرار «Connect» بيتصل بالسيرفر بعد ما تكتب عنوانه والبورت واليوزر والباسورد.', en: 'The “Connect” button connects to the server after you type its address, port, user, and password.' },
+      { spec: { sel: '#cloudClientName' }, ar: 'وهنا بتسمّي السيرفر ده عشان يتحفظ عندك — واسم مميز يسهّل عليك تلاقيه بعدين.', en: 'And here you name this server so it is saved for you — a clear name makes it easy to find later.' }
+    ],
+    'cloud-mapdrive': [
+      { spec: { text: 'Map' }, ar: 'زرار «Map» بيوصّل الفولدر المتشارك كـ drive — الفولدر يظهر في الـ Explorer عادي.', en: 'The “Map” button connects the shared folder as a drive — the folder then shows in Explorer like any drive.' },
+      { spec: { text: 'Server' }, ar: 'وهنا بتختار السيرفر وحرف الـ drive — زي O:.', en: 'And here you pick the server and the drive letter — like O:.' }
+    ],
+    'backup-client': [
+      { spec: { sel: '#bcConnectBtn' }, ar: 'زرار «Connect» بيتصل بسيرفر باك اب تاني — بعد ما تكتب عنوانه واليوزر والباسورد.', en: 'The “Connect” button connects to another backup server — after you type its address, user, and password.' },
+      { spec: { sel: '#bcRefreshBtn' }, ar: 'وزرار «Refresh» بيحدّث اللي شايفه دلوقتي.', en: 'And the “Refresh” button refreshes what you see right now.' },
+      { spec: { text: 'Disk Management' }, ar: 'وتاب «Disk Management» — إدارة ديسكات السيرفر نفسه — للأدمن بس.', en: 'And the “Disk Management” tab — managing the server’s own disks — for the admin only.' }
+    ],
+    'backup-server': [
+      { spec: { text: 'Start server' }, ar: 'زرار «Start server» بيشغّل سيرفر الباك اب — جهازك ده يبقى سيرفر للأجهزة التانية.', en: 'The “Start server” button starts the backup server — this machine becomes a server for the other machines.' },
+      { spec: { sel: '#bsAccessSeg' }, ar: 'وهنا أوضاع الوصول الأربعة — زي الـ Cloud بالظبط.', en: 'And here are the four access modes — exactly like the Cloud.' },
+      { spec: { text: 'Add user' }, ar: 'وزرار «Add user» بيضيف يوزر للسيرفر ده — والـ admin بس اللي يقدر يدير الديسكات.', en: 'And the “Add user” button adds a user to this server — and only the admin can manage disks.' }
+    ],
+    vpn: [
+      { spec: { text: 'Connect' }, ar: 'زرار «Connect» بيشغّل الـ Tailscale VPN — بيربط أجهزتك ببعضها.', en: 'The “Connect” button starts the Tailscale VPN — it connects your machines to each other.' },
+      { spec: { text: 'Save token' }, ar: 'وهنا بتحفظ الـ API token بتاع Tailscale — والـ Save هو الطريقة الوحيدة للحفظ.', en: 'And here you save the Tailscale API token — Save is the only way to save it.' },
+      { spec: { text: 'Download Tailscale' }, ar: 'ولو Tailscale مش متسطب عندك، فيه زرار «Download Tailscale» وزرار «Install».', en: 'And if Tailscale isn’t installed, there is a “Download Tailscale” button and an “Install” button.' }
+    ],
+    wireguard: [
+      { spec: { sel: '#wgServerBtn' }, ar: 'زرار «Start server» بيشغّل سيرفر النفق.', en: 'The “Start server” button starts the tunnel server.' },
+      { spec: { sel: '#wgServerPort' }, ar: 'وهنا البورت — البورت اللي النفق بيسمع عليه (الافتراضي UDP 51820)، والقيمة الحالية باينة في الشرح اللي فوق.', en: 'And here is the port — the port the tunnel listens on (the default is UDP 51820), and the current value is in the explanation above.' },
+      { spec: { sel: '#wgServerIp' }, ar: 'وهنا عنوان السيرفر جوّه النفق — 10.0.0.1.', en: 'And here is the server address inside the tunnel — 10.0.0.1.' },
+      { spec: { text: 'Add peer' }, ar: 'وزرار «Add peer» بيضيف جهاز تاني للنفق — بالـ public key والـ IP والبورت.', en: 'And the “Add peer” button adds another machine to the tunnel — with its public key, IP, and port.' }
+    ],
+    'wireguard-site': [
+      { spec: { sel: '#wgNatCard' }, ar: 'دي صفحة الـ Site-to-Site — هنا بتربط شبكتين كاملين ببعض.', en: 'This is the Site-to-Site page — here you connect two whole networks to each other.' },
+      { spec: { sel: '#wgNatStatus' }, ar: 'وهنا حالة الـ NAT — شغالة ولا واقفة.', en: 'And here is the NAT status — running or stopped.' }
+    ],
+    wizard: [
+      { spec: { text: 'Next' }, ar: 'زرار «Next» بينقّلك للخطوة اللي بعدها — الـ wizard في 5 خطوات.', en: 'The “Next” button moves you to the next step — the wizard has 5 steps.' },
+      { spec: { text: 'Create Job' }, ar: 'وفي الآخر زرار «Create Job» بيحفظ الشغلانة.', en: 'And at the end, the “Create Job” button saves the job.' }
+    ],
+    restore: [
+      { spec: { text: 'Browse' }, ar: 'زرار «Browse» بيخليك تختار ملف الباك اب (ZIP أو .tvb).', en: 'The “Browse” button lets you pick the backup file (a ZIP or a .tvb).' },
+      { spec: { text: 'Start Restore' }, ar: 'وزرار «Start Restore» بيبدأ الاسترجاع — ولو فيه ملف مقفول بيتسجّل SKIPPED-LOCKED وبيكمّل الباقي.', en: 'And the “Start Restore” button starts the restore — and if a file is locked it is logged as SKIPPED-LOCKED and the rest continues.' }
+    ]
+  };
+  /* The whole-program tour (point 6): every page, in the order the
+     program itself presents them — Backup first, then Cloud, then the
+     two VPNs, then Settings. */
+  var WHOLE_TOUR_PAGES = ['dashboard', 'jobs', 'wizard', 'restore', 'logs', 'backup-client', 'backup-server', 'cloud', 'cloud-server', 'cloud-client', 'cloud-mapdrive', 'vpn', 'wireguard', 'settings'];
 
   /* How-to guides: read-only steps. The Agent shows them; the user clicks. */
   var HOWTOS = [
@@ -443,6 +846,40 @@
     }
     return false;
   }
+  /* Typo tolerance (Finding 2): edit distance over normed words.
+     Only for the task nouns/verbs in understand() — never for
+     confirm/cancel words (a fuzzy "اعملها" would be a safety hole).
+     Same rules as the Rust core (levenshtein + fuzzy_has). */
+  function lev(a, b) {
+    var av = Array.from(a), bv = Array.from(b);
+    if (!av.length) return bv.length;
+    if (!bv.length) return av.length;
+    var prev = [], cur = [], i, j;
+    for (j = 0; j <= bv.length; j++) prev[j] = j;
+    for (i = 1; i <= av.length; i++) {
+      cur[0] = i;
+      for (j = 1; j <= bv.length; j++) {
+        var cost = av[i - 1] === bv[j - 1] ? 0 : 1;
+        cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
+      }
+      var tmp = prev; prev = cur; cur = tmp;
+    }
+    return prev[bv.length];
+  }
+  function fuzzyHas(q, words) {
+    for (var i = 0; i < words.length; i++) {
+      var w = norm(words[i]);
+      if (q.indexOf(w) !== -1) return true;
+      if (w.indexOf(' ') !== -1 || w.length < 3) continue;
+      var toks = q.split(' ');
+      for (var j = 0; j < toks.length; j++) {
+        var tk = toks[j];
+        if (!tk || tk.length < 3) continue;
+        if (lev(tk, w) <= 1) return true;
+      }
+    }
+    return false;
+  }
   function score(q, words) {
     var n = 0;
     for (var i = 0; i < words.length; i++) {
@@ -488,15 +925,26 @@
     try {
       var d = new Date(ts);
       if (isNaN(d.getTime())) return '';
-      var months = ['يناير','فبراير','مارس','أبريل','مايو','يونيو','يوليو','أغسطس','سبتمبر','أكتوبر','نوفمبر','ديسمبر'];
+      var en = Lang.current === 'en';
+      var months = en
+        ? ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December']
+        : ['يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو', 'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'];
       var h = d.getHours(), m = d.getMinutes();
-      var ampm = h >= 12 ? 'م' : 'ص';
+      var ampm = en ? (h >= 12 ? ' PM' : ' AM') : (h >= 12 ? 'م' : 'ص');
       var hh = h % 12; if (hh === 0) hh = 12;
-      return d.getDate() + ' ' + months[d.getMonth()] + '، ' + hh + ':' + (m < 10 ? '0' : '') + m + ' ' + ampm;
+      return en
+        ? d.getDate() + ' ' + months[d.getMonth()] + ', ' + hh + ':' + (m < 10 ? '0' : '') + m + ampm
+        : d.getDate() + ' ' + months[d.getMonth()] + '، ' + hh + ':' + (m < 10 ? '0' : '') + m + ' ' + ampm;
     } catch (e) { return ''; }
   }
   function fmtSize(b) {
     b = Number(b) || 0;
+    if (Lang.current === 'en') {
+      if (b >= 1073741824) return (b / 1073741824).toFixed(1) + ' GB';
+      if (b >= 1048576) return (b / 1048576).toFixed(1) + ' MB';
+      if (b >= 1024) return (b / 1024).toFixed(0) + ' KB';
+      return b + ' B';
+    }
     if (b >= 1073741824) return (b / 1073741824).toFixed(1) + ' جيجا';
     if (b >= 1048576) return (b / 1048576).toFixed(1) + ' ميجا';
     if (b >= 1024) return (b / 1024).toFixed(0) + ' كيلو';
@@ -513,7 +961,7 @@
     };
   }
   function gateLockedNote() {
-    return '🔒 البرنامج مقفول دلوقتي — اكتب الـ Master Password الأول (زرار «Enter master password») وبعدين اسألني تاني.';
+    return t('gateLockedNote');
   }
 
   var stateHandlers = {
@@ -521,7 +969,7 @@
     jobCount: function () {
       return Promise.all([safeCall('getStoredJobs'), safeCall('getJobHistory'), safeCall('vaultStatus')])
         .then(function (r) {
-          if (!r[2]) return 'مش قادر أشوف الحالة دلوقتي — جرّب تاني.';
+          if (!r[2]) return t('cantSee');
           if (r[2].locked) return gateLockedNote();
           var templates = Array.isArray(r[0]) ? r[0] : [];
           var history = Array.isArray(r[1]) ? r[1] : [];
@@ -541,80 +989,92 @@
             var detail = last ? ('آخر عملية: ' + (normJobLite(last).status === 'COMPLETED' ? 'ناجحة' : normJobLite(last).status === 'FAILED' ? 'فاشلة' : normJobLite(last).status)) : 'لسه متشغلتش ولا مرة';
             return { label: name, detail: detail };
           }));
-          var out = 'عندك ' + templates.length + ' شغلانة (job) متسجلة';
-          if (templates.length) out += ': ' + templates.slice(0, 5).map(function (t) { return normJobLite(t).name; }).join('، ') + (templates.length > 5 ? '…' : '');
-          out += '، و' + runs.length + ' عملية باك اب متسجلة في السجل.';
-          return out;
+          var list = '';
+          if (templates.length) list = ': ' + templates.slice(0, 5).map(function (x) { return normJobLite(x).name; }).join(Lang.current === 'en' ? ', ' : '، ') + (templates.length > 5 ? '…' : '');
+          return tf('jobCount', { n: templates.length, list: list, m: runs.length });
         });
     },
     /* Last backup? */
     lastBackup: function () {
       return Promise.all([safeCall('getJobHistory'), safeCall('vaultStatus')])
         .then(function (r) {
-          if (!r[1]) return 'مش قادر أشوف الحالة دلوقتي — جرّب تاني.';
+          if (!r[1]) return t('cantSee');
           if (r[1].locked) return gateLockedNote();
           var history = (Array.isArray(r[0]) ? r[0] : []).map(normJobLite)
             .filter(function (j) { return j.status === 'COMPLETED' || j.status === 'FAILED'; });
-          if (!history.length) return 'مفيش باك اب متسجل لسه — اعمل أول باك اب من «Create Backup Job».';
+          if (!history.length) return t('jobsNone');
           history.sort(function (a, b) { return new Date(b.ts) - new Date(a.ts); });
           var last = history[0];
           var when = fmtDate(last.ts);
-          return 'آخر باك اب: «' + last.name + '» — ' + (last.status === 'COMPLETED' ? 'نجح' : 'فشل') + (when ? '، ' + when : '') + (last.size ? '، حجمه ' + fmtSize(last.size) : '') + '.';
+          var sep = Lang.current === 'en' ? ', ' : '، ';
+          return tf('lastBackup', {
+            name: last.name,
+            result: last.status === 'COMPLETED' ? t('lastBackupOk') : t('lastBackupFail'),
+            when: when ? sep + when : '',
+            size: last.size ? sep + (Lang.current === 'en' ? 'size ' : 'حجمه ') + fmtSize(last.size) : ''
+          });
         });
     },
     /* Anything running now? */
     running: function () {
       return Promise.all([safeCall('getActiveJobs'), safeCall('vaultStatus')])
         .then(function (r) {
-          if (!r[1]) return 'مش قادر أشوف الحالة دلوقتي — جرّب تاني.';
+          if (!r[1]) return t('cantSee');
           if (r[1].locked) return gateLockedNote();
           var active = Array.isArray(r[0]) ? r[0] : [];
           var running = active.filter(function (a) { return a && a.status === 'running'; });
-          if (!running.length) return 'مفيش باك اب شغال دلوقتي — كل حاجة واقفة.';
-          return 'شغال دلوقتي: ' + running.map(function (a) { return a.name || a.jobId || 'باك اب'; }).join('، ') + '.';
+          if (!running.length) return t('runningNone');
+          return tf('runningSome', { names: running.map(function (a) { return a.name || a.jobId || 'باك اب'; }).join(Lang.current === 'en' ? ', ' : '، ') });
         });
     },
     /* Cloud server state? */
     cloudServer: function () {
       return safeCall('cloudGetConfig').then(function (c) {
-        if (!c) return 'مش قادر أشوف حالة الـ Cloud دلوقتي — جرّب تاني.';
+        if (!c) return t('cantSee');
         if (c.locked) return gateLockedNote();
         var s = c.server || {};
         var users = Array.isArray(s.users) ? s.users.length : 0;
-        return 'سيرفر الـ Cloud: ' + (s.running ? 'شغال' : (s.enabled ? 'متفعّل بس واقف' : 'واقف')) +
-          '، البورت ' + (s.port || 8443) + '، وعندك ' + users + ' يوزر.' +
-          (s.accessMode ? ' وضع الوصول: ' + s.accessMode + '.' : '');
+        return tf('cloudServer', {
+          state: s.running ? t('srvRunning') : (s.enabled ? t('srvEnabledStopped') : t('srvStopped')),
+          port: s.port || 8443, users: users,
+          mode: s.accessMode ? ' ' + tf('liveMode', { mode: s.accessMode }) + '.' : ''
+        });
       });
     },
     /* Backup server state? */
     backupServer: function () {
       return safeCall('backupServerGetConfig').then(function (c) {
-        if (!c) return 'مش قادر أشوف حالة الـ Backup Server دلوقتي — جرّب تاني.';
+        if (!c) return t('cantSee');
         if (c.locked) return gateLockedNote();
         var s = c.server || {};
         var users = Array.isArray(s.users) ? s.users.length : 0;
-        return 'الـ Backup Server: ' + (s.running ? 'شغال' : (s.enabled ? 'متفعّل بس واقف' : 'واقف')) +
-          '، البورت ' + (s.port || 8443) + '، وعندك ' + users + ' يوزر.' +
-          (s.accessMode ? ' وضع الوصول: ' + s.accessMode + '.' : '');
+        return tf('backupServer', {
+          state: s.running ? t('srvRunning') : (s.enabled ? t('srvEnabledStopped') : t('srvStopped')),
+          port: s.port || 8443, users: users,
+          mode: s.accessMode ? ' ' + tf('liveMode', { mode: s.accessMode }) + '.' : ''
+        });
       });
     },
     /* Tailscale VPN state? */
     vpn: function () {
       return safeCall('vpnGetStatus').then(function (s) {
-        if (!s) return 'مش قادر أشوف حالة الـ VPN دلوقتي — جرّب تاني.';
+        if (!s) return t('cantSee');
         if (s.locked) return gateLockedNote();
-        if (!s.installed) return 'الـ Tailscale VPN: مش متسطب على الجهاز ده — من صفحة الـ VPN فيه زرار «Download Tailscale» و«Install».';
-        return 'الـ Tailscale VPN: ' + (s.connected ? 'متصل' : 'مش متصل') + '.';
+        if (!s.installed) return t('vpnNotInstalled');
+        return tf('vpnState', { state: s.connected ? t('vpnConnected') : t('vpnNotConnected') });
       });
     },
     /* WireGuard state? */
     wireguard: function () {
       return safeCall('wgGetStatus').then(function (s) {
-        if (!s) return 'مش قادر أشوف حالة الـ WireGuard دلوقتي — جرّب تاني.';
+        if (!s) return t('cantSee');
         if (s.locked) return gateLockedNote();
         var peers = (s.server && Array.isArray(s.server.peers)) ? s.server.peers.length : 0;
-        return 'الـ WireGuard: السيرفر ' + (s.serverRunning ? 'شغال' : 'واقف') +
-          (peers ? '، وعليه ' + peers + ' جهاز متصل.' : '.');
+        if (!peers && Array.isArray(s.peers)) peers = s.peers.length;
+        return tf('wgState', {
+          state: s.serverRunning ? t('srvRunning') : t('srvStopped'),
+          peers: peers ? tf('wgPeers', { n: peers }) : ''
+        });
       });
     },
     /* "Free space?" — getDrives() returns letters + labels only (no
@@ -623,25 +1083,111 @@
        for free space, instead of printing empty numbers. */
     drives: function () {
       return safeCall('getDrives').then(function (d) {
-        if (!Array.isArray(d) || !d.length) return 'مش قادر أشوف الديسكات دلوقتي — جرّب تاني.';
+        if (!Array.isArray(d) || !d.length) return t('drivesNone');
         var lines = d.slice(0, 6).map(function (x) {
           var letter = x.letter || x.device || '';
-          return '• ' + (letter ? letter + ': ' : '') + (x.label ? '(' + x.label + ')' : 'من غير اسم');
+          return '• ' + (letter ? letter + ': ' : '') + (x.label ? '(' + x.label + ')' : (Lang.current === 'en' ? 'unnamed' : 'من غير اسم'));
         });
-        return 'الديسكات على الجهاز:\n' + lines.join('\n') + '\nوالمساحة الفاضية لكل ديسك باينة في كارت «Backup Storage» على الـ Dashboard.';
+        return tf('drives', { lines: lines.join('\n') });
       });
     },
     /* Last log lines? */
     lastLog: function () {
       return safeCall('getAppLog').then(function (r) {
-        if (!r) return 'مش قادر أشوف الـ Logs دلوقتي — جرّب تاني.';
+        if (!r) return t('cantSee');
         if (r.error === 'GATE_LOCKED') return gateLockedNote();
         var lines = Array.isArray(r.lines) ? r.lines : [];
-        if (!lines.length) return 'الـ Logs فاضية دلوقتي.';
-        return 'آخر حاجة في الـ Logs:\n' + lines.slice(-3).map(function (l) { return '• ' + String(l).slice(0, 160); }).join('\n');
+        if (!lines.length) return t('lastLogEmpty');
+        return tf('lastLog', { lines: lines.slice(-3).map(function (l) { return '• ' + String(l).slice(0, 160); }).join('\n') });
       });
     }
   };
+
+  /* ------------------------------------------------------------------ */
+  /* 7b. Live values for the explain (Finding 3, 2026-12-05).           */
+  /*     "اشرح لي الصفحة دي" must name the page's CURRENT values —     */
+  /*     the port he just changed, the mode, the user count — not the   */
+  /*     written description alone. Readers first (the IPC state the   */
+  /*     program itself reports), DOM input values second (what the    */
+  /*     page actually shows — the WG port field is the value he       */
+  /*     typed, even before Save). A value no reader returns is        */
+  /*     reported unknown — never invented.                            */
+  /* ------------------------------------------------------------------ */
+  function domVal(id) {
+    try { var el = document.getElementById(id); return el ? String(el.value || '').trim() : ''; } catch (e) { return ''; }
+  }
+  function liveStateLines(key) {
+    var liveKey = key === 'wireguard-site' ? 'wireguard' : key;
+    if (liveKey === 'wireguard') {
+      return safeCall('wgGetStatus').then(function (s) {
+        if (!s) return t('liveCurrent') + '\n' + t('livePortUnknown');
+        if (s.locked) return gateLockedNote();
+        var lines = [t('liveCurrent')];
+        var port = domVal('wgServerPort');
+        if (!port && s.server) port = s.server.listenPort;
+        lines.push(port ? tf('livePort', { port: port }) : t('livePortUnknown'));
+        var addr = domVal('wgServerIp');
+        if (!addr && s.server) addr = s.server.address;
+        lines.push(addr ? tf('liveAddress', { addr: addr }) : t('liveAddrUnknown'));
+        lines.push(s.serverRunning ? t('liveServerRunning') : t('liveServerStopped'));
+        var peers = (s.server && Array.isArray(s.server.peers)) ? s.server.peers.length : 0;
+        if (!peers && Array.isArray(s.peers)) peers = s.peers.length;
+        lines.push(tf('livePeers', { n: peers }));
+        return lines.join('\n');
+      });
+    }
+    if (liveKey === 'backup-server') {
+      return safeCall('backupServerGetConfig').then(function (c) {
+        if (!c) return t('liveCurrent') + '\n' + t('livePortUnknown');
+        if (c.locked) return gateLockedNote();
+        var s = c.server || {};
+        var lines = [t('liveCurrent')];
+        lines.push(tf('livePortShared', { port: s.port || 8443 }));
+        if (s.accessMode) lines.push(tf('liveMode', { mode: s.accessMode }));
+        lines.push(tf('liveUsers', { n: Array.isArray(s.users) ? s.users.length : 0 }));
+        lines.push(s.running ? t('liveServerRunning') : t('liveServerStopped'));
+        return lines.join('\n');
+      });
+    }
+    if (liveKey === 'cloud-server' || liveKey === 'cloud') {
+      return safeCall('cloudGetConfig').then(function (c) {
+        if (!c) return t('liveCurrent') + '\n' + t('livePortUnknown');
+        if (c.locked) return gateLockedNote();
+        var s = c.server || {};
+        var lines = [t('liveCurrent')];
+        lines.push(tf('livePortCloud', { port: s.port || 8443 }));
+        if (s.accessMode) lines.push(tf('liveMode', { mode: s.accessMode }));
+        lines.push(tf('liveUsers', { n: Array.isArray(s.users) ? s.users.length : 0 }));
+        lines.push(s.running ? t('liveServerRunning') : t('liveServerStopped'));
+        if (liveKey === 'cloud') lines.push(tf('liveClients', { n: Array.isArray(c.clients) ? c.clients.length : 0 }));
+        return lines.join('\n');
+      });
+    }
+    if (liveKey === 'dashboard') {
+      return Promise.all([stateHandlers.jobCount(), stateHandlers.lastBackup()]).then(function (r) {
+        var seen = {}, out = [];
+        r.forEach(function (x) { String(x || '').split('\n').forEach(function (ln) { if (ln && !seen[ln]) { seen[ln] = 1; out.push(ln); } }); });
+        return out.length ? t('liveCurrent') + '\n' + out.join('\n') : '';
+      });
+    }
+    if (liveKey === 'jobs') {
+      return stateHandlers.jobCount().then(function (x) { return x ? t('liveCurrent') + '\n' + x : ''; });
+    }
+    if (liveKey === 'logs') {
+      return stateHandlers.lastLog().then(function (x) { return x || ''; });
+    }
+    if (liveKey === 'vpn') {
+      return stateHandlers.vpn().then(function (x) { return x ? t('liveCurrent') + '\n' + x : ''; });
+    }
+    if (liveKey === 'cloud-mapdrive') {
+      return safeCall('cloudMapdriveStatus').then(function (s) {
+        if (!s) return '';
+        var n = Array.isArray(s.mappings) ? s.mappings.length : 0;
+        return t('liveCurrent') + '\n' + tf('liveMappings', { n: n });
+      });
+    }
+    return Promise.resolve('');
+  }
 
   /* ------------------------------------------------------------------ */
   /* 8. Highlighter — outline only. Never clicks, never types.          */
@@ -702,23 +1248,86 @@
   /* ------------------------------------------------------------------ */
   /* 9. The answer engine                                               */
   /* ------------------------------------------------------------------ */
-  var VOICE_PENDING = 'الصوت لسه بيتجرب على جهازك الأول (المرحلة صفر) — المايك والمخ والصوت لسه ما اتركّبوش في البرنامج. اكتب لي دلوقتي وأنا أرد عليك كتابة.';
-  var DONT_KNOW = 'مش عارف أجاوب على دي — ومش هخترع إجابة.\n' +
-    'أنا أقدر: أشرح لك أي صفحة في البرنامج، وأورّيك أي زرار أو حاجة فيها، وأقولك تعمل حاجة إزاي خطوة خطوة، وأقولك حالة الشغل الحقيقية (كام job، آخر باك اب إمتى، السيرفرات شغالة ولا لأ).\n' +
-    'جرّب: «اشرح لي الصفحة دي» أو «إزاي أعمل Backup Job جديد؟» أو «آخر باك اب إمتى؟»';
 
+  /* The explain is a guided tour now (Finding 4b): the first lines
+     are the answer bubble (in text modes), and the tour walks the
+     page with the spotlight + narration. The first element is
+     highlighted synchronously, before any await, so the answer is
+     never a bare paragraph while the live values load. */
+  function explainKey(key) {
+    var p = PAGES[key];
+    if (!p) return Promise.resolve({ text: t('dontKnow') });
+    var first = (p.els && p.els[0]) ? findEl(p.els[0]) : null;
+    if (first) highlightEl(first);
+    var base = tf('pageIntro', { name: p.name }) + '\n\n' + p.text;
+    return liveStateLines(key).catch(function () { return ''; }).then(function (live) {
+      return Voice.checkReady().then(function (ready) {
+        var mode = Lang.effectiveNarrate(ready);
+        var intro = base + (live ? '\n\n' + live : '');
+        if (!ready && Lang.narrate !== 'text') intro += '\n\n' + t('voiceNotReadyNote');
+        // The tour walks the page; the intro is the answer bubble in
+        // text modes (the tour only speaks it) and spoken-only in
+        // voice mode (the caller returns no bubble then).
+        Tour.start(key, { intro: intro, voiceReady: ready, mode: mode });
+        if (mode === 'voice') return { text: null, spoken: true };
+        return { text: intro };
+      }).catch(function () {
+        Tour.start(key, { intro: base, voiceReady: false, mode: 'text' });
+        return { text: base };
+      });
+    });
+  }
   function explainCurrentPage() {
     var key = currentPageKey();
     var p = PAGES[key];
-    if (!p) return { text: DONT_KNOW };
-    var first = (p.els && p.els[0]) ? findEl(p.els[0]) : null;
-    if (first) highlightEl(first);
-    return { text: 'دي صفحة ' + p.name + '.\n\n' + p.text };
+    if (!p) return Promise.resolve({ text: t('dontKnow') });
+    return explainKey(key);
+  }
+  /* Page-name aliases for "اشرح لي صفحة الـ X" / "ورّيني صفحة الـ X" /
+     "what is the X page". Most specific first: "سيرفر الكلاود" must
+     win over "الكلاود", "site-to-site" over "wireguard". */
+  var PAGE_ALIASES = [
+    { nav: 'dashboard', key: 'dashboard', aliases: ['لوحه التحكم', 'داشبورد', 'dashboard', 'الصفحه الرئيسيه', 'الرئيسيه'] },
+    { nav: 'jobs', key: 'jobs', aliases: ['jobs', 'جوبز', 'الشغلانات'] },
+    { nav: 'logs', key: 'logs', aliases: ['logs', 'اللوجز', 'السجلات', 'سجل البرنامج'] },
+    { nav: 'settings', key: 'settings', aliases: ['settings', 'الاعدادات', 'الترس'] },
+    { nav: 'cloud-server', key: 'cloud-server', aliases: ['cloud server', 'سيرفر الكلاود', 'كلاود سيرفر', 'سيرفر السحابه'] },
+    { nav: 'cloud-client', key: 'cloud-client', aliases: ['cloud client', 'كلاينت الكلاود', 'كلاود كلاينت'] },
+    { nav: 'cloud-mapdrive', key: 'cloud-mapdrive', aliases: ['map network', 'mapdrive', 'الماب', 'توصيل درايف'] },
+    { nav: 'cloud', key: 'cloud', aliases: ['cloud overview', 'نظره عامه الكلاود', 'صفحه الكلاود', 'الكلاود', 'cloud'] },
+    { nav: 'backup-server', key: 'backup-server', aliases: ['backup server', 'باك اب سيرفر', 'سيرفر الباك اب', 'سيرفر النسخ'] },
+    { nav: 'backup-client', key: 'backup-client', aliases: ['backup client', 'باك اب كلاينت', 'كلاينت الباك اب'] },
+    { nav: 'wireguard-site', key: 'wireguard-site', aliases: ['site-to-site', 'site to site', 'ربط شبكتين'] },
+    { nav: 'wireguard', key: 'wireguard', aliases: ['wireguard overview', 'واير جارد', 'الواير جارد', 'wireguard', 'النفق'] },
+    { nav: 'vpn', key: 'vpn', aliases: ['tailscale', 'تايلسكيل', 'vpn', 'الفي بي ان'] },
+    { nav: 'wizard', key: 'wizard', aliases: ['wizard', 'ويزارد', 'انشاء job', 'create job', 'job جديد'] },
+    { nav: 'restore', key: 'restore', aliases: ['restore', 'ريستور', 'الاسترجاع', 'استرجاع باك اب'] }
+  ];
+  function findPageInText(q) {
+    for (var i = 0; i < PAGE_ALIASES.length; i++) {
+      var e = PAGE_ALIASES[i];
+      for (var j = 0; j < e.aliases.length; j++) {
+        if (q.indexOf(norm(e.aliases[j])) !== -1) return { nav: e.nav, key: e.key };
+      }
+    }
+    return null;
+  }
+  /* Explain a NAMED page: navigate there first (the app's own nav),
+     then explain what is showing. */
+  function explainPage(navKey, contentKey) {
+    try { navTo(navKey); } catch (e) {}
+    return waitMs(700).then(function () {
+      var key = contentKey || currentPageKey();
+      if (navKey === 'wireguard-site') key = 'wireguard-site';
+      var p = PAGES[key];
+      if (!p) return { text: t('dontKnow') };
+      return explainKey(key);
+    });
   }
   function showMainThing() {
     var key = currentPageKey();
     var p = PAGES[key];
-    if (!p) return { text: DONT_KNOW };
+    if (!p) return { text: t('dontKnow') };
     var done = 0;
     (p.els || []).slice(0, 3).forEach(function (spec) {
       var el = findEl(spec);
@@ -754,17 +1363,9 @@
   function showElement(q) {
     /* "ورّيني X" — strip the show words, highlight what is left. */
     var rest = q.replace(/وريني|ورينى|اظهر|فين|show|me/g, ' ').replace(/\s+/g, ' ').trim();
-    /* Page names first: "ورّيني الـ Backup Server" */
-    var pageKeys = Object.keys(PAGES);
-    for (var i = 0; i < pageKeys.length; i++) {
-      var pk = pageKeys[i];
-      var pname = norm(PAGES[pk].name);
-      if (rest && pname.indexOf(rest) !== -1) {
-        var nav = document.querySelector('[data-nav="' + pk + '"]');
-        if (nav) highlightEl(nav);
-        return { text: 'دي صفحة ' + PAGES[pk].name + ' — ' + PAGES[pk].short + '\nافتحها من الـ sidebar على الشمال، وأنا أشرحها لك بالتفصيل.' };
-      }
-    }
+    /* Page names: navigate there and explain it with the tour. */
+    var named = findPageInText(q);
+    if (named) return explainPage(named.nav, named.key);
     if (!rest) return showMainThing();
     /* Egyptian synonyms for button labels ("زرار التشغيل" = Run/Start). */
     var SYN = [
@@ -808,6 +1409,27 @@
     return { text: 'مش لاقي «' + rest + '» على الصفحة دي (' + pageName(currentPageKey()) + '). جرّب تقولي اسم الزرار زي ما هو مكتوب، أو قولي «اشرح لي الصفحة دي» وأنا أورّيك أهم حاجة فيها.' };
   }
 
+  /* "اعمل لي يوزر" with no target: never guess — ask Backup or
+     Cloud, as two chips. A name already given rides along in the
+     chip question, so the user is not asked twice. */
+  function askUserTarget(u) {
+    var name = (u && u.slots && u.slots.name) || '';
+    var en = Lang.current === 'en';
+    var backupQ = en
+      ? 'create a user on the backup server' + (name ? ' named ' + name : '')
+      : 'اعمل لي يوزر جديد على الباك اب' + (name ? ' اسمه ' + name : '');
+    var cloudQ = en
+      ? 'create a user on the cloud' + (name ? ' named ' + name : '')
+      : 'اعمل لي يوزر جديد على الكلاود' + (name ? ' اسمه ' + name : '');
+    return Promise.resolve({
+      text: t('askUserTargetQ'),
+      chips: [
+        { label: 'Backup Server', q: backupQ },
+        { label: 'Cloud', q: cloudQ }
+      ]
+    });
+  }
+
   /* ---- 11g. The answer router (Phase 2): tasks first, then the LLM
      for free questions, then the Phase 1 knowledge. ---- */
   function answer(rawText) {
@@ -817,6 +1439,7 @@
     }
     return Native.understand(rawText).then(function (u) {
       if (u && u.kind === 'task') { Conversation.noteTask(u.task, u.slots); return startTaskConversation(u); }
+      if (u && u.kind === 'ask-user-target') return askUserTarget(u);
       if (u && u.kind === 'followup') return answerFollowup(rawText, u);
       if (u && u.kind === 'free') return answerFree(rawText, u);
       return answerPhase1(rawText);
@@ -846,10 +1469,10 @@
     }
     if (ref === 'cancel') {
       if (activeChoice) { var ac2 = activeChoice; activeChoice = null; ac2.resolve('cancel'); return Promise.resolve({ text: null }); }
-      if (taskConv) { taskConv = null; return Promise.resolve({ text: 'ألغيت المهمة — مفيش حاجة اتعملت.' }); }
+      if (taskConv) { taskConv = null; return Promise.resolve({ text: t('taskCancelled') }); }
       return Promise.resolve({ text: 'مفيش حاجة ألغيها دلوقتي.' });
     }
-    return Promise.resolve({ text: DONT_KNOW });
+    return Promise.resolve({ text: t('dontKnow') });
   }
   function stripCjk(s) {
     return (s || '').replace(/[\u2E80-\u9FFF\uF900-\uFAFF]+/g, '').replace(/[ \t]+/g, ' ').trim();
@@ -859,7 +1482,10 @@
     // code-switches to Chinese on Arabic prompts (measured). The
     // deterministic engine stays primary — this path never plans a task.
     var dialect = (u && u.dialect) || Mirror.detectDialect(rawText);
-    var langNote = dialect === 'en'
+    // The panel language wins when the user picked English: an
+    // English panel gets English free answers. Otherwise the reply
+    // follows the dialect of the question, as before.
+    var langNote = (Lang.current === 'en' || dialect === 'en')
       ? 'Answer in English, exactly the same language as the question.'
       : 'جاوب بنفس اللهجة اللي في السؤال بالظبط (مصري لو السؤال مصري، فصحى لو السؤال فصحى). متكتبش ولا كلمة صيني ولا إنجليزي.';
     // Phase 3: the last turns travel with the free question, so the
@@ -871,40 +1497,48 @@
     var prompt = '<|im_start|>system\nأنت مساعد مصري ذكي اسمك TechVision Agent، جوّه برنامج TechVision Suite. ' + langNote + ' جاوب باختصار (جملتين بالكتير) وبكلام عادي بسيط من غير مصطلحات صعبة. لو مش عارف الإجابة قول «مش عارف» وخلاص.' + historyBlock + '<|im_end|>\n<|im_start|>user\n' + rawText + '<|im_end|>\n<|im_start|>assistant\n';
     return Native.llmAsk(prompt, '').then(function (r) {
       var txt = r && r.ok ? stripCjk(r.text) : '';
-      if (!txt || txt.length < 2) return { text: DONT_KNOW };
+      if (!txt || txt.length < 2) return { text: t('dontKnow') };
       // The 0.5B model sometimes answers by repeating the system
       // prompt verbatim (measured 2026-12-05) — often the prompt echo
       // plus extra generated text, so a whole-reply substring check
       // does not catch it. The signature line is the giveaway: a
       // genuine answer never contains the system prompt's own
       // identity sentence. On an echo, say "don't know" instead.
-      if (txt.indexOf('أنت مساعد مصري ذكي اسمك TechVision Agent') !== -1) return { text: DONT_KNOW };
+      if (txt.indexOf('أنت مساعد مصري ذكي اسمك TechVision Agent') !== -1) return { text: t('dontKnow') };
       Voice.speakReply(txt, dialect);
       return { text: txt, spoken: true };
-    }).catch(function () { return { text: DONT_KNOW }; });
+    }).catch(function () { return { text: t('dontKnow') }; });
   }
   function answerPhase1(rawText) {
     var q = norm(rawText);
-    if (!q) return Promise.resolve({ text: 'اكتب سؤالك وأنا أرد عليك.' });
+    if (!q) return Promise.resolve({ text: t('emptyQ') });
     /* Voice questions — honest: not wired yet. */
     if (has(q, ['صوت', 'مايك', 'اتكلم', 'voice', 'mic', 'كلمك'])) {
       return Native.modelsStatus().then(function (s) {
-        if (s && s.voiceReady) return { text: 'الصوت جاهز — دوس على المايك 🎙 واتكلم، وأنا هرد عليك بالصوت كمان. (ملحوظة: صوت الرد دلوقتي أردني — صوت مصري حقيقي لسه بندوّر عليه.)' };
-        if (s && s.error === 'native-unavailable') return { text: VOICE_PENDING };
-        return { text: 'الصوت لسه مش جاهز: ' + ((s && s.detail) || (s && s.error) || 'الموديلات مش كاملة') + ' — اكتب لي دلوقتي.' };
+        if (s && s.voiceReady) return { text: t('voiceReady') };
+        if (s && s.error === 'native-unavailable') return { text: t('voicePending') };
+        return { text: tf('voiceNotReadyDetail', { detail: ((s && s.detail) || (s && s.error) || t('modelsIncomplete')) }) };
       });
     }
     /* Greeting */
     if (has(q, ['سلام', 'اهلا', 'ازيك', 'هاي', 'hello', 'hi', 'صباح', 'مساء', 'عامله ايه'])) {
-      return Promise.resolve({ text: 'أهلاً بيك! أنا TechVision Agent — أشرح لك أي صفحة في البرنامج وأجاوب على أسئلتك.\nجرّب: «اشرح لي الصفحة دي» أو «إزاي أعمل Backup Job جديد؟»' });
+      return Promise.resolve({ text: t('greetShort') });
     }
     /* Who are you / what can you do */
     if (has(q, ['انت مين', 'مين انت', 'بتعمل ايه', 'تقدر تعمل ايه', 'ايه اللي تقدر'])) {
-      return Promise.resolve({ text: 'أنا TechVision Agent — مساعد جوّه البرنامج.\nأنا بشرح أي صفحة، وبنفّذ المهام الجاهزة بموافقتك خطوة خطوة قدامك: اعمل يوزر على الـ Backup أو الـ Cloud، اعمل Backup Job، أو شغّل باك اب دلوقتي.\nمش بلمس الكود خالص، ومش بعمل حاجة من نفسي — كل خطوة بتتأكد منها الأول، والباسورد انت اللي بتكتبه بنفسك دايماً.' });
+      return Promise.resolve({ text: t('whoami') });
     }
     /* Thanks / ok */
     if (has(q, ['شكرا', 'متشكر', 'تمام', 'ماشي', 'اوكي', 'ok'])) {
-      return Promise.resolve({ text: 'العفو — أي وقت تحتاجني دوس عليّا.' });
+      return Promise.resolve({ text: t('thanks') });
+    }
+    /* A named page + an explain/show word (or "صفحة"/"page"/"overview"):
+       navigate there and tour it. A bare "ايه هو الـ X" (what IS X)
+       has no page word and no explain/show verb, so it falls through
+       to the topics below — it stays a concept question. */
+    var namedPage = findPageInText(q);
+    if (namedPage && (has(q, ['اشرح', 'explain', 'وريني', 'ورينى', 'اظهر', 'show']) || has(q, ['صفحه', 'page', 'overview']))) {
+      return explainPage(namedPage.nav, namedPage.key);
     }
     /* "What is this?" — bare, on a page: explain the page. */
     if (q === 'ايه ده' || q === 'ايه دي' || q === 'ده ايه' || q === 'دي ايه' || q === 'ايه الصفحه دي') {
@@ -963,9 +1597,9 @@
     if (bestT && bestTS > 0) return Promise.resolve({ text: bestT.text });
     /* What-is questions with a known noun */
     if (has(q, ['ايه', 'يعني ايه', 'what'])) {
-      return Promise.resolve({ text: DONT_KNOW });
+      return Promise.resolve({ text: t('dontKnow') });
     }
-    return Promise.resolve({ text: DONT_KNOW });
+    return Promise.resolve({ text: t('dontKnow') });
   }
 
   /* ------------------------------------------------------------------ */
@@ -994,7 +1628,7 @@
   }
   function showSteps(title, steps) {
     var titleEl = panelEl.querySelector('#tvAgentStepsTitle');
-    titleEl.textContent = 'الخطوات — ' + title;
+    titleEl.textContent = t('stepsTitle') + ' — ' + title;
     stepsListEl.innerHTML = '';
     steps.forEach(function (s) {
       var li = document.createElement('li');
@@ -1021,11 +1655,25 @@
     // typed turns are caught here (same words, same farewell).
     if (ConvMode.on && ConvMode.isStopPhrase(q)) {
       ConvMode.stop('phrase');
-      var bye = 'تمام — وقفت المحادثة الصوتية. أي وقت تحتاجني دوس عليّا.';
+      var bye = t('convBye');
       addMsg('agent', bye);
       Conversation.add('agent', bye, dialect);
-      Voice.speakReply('تمام، وقفت المحادثة. أي وقت تحتاجني دوس عليّا.', dialect);
+      Voice.speakReply(t('convByeShort'), dialect);
       return Promise.resolve({ text: null });
+    }
+    // A new question stops a running tour first — otherwise the
+    // tour's step bubbles land on top of the new answer. "خلاص" /
+    // "كفاية" during a tour stops it with a word; any other question
+    // stops it silently and answers the question instead.
+    if (Tour.active) {
+      if (ConvMode.isStopPhrase(q)) {
+        Tour.stop('phrase');
+        var tourBye = t('tourStopped');
+        addMsg('agent', tourBye);
+        Conversation.add('agent', tourBye, dialect);
+        return Promise.resolve({ text: null });
+      }
+      Tour.stop('new-question');
     }
     var routed = routeTaskText(q);
     if (routed) {
@@ -1051,9 +1699,47 @@
       if (ConvMode.on && txt && !res.spoken) Voice.speakReply(txt, dialect);
       return res;
     }).catch(function () {
-      thinking.textContent = 'حصلت مشكلة وأنا بجاوب — جرّب تاني.';
+      thinking.textContent = t('answerProblem');
       return null;
     });
+  }
+
+  /* Apply the selected language to every panel string (Finding 4a).
+     Called once at startup (after Lang.init reads the stored choice)
+     and on every toggle. The messages already posted stay as they are
+     — only the chrome + the next replies switch. */
+  function applyLang() {
+    var en = Lang.current === 'en';
+    try { panelEl.classList.toggle('tv-agent-en', en); } catch (e) {}
+    try { botEl.title = t('botTitle'); } catch (e) {}
+    function q(sel) { try { return panelEl.querySelector(sel); } catch (e) { return null; } }
+    function setText(sel, txt) { var el = q(sel); if (el) el.textContent = txt; }
+    var langBtn = q('#tvAgentLang');
+    if (langBtn) langBtn.textContent = en ? 'العربية' : 'English';
+    setText('#tvAgentLock', t('lockNote'));
+    var quick = panelEl.querySelectorAll('.tv-agent-quick button');
+    var qk = [t('quickExplain'), t('quickHow'), t('quickShow')];
+    for (var i = 0; i < quick.length && i < qk.length; i++) quick[i].textContent = qk[i];
+    if (inputEl) inputEl.placeholder = t('placeholder');
+    var mic = q('#tvAgentMic'); if (mic) { mic.title = t('micTitle'); mic.setAttribute('aria-label', t('micTitle')); }
+    var conv = q('#tvAgentConv'); if (conv) { conv.title = t('convTitle'); conv.setAttribute('aria-label', t('convTitle')); }
+    var send = q('#tvAgentSend'); if (send) send.setAttribute('aria-label', t('sendAria'));
+    var x = q('#tvAgentClose'); if (x) x.setAttribute('aria-label', t('closeAria'));
+    if (stopBtn) { stopBtn.textContent = t('stopBtn'); stopBtn.title = stopBtn.disabled ? t('stopTitleOff') : t('stopTitleOn'); }
+    setText('#tvAgentStopNote', t('stopNote'));
+    setText('#tvAgentCalmText', t('calmLabel'));
+    var st = q('#tvAgentStepsTitle'); if (st && stepsEl.style.display === 'none') st.textContent = t('stepsTitle');
+    var sn = panelEl.querySelector('.tv-agent-steps-note'); if (sn && stepsEl.style.display === 'none') sn.textContent = t('stepsNote');
+    var tab = q('#tvAgentTourTab'); if (tab) tab.textContent = Tour.active ? t('tourTabStop') : t('tourTab');
+    setText('#tvAgentNarrateLabel', t('narrateLabel'));
+    var sel = q('#tvAgentNarrate');
+    if (sel) {
+      var opts = sel.querySelectorAll('option');
+      var vals = [t('narrateBoth'), t('narrateVoice'), t('narrateText')];
+      for (var j = 0; j < opts.length && j < vals.length; j++) opts[j].textContent = vals[j];
+      sel.value = Lang.narrate;
+    }
+    setGateNote();
   }
 
   function setGateNote() {
@@ -1061,8 +1747,8 @@
       var locked = !v || v.locked;
       lockEl.style.display = locked ? '' : 'none';
       statusEl.innerHTML = locked
-        ? '<span class="dot" style="color:var(--warning,#f59e0b);">●</span> البرنامج مقفول — الشرح شغال، والحالة بعد الـ Master Password'
-        : '<span class="dot">●</span> جاهز — اكتب له';
+        ? '<span class="dot" style="color:var(--warning,#f59e0b);">●</span> ' + t('statusLocked')
+        : '<span class="dot">●</span> ' + t('statusReady');
     });
   }
 
@@ -1074,8 +1760,8 @@
     setGateNote();
     if (!greeted) {
       greeted = true;
-      addMsg('agent', 'أهلاً بيك! أنا TechVision Agent.\nأنا بشرح أي صفحة، وبنفّذ المهام الجاهزة بموافقتك خطوة خطوة قدامك: اعمل يوزر على الـ Backup أو الـ Cloud، اعمل Backup Job، أو شغّل باك اب دلوقتي. وأي حاجة تانية اسألني وأنا أرد عليك كتابة أو بالصوت لو الصوت جاهز.\nالقاعدة: مفيش حاجة بتتحفظ أو بتشتغل قبل ما تدوس «اعملها» — والباسورد انت اللي بتكتبه بنفسك دايماً.');
-      addMsg('note', 'جرّب: «اشرح لي الصفحة دي» — أو دوس على الزرار اللي فوق.');
+      addMsg('agent', t('greeting'));
+      addMsg('note', t('greetingHint'));
     }
     setTimeout(function () { try { inputEl.focus(); } catch (e) {} }, 260);
   }
@@ -1083,6 +1769,7 @@
     // Phase 3: closing the panel ends the conversation loop too —
     // the mic must never keep listening behind a closed panel.
     if (ConvMode.on) ConvMode.stop('panel-closed');
+    if (Tour.active) Tour.stop('panel-closed');
     panelOpen = false;
     panelEl.classList.remove('tv-agent-open');
     panelEl.setAttribute('aria-hidden', 'true');
@@ -1091,6 +1778,19 @@
   }
 
   function wireEvents() {
+    /* Language + narration prefs (stored like the calm toggle). */
+    Lang.init();
+    applyLang();
+    panelEl.querySelector('#tvAgentLang').addEventListener('click', function () {
+      Lang.set(Lang.current === 'ar' ? 'en' : 'ar');
+    });
+    panelEl.querySelector('#tvAgentTourTab').addEventListener('click', function () {
+      if (Tour.active) Tour.stop('tab');
+      else Tour.startWhole();
+    });
+    var narrSel = panelEl.querySelector('#tvAgentNarrate');
+    narrSel.value = Lang.narrate;
+    narrSel.addEventListener('change', function () { Lang.setNarrate(narrSel.value); });
     botEl.addEventListener('click', function () {
       if (panelOpen) closePanel(); else openPanel();
     });
@@ -1104,9 +1804,11 @@
       // Barge-in (Phase 3): tapping the mic while the Agent is
       // speaking stops its voice first, then listens.
       if (Voice.currentAudio) { Voice.stopSpeaking(); }
+      // A running tour stops too — the user is about to speak.
+      if (Tour.active) Tour.stop('mic');
       if (Voice.rec) {
         micBtn.classList.remove('tv-agent-mic-rec');
-        addMsg('agent', 'سمعتك — ثانية واحدة بترجم اللي قولته…');
+        addMsg('agent', t('transcribing'));
         // Phase 3: the shared finish path (transcribe -> show what
         // was heard -> run the turn). It used to live here inline
         // and posted the user line twice (🎙 + plain); now once.
@@ -1116,7 +1818,7 @@
       Voice.startRecording().then(function (r) {
         if (!r.ok) { addMsg('agent', r.text || 'الصوت مش جاهز — اكتب لي دلوقتي.'); return; }
         micBtn.classList.add('tv-agent-mic-rec');
-        addMsg('agent', 'بسمعك دلوقتي — اتكلم، ودوس على المايك تاني لما تخلص. (أقصى حاجة 60 ثانية.)');
+        addMsg('agent', t('listening'));
       });
     });
     // Phase 3 — continuous conversation mode toggle.
@@ -1140,13 +1842,17 @@
     stopBtn.addEventListener('click', function () {
       // Phase 3: Stop ends the conversation loop first (and the
       // recording/task with it) — one button stops everything.
+      // A running tour stops here too (its own stop line, no bubble
+      // flood — the tour's own stop already says it stopped).
+      var stoppedTour = Tour.active;
+      if (stoppedTour) Tour.stop('stop-button');
       var stoppedConv = ConvMode.on;
       if (stoppedConv) ConvMode.stop('stop-button');
-      if (Voice.rec) { TaskRunner.stop('stop-button'); addMsg('agent', stoppedConv ? 'وقفت المحادثة الصوتية والتسجيل.' : 'وقفت التسجيل.'); return; }
+      if (Voice.rec) { TaskRunner.stop('stop-button'); addMsg('agent', stoppedConv ? t('stopConvAndRec') : t('stopRec')); return; }
       if (TaskRunner.stop('stop-button')) {
-        addMsg('agent', stoppedConv ? 'وقفت المحادثة الصوتية والمهمة — هقولك اللي اتعمل واللي فاضل.' : 'وقفت المهمة — هقولك اللي اتعمل واللي فاضل.');
+        addMsg('agent', stoppedConv ? t('stopConvAndTask') : t('stopTask'));
       } else {
-        addMsg('agent', stoppedConv ? 'وقفت المحادثة الصوتية.' : 'مفيش مهمة شغالة دلوقتي.');
+        addMsg('agent', stoppedConv ? t('stopConvOnly') : (stoppedTour ? t('stopTourMsg') : t('stopNothing')));
       }
     });
     /* Calm toggle — panel-local (localStorage). A Settings-page toggle
@@ -1168,6 +1874,289 @@
       if (api && typeof api.onGateLocked === 'function') api.onGateLocked(setGateNote);
     } catch (e) {}
   }
+
+  /* ------------------------------------------------------------------ */
+  /* 10b. The guided tour (Finding 4b + point 6, 2026-12-05).           */
+  /*     A page explain is a tour, not a paragraph: the Agent navigates */
+  /*     to the page itself (the app's own sidebar nav, through the    */
+  /*     existing navTo), walks its parts one by one — "here is this,  */
+  /*     here is that" — dims the rest of the page with the spotlight  */
+  /*     and frames the part being explained, and narrates it with     */
+  /*     voice and/or text exactly as the user chose (Lang.narrate).   */
+  /*     Voice-only speaks; text-only writes; both does both. A voice  */
+  /*     mode the engines cannot serve falls back to text, with one    */
+  /*     honest line saying so. The tour is stoppable at any moment    */
+  /*     (Stop button, the tour tab, Escape, panel close, a new        */
+  /*     question, or "خلاص"). The run loop threads its state object  */
+  /*     through every step, so starting a new tour can never be       */
+  /*     hijacked by the previous tour's still-running chain.          */
+  /* ------------------------------------------------------------------ */
+  var Tour = (function () {
+    var S = null; // current tour state (null when idle)
+    var curSpotEl = null;
+    function tourStepsFor(key) {
+      var list = TOURS[key] || [];
+      var out = list.map(function (s) { return { spec: s.spec || null, ar: s.ar, en: s.en }; });
+      if (out.length) return out;
+      var p = PAGES[key];
+      (p && p.els || []).slice(0, 3).forEach(function (e) {
+        out.push({ spec: e, ar: e.label, en: e.label });
+      });
+      return out;
+    }
+    function stepText(step) { return Lang.current === 'en' ? (step.en || step.ar) : step.ar; }
+    function stepDelay(text, spoke) {
+      if (spoke) return 700;
+      return Math.min(6500, 2400 + String(text || '').length * 22);
+    }
+    function showTourSteps(title, steps) {
+      var titleEl = panelEl.querySelector('#tvAgentStepsTitle');
+      if (titleEl) titleEl.textContent = title;
+      stepsListEl.innerHTML = '';
+      steps.forEach(function (s) {
+        var li = document.createElement('li');
+        li.textContent = stepText(s);
+        li.setAttribute('data-state', 'pending');
+        stepsListEl.appendChild(li);
+      });
+      var n = panelEl.querySelector('.tv-agent-steps-note');
+      if (n) n.textContent = t('tourStepsNote');
+      stepsEl.style.display = '';
+    }
+    function updateTourTab() {
+      try {
+        var tab = panelEl.querySelector('#tvAgentTourTab');
+        if (tab) tab.textContent = (S && !S.stopped && !S.settled) ? t('tourTabStop') : t('tourTab');
+      } catch (e) {}
+    }
+    function clearSpotEl() {
+      if (curSpotEl) { try { curSpotEl.classList.remove('tv-agent-highlight'); } catch (e) {} curSpotEl = null; }
+      if (spotEl) { spotEl.style.opacity = '0'; spotEl.style.display = 'none'; }
+    }
+    function positionSpotlight(el) {
+      if (!spotEl) return false;
+      clearSpotEl();
+      if (!el) return false;
+      var r = null;
+      try { r = el.getBoundingClientRect(); } catch (e) { r = null; }
+      if (!r || r.width === 0 || r.height === 0) return false;
+      var pad = 6;
+      spotEl.style.display = 'block';
+      spotEl.style.opacity = '1';
+      spotEl.style.top = Math.max(0, r.top - pad) + 'px';
+      spotEl.style.left = Math.max(0, r.left - pad) + 'px';
+      spotEl.style.width = (r.width + pad * 2) + 'px';
+      spotEl.style.height = (r.height + pad * 2) + 'px';
+      try { el.classList.add('tv-agent-highlight'); } catch (e) {}
+      curSpotEl = el;
+      return true;
+    }
+    // Interruptible wait: returns as soon as the tour stops.
+    function tourWait(st, ms) {
+      var end = Date.now() + ms;
+      function tick() {
+        if (S !== st || st.stopped) return Promise.resolve();
+        var left = end - Date.now();
+        if (left <= 0) return Promise.resolve();
+        return waitMs(Math.min(200, left)).then(tick);
+      }
+      return tick();
+    }
+    function speak(text) {
+      var dialect = Lang.current === 'en' ? 'en' : Conversation.dialectFor(text);
+      return Voice.speakReply(text, dialect).then(function (ok) { return !!ok; }).catch(function () { return false; });
+    }
+    function finish(st, stopped) {
+      if (st.settled) return;
+      st.settled = true;
+      clearSpotEl();
+      hideSteps();
+      updateTourTab();
+      var taskRunning = false;
+      try { taskRunning = !!(TaskRunner.current); } catch (e) {}
+      if (!taskRunning) setStopEnabled(false);
+      var doneText = '';
+      if (!stopped) {
+        var lastPage = st.pages[Math.max(0, st.pageIdx)] || st.pages[0];
+        doneText = st.whole ? t('tourWholeDone') : tf('tourDone', { page: pageName(lastPage) });
+      }
+      var p = Promise.resolve();
+      if (doneText) {
+        if (st.mode !== 'voice') { addMsg('agent', doneText); Conversation.add('agent', doneText, Conversation.dialectFor(doneText)); }
+        if (st.mode !== 'text') p = speak(doneText).then(function () {});
+      }
+      p.then(function () {
+        if (S === st) S = null;
+        st.resolve({ done: !stopped, stopped: stopped });
+      });
+    }
+    function runSteps(st, steps) {
+      var chain = Promise.resolve();
+      steps.forEach(function (step, idx) {
+        chain = chain.then(function () {
+          if (S !== st || st.stopped) return;
+          st.stepIdx = idx;
+          markStep(idx, 'running');
+          var el = findEl(step.spec);
+          if (el) { try { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {} }
+          return tourWait(st, 450).then(function () {
+            if (S !== st || st.stopped) return;
+            if (el) positionSpotlight(el); else clearSpotEl();
+            var text = stepText(step);
+            if (st.mode !== 'voice') { addMsg('agent', text); Conversation.add('agent', text, Conversation.dialectFor(text)); }
+            var p = Promise.resolve(false);
+            if (st.mode !== 'text') p = speak(text);
+            return p.then(function (spoke) {
+              if (S !== st || st.stopped) return;
+              markStep(idx, 'done');
+              return tourWait(st, st.stepDelayMs != null ? st.stepDelayMs : stepDelay(text, spoke));
+            });
+          });
+        });
+      });
+      return chain;
+    }
+    function runPage(st, key, pIdx) {
+      var steps = tourStepsFor(key);
+      var navOk = true;
+      try { navOk = st.navFn(key) !== false; } catch (e) { navOk = false; }
+      if (!navOk) return Promise.resolve(); // page would not be showing; skip its narration silently
+      return tourWait(st, st.pageDelayMs).then(function () {
+        if (S !== st || st.stopped) return;
+        st.pageIdx = pIdx; st.stepIdx = -1;
+        var name = pageName(key);
+        var title = (st.whole ? t('tourWholeTitle') + ' — ' + tf('tourPageOf', { i: pIdx + 1, n: st.pages.length }) + ': ' : t('tourTitle') + ': ') + name;
+        showTourSteps(title, steps);
+        // Whole tours carry the live values of the pages that have
+        // them (same lines the explain prints). Single-page tours get
+        // their live lines from the caller (the answer bubble).
+        var liveP = st.whole ? liveStateLines(key) : Promise.resolve('');
+        return liveP.then(function (live) {
+          if (S !== st || st.stopped) return;
+          var introText;
+          if (st.whole) {
+            var short = Lang.current === 'en' ? (SHORT_EN[key] || (PAGES[key] && PAGES[key].short) || '') : (PAGES[key] && PAGES[key].short) || '';
+            introText = tf('wholePageIntro', { name: name, short: short });
+            if (live) introText += '\n\n' + live;
+          } else {
+            introText = st.intro || '';
+          }
+          var first = steps.length ? findEl(steps[0].spec) : null;
+          if (first) { try { first.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {} }
+          return tourWait(st, 450).then(function () {
+            if (S !== st || st.stopped) return;
+            if (first) positionSpotlight(first);
+            // Intro narration: a single-page tour's intro was already
+            // posted by the caller (the answer bubble) — the tour
+            // only speaks it. A whole-tour intro is posted/spoken by
+            // the tour itself.
+            var post = st.whole ? (st.mode !== 'voice') : false;
+            var doSpeak = st.mode !== 'text';
+            var p = Promise.resolve(false);
+            if (post && introText) { addMsg('agent', introText); Conversation.add('agent', introText, Conversation.dialectFor(introText)); }
+            if (doSpeak && introText) p = speak(introText);
+            return p.then(function (spoke) {
+              if (S !== st || st.stopped) return;
+              return tourWait(st, st.stepDelayMs != null ? st.stepDelayMs : stepDelay(introText, spoke));
+            }).then(function () {
+              if (S !== st || st.stopped) return;
+              return runSteps(st, steps);
+            });
+          });
+        });
+      });
+    }
+    function run(st) {
+      var chain = Promise.resolve();
+      if (st.opening) {
+        chain = chain.then(function () {
+          if (S !== st || st.stopped) return;
+          if (st.mode !== 'voice') { addMsg('agent', st.opening); Conversation.add('agent', st.opening, Conversation.dialectFor(st.opening)); }
+          var p = Promise.resolve(false);
+          if (st.mode !== 'text') p = speak(st.opening);
+          return p.then(function (spoke) {
+            if (S !== st || st.stopped) return;
+            return tourWait(st, st.stepDelayMs != null ? st.stepDelayMs : stepDelay(st.opening, spoke));
+          });
+        });
+      }
+      st.pages.forEach(function (key, pIdx) {
+        chain = chain.then(function () {
+          if (S !== st || st.stopped) return;
+          return runPage(st, key, pIdx);
+        });
+      });
+      return chain.then(function () { finish(st, !!(S === st && st.stopped)); }).catch(function () { finish(st, true); });
+    }
+    function start(pages, opts) {
+      opts = opts || {};
+      if (S) stop('restart');
+      var readyP = (opts.voiceReady !== undefined)
+        ? Promise.resolve(!!opts.voiceReady)
+        : Voice.checkReady().catch(function () { return false; });
+      return readyP.then(function (ready) {
+        var mode = opts.mode || Lang.effectiveNarrate(ready);
+        var resolveFn;
+        var doneP = new Promise(function (res) { resolveFn = res; });
+        var st = {
+          pages: (typeof pages === 'string' ? [pages] : (pages || []).slice()), pageIdx: -1, stepIdx: -1, mode: mode, voiceReady: ready,
+          whole: !!opts.whole, intro: opts.intro || '', opening: opts.opening || '',
+          stopped: false, settled: false,
+          navFn: opts.navFn || navTo,
+          stepDelayMs: (opts.stepDelayMs != null ? opts.stepDelayMs : null),
+          pageDelayMs: (opts.pageDelayMs != null ? opts.pageDelayMs : 700),
+          resolve: resolveFn
+        };
+        S = st;
+        if (hlTimer) { clearTimeout(hlTimer); hlTimer = null; }
+        setStopEnabled(true);
+        updateTourTab();
+        run(st);
+        return doneP;
+      });
+    }
+    function startWhole(opts) {
+      opts = opts || {};
+      var readyP = (opts.voiceReady !== undefined)
+        ? Promise.resolve(!!opts.voiceReady)
+        : Voice.checkReady().catch(function () { return false; });
+      return readyP.then(function (ready) {
+        var opening = t('tourWholeIntro');
+        if (!ready && Lang.narrate !== 'text') opening += '\n\n' + t('voiceNotReadyNote');
+        return start(WHOLE_TOUR_PAGES, {
+          whole: true, opening: opening, voiceReady: ready,
+          mode: opts.mode, navFn: opts.navFn,
+          stepDelayMs: opts.stepDelayMs, pageDelayMs: opts.pageDelayMs
+        });
+      });
+    }
+    function stop(why) {
+      if (!S) return false;
+      S.stopped = true;
+      try { Voice.stopSpeaking(); } catch (e) {}
+      clearSpotEl();
+      hideSteps();
+      updateTourTab();
+      var taskRunning = false;
+      try { taskRunning = !!(TaskRunner.current); } catch (e) {}
+      if (!taskRunning) setStopEnabled(false);
+      if (!S.settled) { S.settled = true; S.resolve({ done: false, stopped: true, why: why || 'stop' }); }
+      return true;
+    }
+    function state() {
+      if (!S) return { active: false, whole: false, pageIdx: -1, stepIdx: -1, total: 0, mode: Lang.narrate, pageKey: null };
+      var cur = S.pages[S.pageIdx];
+      return {
+        active: !S.stopped && !S.settled, whole: S.whole, pageIdx: S.pageIdx, stepIdx: S.stepIdx,
+        total: cur ? tourStepsFor(cur).length : 0, mode: S.mode, pageKey: cur || null
+      };
+    }
+    return {
+      get active() { return !!S && !S.stopped && !S.settled; },
+      start: start, startWhole: startWhole, stop: stop, state: state,
+      buildSteps: tourStepsFor, wholePages: WHOLE_TOUR_PAGES.slice()
+    };
+  })();
 
   /* ------------------------------------------------------------------ */
   /* 11. Phase 2 — Native bridge + task engine + voice                  */
@@ -1216,7 +2205,10 @@
           }
         }
       }
-      var markers = ['اسمه', 'اسم', 'name', 'يوزر', 'user'];
+      // "named" before "name": "named test" contains "name" as a
+      // substring — the old order took the "d" after it, then fell
+      // through to the "user" marker and returned "on" (Finding 2).
+      var markers = ['اسمه', 'اسم', 'named', 'name', 'يوزر', 'user'];
       // "يوزر X" — X is the name UNLESS it is a preposition or a
       // location word: "يوزر على الكلاود" used to extract "على"
       // (norm: "علي") as the name (Phase 3 catch — parity with the
@@ -1234,7 +2226,7 @@
           var words = rest.split(/[\s,;:]+/).filter(function (w) { return !!w; });
           var word = words.length ? words[0].replace(/^[^\p{L}\p{N}_.-]+/u, '').replace(/[^\p{L}\p{N}_.-]+$/u, '') : '';
           if (!word) continue;
-          if (m <= 2) {
+          if (m <= 3) {
             // "احنا" is never a name — it is "we". Whisper hears
             // "احمد" as "احنا" from the Jordanian TTS voice; without
             // this guard the task would carry a wrong name instead of
@@ -1337,16 +2329,20 @@
       return [];
     }
     function taskSummary(task, slots) {
+      // English when the panel language is English (the Rust core's
+      // summary stays Arabic — its task_summary_ar is out of this
+      // round's lib.rs scope; the mirror path is what runs on the
+      // device while the native brain is down).
       if (task === 'create-backup-user') {
-        return 'هعمل يوزر جديد على الـ Backup Server: الاسم «' + (slots.name || '؟') + '»، والصلاحية «' + (slots.role || '؟') + '»' + (slots.root ? '، والفولدر «' + slots.root + '»' : '') + '.';
+        return tf('summaryBackupUser', { name: slots.name || '؟', role: slots.role || '؟', root: slots.root ? (Lang.current === 'en' ? ', folder “' + slots.root + '”' : '، والفولدر «' + slots.root + '»') : '' });
       }
       if (task === 'create-cloud-user') {
-        return 'هعمل يوزر جديد على الـ Cloud: الاسم «' + (slots.name || '؟') + '»، والفولدر «' + (slots.root || '؟') + '»، و' + (slots.canWrite === 'false' ? 'من غير' : 'معاه') + ' كتابة.';
+        return tf('summaryCloudUser', { name: slots.name || '؟', root: slots.root || '؟', write: slots.canWrite === 'false' ? t('withoutWrite') : t('withWrite') });
       }
       if (task === 'create-job') {
-        return 'هعمل Backup Job جديد: الاسم «' + (slots.name || '؟') + '»، والمصدر «' + (slots.source || '؟') + '»، والوجهة «' + (slots.destination || '؟') + '».';
+        return tf('summaryJob', { name: slots.name || '؟', source: slots.source || '؟', dest: slots.destination || '؟' });
       }
-      if (task === 'run-backup') return 'هشغّل باك اب «' + (slots.jobName || '؟') + '» دلوقتي.';
+      if (task === 'run-backup') return tf('summaryRun', { job: slots.jobName || '؟' });
       return '';
     }
     function slotsFor(task, q) {
@@ -1424,16 +2420,30 @@
           }
         }
         var task = null;
-        if (has(q, ['اعمل', 'انشئ', 'ضيف', 'create', 'add', 'اعمل لي', 'اعملي']) && has(q, ['يوزر', 'user', 'مستخدم', 'ليزر']) && has(q, ['كلاود', 'cloud'])) task = 'create-cloud-user';
-        else if (has(q, ['اعمل', 'انشئ', 'ضيف', 'create', 'add', 'اعمل لي', 'اعملي']) && has(q, ['يوزر', 'user', 'مستخدم', 'ليزر']) && has(q, ['باك اب', 'backup', 'باكب', 'الباك'])) task = 'create-backup-user';
-        else if (has(q, ['شغل', 'شغّل', 'نفذ', 'run', 'اعمل']) && has(q, ['باك اب', 'backup', 'باكب', 'الباك']) && (has(q, ['دلوقتي', 'حالا', 'النهارده', 'الان', 'now']) || has(q, ['job', 'شغلانه', 'جوب']))) task = 'run-backup';
-        else if (has(q, ['اعمل', 'انشئ', 'create', 'اعمل لي', 'اعملي']) && has(q, ['job', 'شغلانه', 'جوب', 'باك اب جديد', 'backup'])) task = 'create-job';
+        // Typo tolerance (Finding 2): "اعمل create jop" must still
+        // start create-job — "jop" is edit-distance 1 from "job".
+        // "كريت" is the Arabic spelling of "create" ("كريت لي يوزر").
+        if (fuzzyHas(q, ['اعمل', 'انشئ', 'ضيف', 'create', 'add', 'اعمل لي', 'اعملي', 'كريت']) && fuzzyHas(q, ['يوزر', 'user', 'مستخدم', 'ليزر', 'ليوز']) && fuzzyHas(q, ['كلاود', 'cloud'])) task = 'create-cloud-user';
+        else if (fuzzyHas(q, ['اعمل', 'انشئ', 'ضيف', 'create', 'add', 'اعمل لي', 'اعملي', 'كريت']) && fuzzyHas(q, ['يوزر', 'user', 'مستخدم', 'ليزر', 'ليوز']) && fuzzyHas(q, ['باك اب', 'backup', 'باكب', 'الباك'])) task = 'create-backup-user';
+        else if (fuzzyHas(q, ['شغل', 'شغّل', 'نفذ', 'run', 'اعمل']) && fuzzyHas(q, ['باك اب', 'backup', 'باكب', 'الباك']) && (has(q, ['دلوقتي', 'حالا', 'النهارده', 'الان', 'now']) || fuzzyHas(q, ['job', 'شغلانه', 'جوب'])) && !has(q, ['فيه', 'هل', 'ايه اللي', 'ايه اللى'])) task = 'run-backup'; // "فيه باك اب شغال دلوقتي؟" is a state question, not a command — fuzzy "شغل" also matches the adjective "شغال" (distance 1), so question markers veto the run command.
+        else if (fuzzyHas(q, ['اعمل', 'انشئ', 'create', 'اعمل لي', 'اعملي', 'كريت']) && fuzzyHas(q, ['job', 'شغلانه', 'جوب', 'باك اب جديد', 'backup'])) task = 'create-job';
         // "ازاي اعمل X" is a HOW-TO question, not a task — Phase 1
         // answered it with steps and Phase 2 must keep that. Only an
         // explicit delegation ("اعمل لي / اعملي") stays a task.
         var howto = has(q, ['ازاي', 'كيف', 'how']);
         var delegated = has(q, ['اعمل لي', 'اعملي', 'اعمللي', 'اعملها لي', 'سوي لي']);
         if (howto && !delegated) task = null;
+        // "اعمل لي يوزر" with NO target (no Backup, no Cloud): never
+        // guess which one — ask. Same how-to guard as the tasks above.
+        if (!task && !(howto && !delegated) &&
+            fuzzyHas(q, ['اعمل', 'انشئ', 'ضيف', 'create', 'add', 'اعمل لي', 'اعملي', 'كريت']) &&
+            fuzzyHas(q, ['يوزر', 'user', 'مستخدم', 'ليزر', 'ليوز']) &&
+            !fuzzyHas(q, ['كلاود', 'cloud', 'باك اب', 'backup', 'باكب', 'الباك'])) {
+          var askSlots = {};
+          var askName = extractName(q);
+          if (askName) askSlots.name = askName;
+          return { ok: true, kind: 'ask-user-target', slots: askSlots, dialect: dialect };
+        }
         if (task) {
           var sm = slotsFor(task, q);
           // Phase 3 parity with Rust: "بنفس الاسم" carries a slot the
@@ -1765,7 +2775,7 @@
   function setStopEnabled(on) {
     try {
       stopBtn.disabled = !on;
-      stopBtn.title = on ? 'إيقاف المهمة اللي شغالة' : 'مفيش مهمة شغالة دلوقتي';
+      stopBtn.title = on ? t('stopTitleOn') : t('stopTitleOff');
     } catch (e) {}
   }
 
@@ -1780,9 +2790,24 @@
     return key ? c.slots[key] : (step.value || '');
   }
 
+  /* The app's own navigation: the sidebar nav button's own handler
+     (renderer.js: the [data-nav] click runs showView + the panel
+     sync). renderer.js is an IIFE, so no view function is on window
+     — the nav button IS the app's navigation entry point, and the
+     task engine + the tour both go through it. The wizard, the
+     restore view and Settings have no [data-nav] item; their own
+     sidebar/header buttons are the same mechanism (the probe uses
+     them too). No OS mouse, no automation tool — only the app's own
+     buttons, exactly as a user tap runs them. */
+  var NAV_FALLBACK = { wizard: 'navNewJob', restore: 'navRestore', settings: 'settingsBtn' };
   function navTo(pageKey) {
     var nav = document.querySelector('[data-nav="' + pageKey + '"]');
     if (nav) { nav.click(); return true; }
+    var fb = NAV_FALLBACK[pageKey];
+    if (fb) {
+      var el = document.getElementById(fb);
+      if (el) { el.click(); return true; }
+    }
     return false;
   }
   function clickTarget(target) {
@@ -1846,7 +2871,7 @@
   }
   function showPlanSteps(plan) {
     var titleEl = panelEl.querySelector('#tvAgentStepsTitle');
-    titleEl.textContent = 'المهمة — ' + (plan.summary || plan.task);
+    titleEl.textContent = t('planTitle') + ' — ' + (plan.summary || plan.task);
     stepsListEl.innerHTML = '';
     plan.steps.forEach(function (s) {
       var li = document.createElement('li');
@@ -1856,7 +2881,7 @@
     });
     stepsEl.style.display = '';
     var note = panelEl.querySelector('.tv-agent-steps-note');
-    if (note) note.textContent = 'دي الخطوات اللي هنفّذها قدامك — كل خطوة هتتعلم وهي شغالة. دوس «إيقاف» في أي وقت عشان أوقف.';
+    if (note) note.textContent = t('stepsNote');
   }
 
   function checkRole() {
@@ -1867,23 +2892,46 @@
     });
   }
 
+  /* A save is async in the program (the click returns at once; the
+     main process still hashes the password with scrypt and writes
+     the file). A single verify read right after the click races it
+     — on a loaded machine the save lands after the read and the
+     task wrongly reports "verifyFailed" even though the user WAS
+     created. Poll like the run-backup verify already does (15s). */
+  function pollVerify(checkFn) {
+    var end = Date.now() + 15000;
+    var poll = function () {
+      return Promise.resolve().then(checkFn).then(function (ok) {
+        if (ok) return true;
+        if (Date.now() > end) return false;
+        return waitMs(800).then(poll);
+      });
+    };
+    return poll();
+  }
   function verifyStep(c, step) {
     if (c.task === 'create-backup-user') {
-      return safeCall('backupServerGetConfig').then(function (cfg) {
-        var users = (cfg && cfg.server && cfg.server.users) || [];
-        return users.some(function (u) { return (u.name || u) === c.slots.name; });
+      return pollVerify(function () {
+        return safeCall('backupServerGetConfig').then(function (cfg) {
+          var users = (cfg && cfg.server && cfg.server.users) || [];
+          return users.some(function (u) { return (u.name || u) === c.slots.name; });
+        });
       });
     }
     if (c.task === 'create-cloud-user') {
-      return safeCall('cloudGetConfig').then(function (cfg) {
-        var users = (cfg && cfg.server && cfg.server.users) || [];
-        return users.some(function (u) { return (u.name || u) === c.slots.name; });
+      return pollVerify(function () {
+        return safeCall('cloudGetConfig').then(function (cfg) {
+          var users = (cfg && cfg.server && cfg.server.users) || [];
+          return users.some(function (u) { return (u.name || u) === c.slots.name; });
+        });
       });
     }
     if (c.task === 'create-job') {
-      return safeCall('getStoredJobs').then(function (jobs) {
-        var list = Array.isArray(jobs) ? jobs : [];
-        return list.some(function (j) { return (j.name || j.jobName) === c.slots.name; });
+      return pollVerify(function () {
+        return safeCall('getStoredJobs').then(function (jobs) {
+          var list = Array.isArray(jobs) ? jobs : [];
+          return list.some(function (j) { return (j.name || j.jobName) === c.slots.name; });
+        });
       });
     }
     if (c.task === 'run-backup') {
@@ -1923,18 +2971,18 @@
     return chain.then(function () {
       var entry = TaskRunner.finish(c, 'done');
       hideSteps();
-      return { text: 'خلصت ✅ — ' + (c.plan.summary || '') + '\nاتسجلت في سجلّي (اسألني «سجل مهامي» عشان تشوفه).' };
+      return { text: tf('taskDone', { summary: c.plan.summary || '' }) };
     }).catch(function (err) {
       hideSteps();
       if (err && err.stopped) {
-        var r = TaskRunner.abort(c, 'وقفت المهمة زي ما طلبت.');
+        var r = TaskRunner.abort(c, t('taskStoppedByRequest'));
         return r;
       }
       if (err && err.cancelled) {
-        var r2 = TaskRunner.abort(c, 'ألغيت المهمة — مفيش حاجة اتحفظت.');
+        var r2 = TaskRunner.abort(c, t('taskCancelledNothingSaved'));
         return r2;
       }
-      var msg = (err && err.message) ? err.message : 'حصلت مشكلة وأنا بنفّذ — وقفت قبل ما أكمّل.';
+      var msg = (err && err.message) ? err.message : t('taskErrorGeneric');
       var r3 = TaskRunner.abort(c, msg);
       return r3;
     });
@@ -1999,23 +3047,23 @@
         }
         case 'wait-password': {
           var pw = document.getElementById(step.target);
-          if (!pw) throw new Error('مش لاقي خانة الباسورد «' + step.target + '».');
+          if (!pw) throw new Error(tf('stepNotFoundField', { target: step.target }));
           highlightEl(pw);
-          addMsg('agent', 'دلوقتي اكتب الباسورد بنفسك في الخانة اللي ظلّلتها لك بالأخضر — أنا مش هلمسه ولا هحفظه. ولما تخلص دوس «كتبته — كمّل».');
-          return waitForPanelChoice(c, 'password', '<button type="button" data-choice="typed">كتبته — كمّل</button><button type="button" data-choice="cancel">إلغاء المهمة</button>').then(function (choice) {
+          addMsg('agent', t('waitPw'));
+          return waitForPanelChoice(c, 'password', '<button type="button" data-choice="typed">' + t('typedBtn') + '</button><button type="button" data-choice="cancel">' + t('cancelTaskBtn') + '</button>').then(function (choice) {
             if (choice === '__stopped__') throw { stopped: true };
             if (choice === 'cancel') throw { cancelled: true };
             var cur = document.getElementById(step.target);
             if (!cur || !cur.value) {
-              addMsg('agent', 'الخانة لسه فاضية — اكتب الباسورد الأول وبعدين دوس «كتبته — كمّل».');
+              addMsg('agent', t('pwEmpty'));
               return execStep(c, step);
             }
             return waitMs(200);
           });
         }
         case 'confirm': {
-          addMsg('agent', 'الملخص قبل الحفظ:\n' + c.plan.summary + '\nلو تمام دوس «اعملها»، ولو عاوز تلغي دوس «إلغاء».');
-          return waitForPanelChoice(c, 'confirm', '<button type="button" data-choice="confirm">اعملها ✓</button><button type="button" data-choice="cancel">إلغاء</button>').then(function (choice) {
+          addMsg('agent', tf('preSave', { summary: c.plan.summary }));
+          return waitForPanelChoice(c, 'confirm', '<button type="button" data-choice="confirm">اعملها ✓</button><button type="button" data-choice="cancel">' + t('cancelBtn') + '</button>').then(function (choice) {
             if (choice === '__stopped__') throw { stopped: true };
             if (choice === 'cancel') throw { cancelled: true };
             c.confirmed = true;
@@ -2024,25 +3072,39 @@
         }
         case 'verify': {
           return verifyStep(c, step).then(function (ok) {
-            if (!ok) throw new Error('اتأكدت إن النتيجة مش باينة — ممكن يكون الحفظ فشل. بص على الصفحة بنفسك.');
+            if (!ok) throw new Error(t('verifyFailed'));
           });
         }
         default:
-          throw new Error('خطوة مش معروفة: ' + step.action);
+          throw new Error(tf('unknownStep', { action: step.action }));
       }
     });
   }
 
   /* ---- 11e. The task conversation: missing data, role check, start ---- */
   var taskConv = null; // {task, slots, missing[], nextIdx}
+  /* Slot questions, bilingual and per task where the question differs:
+     create-job asks for the JOB's name ("اسم الشغلانة إيه؟"), not a
+     user name. q/qEn + hint/hintEn are picked by Lang.current; chip
+     labels are likewise label/labelEn. */
   var SLOT_QUESTIONS = {
-    name: { q: 'اسم اليوزر إيه؟', hint: 'اكتب الاسم زي ما عاوزه يظهر.' },
-    role: { q: 'صلاحيته إيه؟ (viewer ولا operator ولا admin)', chips: [{ label: 'Viewer (يشوف بس)', q: 'viewer' }, { label: 'Operator', q: 'operator' }, { label: 'Admin', q: 'admin' }] },
-    root: { q: 'الفولدر بتاعه إيه؟ (اكتب المسار كامل، زي D:\\HR)', hint: 'لازم يكون فولدر موجود فعلاً على الجهاز.' },
-    source: { q: 'المصدر إيه؟ (اكتب مسار الفولدر أو الملف اللي عاوز تنسخه)', hint: 'مثال: D:\\Docs' },
-    destination: { q: 'الوجهة إيه؟ (اكتب مسار الفولدر اللي هيتخزن فيه)', hint: 'مثال: E:\\Backups' },
-    jobName: { q: 'أنهي شغلانة؟ (اكتب اسمها)', hint: 'لو مش فاكر الاسم، اسألني «عندي كام job؟» الأول.' }
+    name: { q: 'اسم اليوزر إيه؟', qEn: 'What is the user’s name?', hint: 'اكتب الاسم زي ما عاوزه يظهر.', hintEn: 'Type the name as you want it to appear.' },
+    role: { q: 'صلاحيته إيه؟ (viewer ولا operator ولا admin)', qEn: 'What role? (viewer, operator, or admin)', chips: [{ label: 'Viewer (يشوف بس)', labelEn: 'Viewer (view only)', q: 'viewer' }, { label: 'Operator', labelEn: 'Operator', q: 'operator' }, { label: 'Admin', labelEn: 'Admin', q: 'admin' }] },
+    root: { q: 'الفولدر بتاعه إيه؟ (اكتب المسار كامل، زي D:\\HR)', qEn: 'What is the folder? (Type the full path, e.g. D:\\HR)', hint: 'لازم يكون فولدر موجود فعلاً على الجهاز.', hintEn: 'It must be a folder that really exists on the machine.' },
+    source: { q: 'المصدر إيه؟ (اكتب مسار الفولدر أو الملف اللي عاوز تنسخه)', qEn: 'What is the source? (Type the path of the folder or file to copy)', hint: 'مثال: D:\\Docs', hintEn: 'Example: D:\\Docs' },
+    destination: { q: 'الوجهة إيه؟ (اكتب مسار الفولدر اللي هيتخزن فيه)', qEn: 'What is the destination? (Type the path of the folder to store into)', hint: 'مثال: E:\\Backups', hintEn: 'Example: E:\\Backups' },
+    jobName: { q: 'أنهي شغلانة؟ (اكتب اسمها)', qEn: 'Which job? (Type its name)', hint: 'لو مش فاكر الاسم، اسألني «عندي كام job؟» الأول.', hintEn: 'If you don’t remember the name, ask me “how many jobs do I have?” first.' }
   };
+  function slotQuestionFor(task, key) {
+    if (task === 'create-job' && key === 'name') return { q: t('slotNameJob'), hint: t('slotNameJobHint') };
+    var s = SLOT_QUESTIONS[key] || { q: key + '؟', qEn: key + '?' };
+    var en = Lang.current === 'en';
+    return {
+      q: en && s.qEn ? s.qEn : s.q,
+      hint: en && s.hintEn ? s.hintEn : s.hint,
+      chips: s.chips ? s.chips.map(function (c) { return { label: en && c.labelEn ? c.labelEn : c.label, q: c.q }; }) : undefined
+    };
+  }
 
   function startTaskConversation(u) {
     taskConv = { task: u.task, slots: Object.assign({}, u.slots || {}), missing: (u.missing || []).slice(), nextIdx: 0 };
@@ -2071,7 +3133,7 @@
   function askNextSlot() {
     var key = taskConv.missing[taskConv.nextIdx];
     if (!key) { postTaskResult(confirmAndRun(taskConv)); return; }
-    var spec = SLOT_QUESTIONS[key] || { q: key + '؟' };
+    var spec = slotQuestionFor(taskConv.task, key);
     var text = spec.q + (spec.hint ? '\n' + spec.hint : '');
     addMsg('agent', text);
     Conversation.add('agent', text, Conversation.dialectFor(text));
@@ -2089,7 +3151,7 @@
       if (n.indexOf('admin') !== -1 || n.indexOf('ادمن') !== -1) v = 'admin';
       else if (n.indexOf('operator') !== -1 || n.indexOf('اوبريتور') !== -1) v = 'operator';
       else if (n.indexOf('viewer') !== -1 || n.indexOf('فيور') !== -1) v = 'viewer';
-      else { addMsg('agent', 'الصلاحية لازم تبقى viewer أو operator أو admin — اختار واحدة من اللي فوق.'); return true; }
+      else { addMsg('agent', t('roleInvalid')); return true; }
     }
     taskConv.slots[key] = v;
     taskConv.nextIdx++;
@@ -2100,24 +3162,24 @@
   function confirmAndRun(conv) {
     taskConv = null;
     return Native.planFor(conv.task, conv.slots).then(function (plan) {
-      if (!plan || !plan.ok) return { text: 'مش قادر أجهّز الخطة — جرّب تاني.' };
+      if (!plan || !plan.ok) return { text: t('planFailed') };
       return Native.validatePlan(plan).then(function (chk) {
-        if (!chk || !chk.ok) return { text: 'الخطة اترفضت من الـ guardrail: ' + ((chk && chk.errors || []).join('، ')) };
+        if (!chk || !chk.ok) return { text: t('planRejected') + (chk && chk.errors && chk.errors.length ? ' ' + chk.errors.join('، ') : '') };
         // Role check: the gate must be open (he proved he is the admin).
         return checkRole().then(function (rc) {
           if (!rc.roleOk) {
-            addMsg('agent', 'المهمة دي محتاجة أدمن، والبرنامج مقفول دلوقتي. هفتح لك نافذة البرنامج نفسه عشان تكتب الـ Master Password — وأنا هستنى. (لو لغيت، المهمة هتقف.)');
+            addMsg('agent', t('needAdmin'));
             var gateBtn = document.getElementById('gateUnlockBtn');
             if (gateBtn) gateBtn.click();
             var waited = 0;
             var poll = function () {
-              if (TaskRunner.current && TaskRunner.current.stopRequested) return Promise.resolve({ text: 'وقفت المهمة.' });
+              if (TaskRunner.current && TaskRunner.current.stopRequested) return Promise.resolve({ text: t('taskStopped') });
               return safeCall('vaultStatus').then(function (v) {
                 if (v && !v.locked) return runConfirmedTask(plan, conv, true);
                 waited += 1000;
                 if (waited > 120000) {
                   pendingTask = { plan: plan, conv: conv };
-                  return { text: 'لسه البرنامج مقفول — افتحه بالـ Master Password وبعدين قولي «كمّل» عشان أبدأ المهمة.' };
+                  return { text: t('stillLocked') };
                 }
                 return waitMs(1000).then(poll);
               });
@@ -2130,13 +3192,13 @@
     });
   }
   function runConfirmedTask(plan, conv, roleOk) {
-    addMsg('agent', 'الخطة جاهزة:\n' + plan.summary + '\nالخطوات:\n' + plan.steps.map(function (s, i) { return (i + 1) + '. ' + s.labelAr; }).join('\n') + '\nلو تمام دوس «اعملها» عشان أبدأ — ومفيش حاجة هتتحفظ قبل ما تدوسها.');
-    Conversation.add('agent', 'الخطة جاهزة — ' + plan.steps.length + ' خطوات. دوس «اعملها» عشان أبدأ.');
+    addMsg('agent', tf('planReady', { summary: plan.summary, steps: plan.steps.map(function (s, i) { return (i + 1) + '. ' + s.labelAr; }).join('\n') }));
+    Conversation.add('agent', tf('planReadyShort', { n: plan.steps.length }));
     // Phase 3: in conversation mode the plan is announced aloud and
     // the user confirms it by voice ("اعملها").
-    ConvMode.narrate('الخطة جاهزة — ' + plan.steps.length + ' خطوات. قول «اعملها» عشان أبدأ.');
-    return waitForPanelChoice({ waitResolve: null }, 'start', '<button type="button" data-choice="confirm">اعملها ✓</button><button type="button" data-choice="cancel">إلغاء</button>').then(function (choice) {
-      if (choice === 'cancel') return { text: 'ألغيت المهمة — مفيش حاجة اتعملت.' };
+    ConvMode.narrate(tf('planReadyShort', { n: plan.steps.length }));
+    return waitForPanelChoice({ waitResolve: null }, 'start', '<button type="button" data-choice="confirm">اعملها ✓</button><button type="button" data-choice="cancel">' + t('cancelBtn') + '</button>').then(function (choice) {
+      if (choice === 'cancel') return { text: t('taskCancelled') };
       // The user just clicked «اعملها» to START the task — that IS the
       // confirmation to execute it, so the guardrail's write checks
       // pass from the first fill step. (Before this fix confirmed was
@@ -2167,7 +3229,7 @@
     if (taskConv) {
       if (has(q, ['الغاء', 'الغي', 'cancel', 'وقف', 'بلاش']) || q.split(' ').indexOf('لا') !== -1) {
         taskConv = null;
-        return { text: 'ألغيت المهمة — مفيش حاجة اتعملت.' };
+        return { text: t('taskCancelled') };
       }
       fillSlotFromText(text);
       return { text: null };
@@ -2227,7 +3289,7 @@
       var self = this;
       return this.checkReady().then(function (ready) {
         if (!ready) {
-          return { ok: false, text: 'الصوت مش جاهز لسه — المخ أو الموديلات مش متركّبة في النسخة دي. اكتب لي دلوقتي وأنا أرد عليك كتابة.' };
+          return { ok: false, text: t('voiceNotReadyEngine') };
         }
         if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
           return { ok: false, text: 'المتصفح هنا مش بيدعم المايك — اكتب لي دلوقتي.' };
@@ -2339,6 +3401,11 @@
     // CDP probe drives this, and it is the seam the device test can
     // use too. saveWav -> VAD -> transcribe -> heard turn.
     voiceTurnFromWav: function (b64) {
+      // A voice turn is the user interrupting: stop a running tour
+      // first, or its narration keeps speaking (and its Piper
+      // synthesis keeps the CPU) while Whisper transcribes — on a
+      // loaded machine the heard line arrives too late or never.
+      if (Tour.active) Tour.stop('voice-turn');
       return Native.saveWav(b64).then(function (saved) {
         if (!saved || !saved.ok) return { ok: false, error: 'save-failed' };
         return Native.vadSegments(saved.path).then(function (vad) {
@@ -2454,9 +3521,12 @@
     start: function () {
       var self = this;
       if (this.on) return Promise.resolve(false);
+      // The user wants to talk now — a running tour stops (its
+      // narration would talk over them and contend with their turns).
+      if (Tour.active) Tour.stop('conversation');
       return Voice.checkReady().then(function (ready) {
         if (!ready) {
-          addMsg('agent', 'الصوت مش جاهز لسه — المحادثة الصوتية محتاجة الموديلات. اكتب لي دلوقتي.');
+          addMsg('agent', t('convNotReady'));
           return false;
         }
         self.on = true;
@@ -2464,10 +3534,10 @@
         self.turns = 0;
         self.emptyStreak = 0;
         setConvStatus();
-        addMsg('agent', 'المحادثة الصوتية شغالة — اتكلم وأنا هسمعك وأرد عليك بالصوت، من غير ما تدوس حاجة. قول «خلاص» أو «كفاية» لما تخلص، أو دوس «إيقاف».');
+        addMsg('agent', t('convStart'));
         return Voice.startRecording().then(function (r) {
           self.micLive = !!(r && r.ok);
-          if (!r.ok) addMsg('agent', 'المايك مش متاح هنا — ' + (r.text || 'اكتب لي وأنا هرد عليك بالصوت.'));
+          if (!r.ok) addMsg('agent', t('convMicUnavailable'));
           setConvStatus();
           return true;
         });
@@ -2501,7 +3571,7 @@
         self.turns++;
         if (self.turns >= self.maxTurns) {
           self.stop('cap');
-          addMsg('agent', 'كمّلنا 30 جولة صوتية — وقفت المحادثة عشان ما تفضلش شغالة على طول. دوس على زرار المحادثة تاني لو عاوز نكمّل.');
+          addMsg('agent', t('convCap'));
           return { ok: true, capped: true };
         }
         return self.rearm();
@@ -2512,7 +3582,7 @@
       this.emptyStreak++;
       if (this.emptyStreak >= 3) {
         this.stop('empty');
-        addMsg('agent', 'مش سامعك خالص — وقفت المحادثة الصوتية. دوس على زرار المحادثة تاني لما تبقى جاهز.');
+        addMsg('agent', t('convEmpty'));
         return true;
       }
       return this.rearm();
@@ -2533,7 +3603,7 @@
         return Voice.startRecording().then(function (r) {
           if (!r.ok) {
             self.micLive = false;
-            addMsg('agent', 'المايك وقف — كمّل كتابة وأنا هرد عليك بالصوت.');
+            addMsg('agent', t('convMicGone'));
           }
           return !!(r && r.ok);
         });
@@ -2561,7 +3631,7 @@
       if (b) {
         if (ConvMode.on) b.classList.add('tv-agent-conv-on');
         else b.classList.remove('tv-agent-conv-on');
-        b.textContent = ConvMode.on ? '💬 شغالة' : '💬 محادثة صوتية';
+        b.textContent = ConvMode.on ? t('convBtnOn') : t('convBtn');
       }
       var mic = panelEl.querySelector('#tvAgentMic');
       if (mic) {
@@ -2583,6 +3653,8 @@
       Conversation: Conversation, ConvMode: ConvMode,
       journalLoad: journalLoad, journalText: journalText,
       routeTaskText: routeTaskText, submit: submit,
+      Lang: Lang, Tour: Tour, liveStateLines: liveStateLines, t: t, tf: tf,
+      findPageInText: findPageInText, explainPage: explainPage,
       stopTask: function () { return TaskRunner.stop('test'); }
     };
   } catch (e) {}

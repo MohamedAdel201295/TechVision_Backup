@@ -36,9 +36,27 @@ const fs = require('fs');
 const path = require('path');
 
 const here = __dirname;
-const modelsDir = path.join(here, 'models');
-const binDir = path.join(here, 'bin');
-const nodePath = path.join(here, 'native', 'build', 'Release', 'tvagent.node');
+// In the PACKAGED app __dirname is .../resources/app.asar/src/agent.
+// Node/Electron fs can read through app.asar, but Rust (std::fs) and
+// spawned child processes cannot — they need real disk paths, which
+// live under app.asar.unpacked (see package.json asarUnpack).
+// build-dev-59 shipped the models, the engines AND onnxruntime.dll
+// trapped inside app.asar, so the addon could not even load on
+// Windows and modelsStatus reported everything missing — voice and
+// the LLM were dead while the JS mirror kept working. Map the
+// app.asar segment to app.asar.unpacked for every path handed to
+// Rust or to a child process. Unpackaged (dev/sandbox) runs have no
+// app.asar segment and are unchanged.
+function toUnpackedPath(p) {
+  const parts = p.split(path.sep);
+  const i = parts.indexOf('app.asar');
+  if (i === -1) return p;
+  parts[i] = 'app.asar.unpacked';
+  return parts.join(path.sep);
+}
+const modelsDir = toUnpackedPath(path.join(here, 'models'));
+const binDir = toUnpackedPath(path.join(here, 'bin'));
+const nodePath = toUnpackedPath(path.join(here, 'native', 'build', 'Release', 'tvagent.node'));
 
 let addon = null;
 let loadError = null;

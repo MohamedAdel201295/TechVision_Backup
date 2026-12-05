@@ -288,3 +288,91 @@ body.tv-agent-calm #tvAgentBot .tv-bot-eyes { animation: none !important; }
   border-radius: 8px;
   box-shadow: 0 0 0 7px rgba(45, 212, 191, .22) !important;
 }
+
+/* ---------- Language toggle + tour tab + narration selector (Findings 4a/4b/6) ---------- */
+/* The language button lives in the panel head, next to the close
+   button: a small pill ("عربي / EN" or "English / عربي"). */
+.tv-agent-lang {
+  flex: 0 0 auto;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border, #2a3440);
+  background: var(--surface-2, #202932);
+  color: var(--text, #eef2f6);
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+  font-family: inherit;
+  white-space: nowrap;
+}
+.tv-agent-lang:hover { border-color: var(--accent, #3b82f6); }
+/* Tools row under the head: the whole-program tour tab + the
+   narration-mode selector (voice only / text only / voice + text). */
+.tv-agent-tools {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px 0;
+}
+.tv-agent-tour-tab {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border, #2a3440);
+  background: var(--surface-2, #202932);
+  color: var(--text, #eef2f6);
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  font-family: inherit;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tv-agent-tour-tab:hover { border-color: var(--accent, #3b82f6); }
+.tv-agent-tour-tab.tv-agent-tour-on {
+  background: var(--accent, #3b82f6);
+  border-color: var(--accent, #3b82f6);
+  color: #fff;
+}
+.tv-agent-narrate {
+  flex: 0 0 auto;
+  padding: 8px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border, #2a3440);
+  background: var(--surface-2, #202932);
+  color: var(--text, #eef2f6);
+  font-size: 12.5px;
+  cursor: pointer;
+  font-family: inherit;
+  max-width: 130px;
+}
+/* English panel: left-to-right, like the rest of the program. */
+.tv-agent-en { direction: ltr; text-align: left; }
+.tv-agent-en .tv-agent-calm { margin-inline-start: auto; }
+
+/* ---------- Spotlight (Finding 4b): dim the rest, frame the part ---------- */
+/* One fixed frame that moves from element to element: a teal border
+   around the part being explained + a huge semi-transparent shadow
+   that dims everything else (faintly visible, never blacked out).
+   It sits below the panel (2001) and the bot (2002) so the Agent
+   itself is never dimmed. pointer-events none: it never blocks a
+   click. The transition is what makes the tour feel smooth instead
+   of a bare jump. */
+#tvAgentSpot {
+  position: fixed;
+  z-index: 2000;
+  pointer-events: none;
+  border: 3px solid #2dd4bf;
+  border-radius: 10px;
+  box-shadow: 0 0 0 9999px rgba(7, 11, 20, .55), 0 0 0 7px rgba(45, 212, 191, .22);
+  transition: top .45s ease, left .45s ease, width .45s ease, height .45s ease, opacity .3s ease;
+  opacity: 0;
+}
+/* Tour step states: the current step is bold and teal, done steps
+   fade, upcoming steps stay dim. */
+.tv-agent-steps ol li[data-state="current"] { font-weight: 700; color: #2dd4bf; }
+.tv-agent-steps ol li[data-state="done"] { opacity: .55; }
+.tv-agent-steps ol li[data-state="pending"] { opacity: .85; }
