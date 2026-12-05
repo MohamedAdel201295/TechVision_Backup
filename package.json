@@ -36,9 +36,9 @@
     "productName": "TechVision Suite",
     "asarUnpack": [
       "**/*.node",
-      "src/agent/models/**/*",
-      "src/agent/bin/**/*",
-      "src/agent/native/build/Release/**/*"
+      "**/agent/models/**/*",
+      "**/agent/bin/**/*",
+      "**/agent/native/build/Release/**/*"
     ],
     "directories": {
       "output": "dist"
