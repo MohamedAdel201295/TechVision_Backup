@@ -9,9 +9,11 @@
     "test:job-delete": "node --test src/test/job-delete-regression.js",
     "test:native": "node src/native/tvcrypto/test-native-vectors.js && node src/test/test-native-integration.js",
     "rebuild:native": "node scripts/rebuild-native.js",
+    "rebuild:agent-native": "node scripts/rebuild-agent-native.js",
+    "download:agent-models": "node scripts/download-agent-models.js",
     "postinstall": "node scripts/rebuild-native.js",
     "build": "electron-builder",
-    "prebuild": "node scripts/rebuild-native.js && node scripts/prepare-protected-build.js"
+    "prebuild": "node scripts/rebuild-native.js && node scripts/download-agent-models.js && node scripts/rebuild-agent-native.js && node scripts/prepare-protected-build.js"
   },
   "dependencies": {
     "archiver": "^7.0.1",
@@ -33,7 +35,10 @@
     "appId": "com.techvision.backup",
     "productName": "TechVision Suite",
     "asarUnpack": [
-      "**/*.node"
+      "**/*.node",
+      "src/agent/models/**/*",
+      "src/agent/bin/**/*",
+      "src/agent/native/build/Release/**/*"
     ],
     "directories": {
       "output": "dist"
