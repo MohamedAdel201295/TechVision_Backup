@@ -72,8 +72,11 @@ const MODELS = [
     url: 'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf',
   },
   {
-    name: 'ar_JO-kareem-medium.onnx', size: 63149190,
-    sha256: 'e8cf4ac98d47831f8a8150b90d25938b74bb6168cd03f431a8d43aa8bc8d8309',
+    // Upstream re-issued this file 2026-12-05 (old pinned size was
+    // 63149190): new size + SHA below, measured in the sandbox; the new
+    // file already ships as ONNX IR 8, so the re-stamp is a no-op.
+    name: 'ar_JO-kareem-medium.onnx', size: 63201294,
+    sha256: '9e95cab07b679da603bba17c4dec7ab3111320571964ee95c0379603c086491e',
     url: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/ar/ar_JO/kareem/medium/ar_JO-kareem-medium.onnx',
     restampIr8: true,
   },
