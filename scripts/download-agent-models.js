@@ -98,20 +98,26 @@ const MODELS = [
 // Engine tarballs (pinned releases, as measured in Phase 0). Only the
 // files listed under `keep` are copied into bin/ — the release
 // tarballs also contain test binaries and benches we do not ship.
+// Windows zips carry a size+SHA-256 pin (measured 2026-12-05) and are
+// verified right after download, like the models: a truncated or
+// re-issued archive must fail loudly there, not later as a confusing
+// "not found after extracting".
 const ENGINES = IS_WIN ? [
   // v1.8.2 renamed its Windows asset (whisper-bin-win64.zip is gone);
   // the Windows binary is whisper-bin-x64.zip in the same release.
-  { name: 'whisper', url: 'https://github.com/ggml-org/whisper.cpp/releases/download/v1.8.2/whisper-bin-x64.zip', bin: 'whisper-cli.exe', keep: ['whisper-cli.exe', 'whisper.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll'] },
+  // All files sit under a Release/ subfolder inside the zip.
+  { name: 'whisper', url: 'https://github.com/ggml-org/whisper.cpp/releases/download/v1.8.2/whisper-bin-x64.zip', bin: 'whisper-cli.exe', keep: ['whisper-cli.exe', 'whisper.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll'], size: 3832432, sha256: 'b1514ebc099765e39fa37eb780b92a140a94c86bb0b3b3d98226b38825979732' },
   // b13002 renamed its Windows CPU asset (llama-b13002-bin-win-x64.zip
   // is gone). Keep list measured from the PE import tables 2026-12-05:
   // llama-cli-impl also pulls llama-server-impl + llama-common + mtmd;
   // ggml loads ggml-cpu-<arch>.dll at runtime, so all arch DLLs ship
   // (libomp.dll is imported by ggml-cpu-x64.dll). No libssl/libcrypto:
   // nothing in this asset imports them.
-  { name: 'llama', url: 'https://github.com/ggml-org/llama.cpp/releases/download/b13002/llama-b13002-bin-win-cpu-x64.zip', bin: 'llama-cli.exe', keep: ['llama-cli.exe', 'llama-cli-impl.dll', 'llama-server-impl.dll', 'llama-common.dll', 'llama.dll', 'ggml.dll', 'ggml-base.dll', 'mtmd.dll', 'libomp.dll', /^ggml-cpu.*\.dll$/] },
+  { name: 'llama', url: 'https://github.com/ggml-org/llama.cpp/releases/download/b13002/llama-b13002-bin-win-cpu-x64.zip', bin: 'llama-cli.exe', keep: ['llama-cli.exe', 'llama-cli-impl.dll', 'llama-server-impl.dll', 'llama-common.dll', 'llama.dll', 'ggml.dll', 'ggml-base.dll', 'mtmd.dll', 'libomp.dll', /^ggml-cpu.*\.dll$/], size: 25611608, sha256: '1828900b9eb96130717f720291b344f5936c8c233ed94523dd680af0d8140f23' },
   // piper.exe imports onnxruntime.dll (not libonnxruntime.dll) and the
   // tashkeel file is named libtashkeel_model.ort in the zip.
-  { name: 'piper', url: 'https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_windows_amd64.zip', bin: 'piper.exe', keep: ['piper.exe', 'espeak-ng.dll', 'piper_phonemize.dll', 'onnxruntime.dll', 'libtashkeel_model.ort', 'espeak-ng-data'] },
+  // All files sit under a piper/ subfolder inside the zip.
+  { name: 'piper', url: 'https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_windows_amd64.zip', bin: 'piper.exe', keep: ['piper.exe', 'espeak-ng.dll', 'piper_phonemize.dll', 'onnxruntime.dll', 'libtashkeel_model.ort', 'espeak-ng-data'], size: 22477236, sha256: 'f3c58906402b24f3a96d92145f58acba6d86c9b5db896d207f78dc80811efcea' },
 ] : [
   // v1.8.2 ships no ubuntu asset at all; 1.8.7's tarball is static (no
   // .so files) — whisper-cli alone. Verified in the sandbox 2026-12-05:
@@ -260,6 +266,52 @@ function keepMatch(name, keep) {
   return keep.some((k) => (k instanceof RegExp ? k.test(name) : k === name));
 }
 
+// List a directory tree as relative paths (for failure diagnostics).
+// Capped so a huge tree cannot flood the build log.
+function listTree(dir, limit) {
+  const out = [];
+  const rec = (d, prefix) => {
+    if (out.length >= limit) return;
+    let entries;
+    try { entries = fs.readdirSync(d, { withFileTypes: true }); } catch (_) { return; }
+    for (const e of entries) {
+      if (out.length >= limit) return;
+      const rel = prefix + e.name;
+      if (e.isDirectory()) { out.push(rel + '/'); rec(path.join(d, e.name), rel + '/'); }
+      else {
+        let sz = '';
+        try { sz = ' (' + fs.statSync(path.join(d, e.name)).size + ' bytes)'; } catch (_) {}
+        out.push(rel + sz);
+      }
+    }
+  };
+  rec(dir, '');
+  return out;
+}
+
+// Extract a .zip archive. Primary: PowerShell Expand-Archive on
+// Windows, python zipfile elsewhere. Throws if the extractor fails;
+// callers that need a second chance use extractZipFallback.
+function extractZip(arcPath, destDir) {
+  if (IS_WIN) execFileSync('powershell', ['-NoProfile', '-Command', 'Expand-Archive', '-LiteralPath', arcPath, '-DestinationPath', destDir, '-Force'], { stdio: 'ignore' });
+  else execFileSync('python3', ['-m', 'zipfile', '-e', arcPath, destDir], { stdio: 'ignore' });
+}
+
+// Second-chance extractor for .zip archives: bsdtar ships with
+// Windows 10+ (C:\Windows\System32\tar.exe, present on the
+// windows-latest runner) and reads zips with an implementation
+// independent of PowerShell's Expand-Archive. Used only when the
+// primary extraction "succeeded" yet the wanted file is still missing
+// (release run #58, 2026-12-05: Expand-Archive exited 0 but
+// whisper-cli.exe was not found afterwards, while the same zip
+// extracts fine with python zipfile — the runner-side mechanism was
+// never reproduced in the sandbox, so the script no longer trusts a
+// single extractor).
+function extractZipFallback(arcPath, destDir) {
+  if (IS_WIN) execFileSync('tar', ['-xf', arcPath, '-C', destDir], { stdio: 'ignore' });
+  else execFileSync('python3', ['-m', 'zipfile', '-e', arcPath, destDir], { stdio: 'ignore' });
+}
+
 async function ensureEngine(e) {
   const binPath = path.join(binDir, e.bin);
   if (fs.existsSync(binPath) && fs.statSync(binPath).size > 0) {
@@ -289,15 +341,29 @@ async function ensureEngine(e) {
     fail('cannot obtain engine ' + e.name + ': download failed (' + err.message + ')' +
       (cacheDir ? ' and no cached copy in ' + cacheDir : ' (no TV_AGENT_MODEL_CACHE set)') + '.');
   }
+  // Verify the downloaded archive BEFORE extracting (same rule as the
+  // models: a truncated or re-issued archive must fail loudly here,
+  // not surface later as a confusing "not found after extracting").
+  if (e.size || e.sha256) {
+    const arcSize = fs.statSync(arcPath).size;
+    if (e.size && arcSize !== e.size) {
+      fail('engine ' + e.name + ': size mismatch after download (expected ' + e.size + ', got ' + arcSize + ').');
+    }
+    if (e.sha256 && sha256File(arcPath) !== e.sha256) {
+      fail('engine ' + e.name + ': SHA-256 mismatch after download — refusing a corrupt engine.');
+    }
+  }
   const extDir = path.join(tmpDir, 'x');
   fs.mkdirSync(extDir);
   try {
-    if (arcName.endsWith('.zip')) execFileSync('powershell', ['-NoProfile', '-Command', 'Expand-Archive', '-LiteralPath', arcPath, '-DestinationPath', extDir, '-Force'], { stdio: 'ignore' });
+    if (arcName.endsWith('.zip')) extractZip(arcPath, extDir);
     else execFileSync('tar', ['-xzf', arcPath, '-C', extDir], { stdio: 'ignore' });
   } catch (err) {
     fail('cannot extract engine ' + e.name + ': ' + err.message);
   }
-  // The tarball has one top-level dir; walk the whole tree for kept names.
+  // Archives nest their files under one top-level dir (whisper:
+  // Release/, piper: piper/, llama: root) — walk the whole tree for
+  // kept names, wherever they sit.
   const walk = (d) => {
     for (const entry of fs.readdirSync(d, { withFileTypes: true })) {
       const s = path.join(d, entry.name);
@@ -310,8 +376,28 @@ async function ensureEngine(e) {
     }
   };
   walk(extDir);
+  let tree = null;
+  if (!fs.existsSync(binPath)) {
+    // The primary extraction exited 0 yet the binary is missing
+    // (run #58). Do not fail blind: show what extraction actually
+    // produced, then retry with the independent extractor before
+    // giving up — the two extractors have never both failed on the
+    // same archive in testing.
+    tree = listTree(extDir, 40);
+    log('engine ' + e.name + ': ' + e.bin + ' not found after primary extraction; extracted tree: ' + (tree.length ? tree.join(', ') : '(empty)') + ' — retrying with fallback extractor');
+    const extDir2 = path.join(tmpDir, 'x2');
+    fs.mkdirSync(extDir2);
+    try {
+      if (arcName.endsWith('.zip')) extractZipFallback(arcPath, extDir2);
+      else execFileSync('tar', ['-xzf', arcPath, '-C', extDir2], { stdio: 'ignore' });
+      walk(extDir2);
+      if (!fs.existsSync(binPath)) tree = tree.concat(['--- fallback tree: ' + listTree(extDir2, 40).join(', ')]);
+    } catch (err) {
+      log('fallback extraction failed: ' + err.message);
+    }
+  }
   fs.rmSync(tmpDir, { recursive: true, force: true });
-  if (!fs.existsSync(binPath)) fail('engine ' + e.name + ': ' + e.bin + ' not found after extracting ' + e.url);
+  if (!fs.existsSync(binPath)) fail('engine ' + e.name + ': ' + e.bin + ' not found after extracting ' + e.url + ' (extracted: ' + (tree && tree.length ? tree.join(', ') : '(empty)') + ')');
   log('verified (download): engine ' + e.name);
   return 'download';
 }
@@ -386,8 +472,7 @@ async function ensureOrt() {
     }
     const extDir = path.join(tmpDir, 'x');
     fs.mkdirSync(extDir);
-    if (arcKind === 'zip' && IS_WIN) execFileSync('powershell', ['-NoProfile', '-Command', 'Expand-Archive', '-LiteralPath', arcPath, '-DestinationPath', extDir, '-Force'], { stdio: 'ignore' });
-    else if (arcKind === 'zip') execFileSync('python3', ['-m', 'zipfile', '-e', arcPath, extDir], { stdio: 'ignore' });
+    if (arcKind === 'zip') extractZip(arcPath, extDir);
     else execFileSync('tar', ['-xzf', arcPath, '-C', extDir], { stdio: 'ignore' });
     const walk = (d) => {
       for (const entry of fs.readdirSync(d, { withFileTypes: true })) {
@@ -404,6 +489,16 @@ async function ensureOrt() {
       }
     };
     walk(extDir);
+    if (arcKind === 'zip' && !fs.existsSync(dest)) {
+      // Same run-#58 lesson as the engines: a "successful" extraction
+      // that yields nothing must not fail blind. Show what extraction
+      // produced, retry once with the independent extractor, then let
+      // the check below decide.
+      log('ONNX Runtime: ' + wantSo + ' not found after primary extraction; extracted tree: ' + (listTree(extDir, 40).join(', ') || '(empty)') + ' — retrying with fallback extractor');
+      const extDir2 = path.join(tmpDir, 'x2');
+      fs.mkdirSync(extDir2);
+      try { extractZipFallback(arcPath, extDir2); walk(extDir2); } catch (err) { log('fallback extraction failed: ' + err.message); }
+    }
   } catch (err) {
     fail('cannot obtain ONNX Runtime 1.31.0: ' + err.message + ' — set TV_AGENT_MODEL_CACHE to a directory holding ' + wantSo + '.');
   } finally {
