@@ -1,0 +1,1 @@
+{"description":"TechVision Agent native core (napi-rs) — brain, guardrails, voice orchestration","license":"MIT","main":"index.js","name":"tvagent","napi":{"name":"tvagent","triples":{"defaults":true}},"version":"0.1.0"}
