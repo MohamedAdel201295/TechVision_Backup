@@ -1016,7 +1016,7 @@ pub fn models_status() -> String {
         // Measured 2026-12-05 in the sandbox (see report for SHAs).
         "whisper": file_status(&paths.models, "ggml-base.bin", 147951465),
         "qwen": file_status(&paths.models, "qwen2.5-0.5b-instruct-q4_k_m.gguf", 491400032),
-        "piper": file_status(&paths.models, "ar_JO-kareem-medium.onnx", 63149190),
+        "piper": file_status(&paths.models, "ar_JO-kareem-medium.onnx", 63201294),
         "piperJson": file_status(&paths.models, "ar_JO-kareem-medium.onnx.json", 5024),
         "vad": file_status(&paths.models, "silero_vad.onnx", 2204103),
     });
