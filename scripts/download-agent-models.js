@@ -15,9 +15,12 @@
  *   Silero VAD     silero_vad.onnx — snakers4/silero-vad (GitHub)
  *   Engines        whisper.cpp / llama.cpp b13002 / piper release
  *                  tarballs (Linux) or zips (Windows)
- *   ONNX Runtime   1.31.0 — Microsoft (GitHub release; Linux falls back
- *                  to the PyPI wheel, which is where the sandbox copy
- *                  actually came from: the GitHub tgz 404'd there)
+ *   ONNX Runtime   1.31.0 — Microsoft (Windows: the official NuGet
+ *                  package Microsoft.ML.OnnxRuntime, which also carries
+ *                  onnxruntime.lib for the cargo link step; the GitHub
+ *                  repo microsoft/onnxruntime vanished 2026-11-17 — repo
+ *                  + releases all 404. Linux: the PyPI wheel, which is
+ *                  where the sandbox copy actually came from.)
  *
  * Offline / sandbox: set TV_AGENT_MODEL_CACHE to a directory holding
  * already-downloaded files (e.g. the Phase 0 models-cache). Missing
@@ -96,11 +99,24 @@ const MODELS = [
 // files listed under `keep` are copied into bin/ — the release
 // tarballs also contain test binaries and benches we do not ship.
 const ENGINES = IS_WIN ? [
-  { name: 'whisper', url: 'https://github.com/ggerganov/whisper.cpp/releases/download/v1.8.2/whisper-bin-win64.zip', bin: 'whisper-cli.exe', keep: ['whisper-cli.exe', 'whisper.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll'] },
-  { name: 'llama', url: 'https://github.com/ggml-org/llama.cpp/releases/download/b13002/llama-b13002-bin-win-x64.zip', bin: 'llama-cli.exe', keep: ['llama-cli.exe', 'llama.dll', 'llama-cli-impl.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll', 'libssl-3-x64.dll', 'libcrypto-3-x64.dll'] },
-  { name: 'piper', url: 'https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_windows_amd64.zip', bin: 'piper.exe', keep: ['piper.exe', 'espeak-ng.dll', 'piper_phonemize.dll', 'libonnxruntime.dll', 'tashkeel_model.ort', 'espeak-ng-data'] },
+  // v1.8.2 renamed its Windows asset (whisper-bin-win64.zip is gone);
+  // the Windows binary is whisper-bin-x64.zip in the same release.
+  { name: 'whisper', url: 'https://github.com/ggml-org/whisper.cpp/releases/download/v1.8.2/whisper-bin-x64.zip', bin: 'whisper-cli.exe', keep: ['whisper-cli.exe', 'whisper.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll'] },
+  // b13002 renamed its Windows CPU asset (llama-b13002-bin-win-x64.zip
+  // is gone). Keep list measured from the PE import tables 2026-12-05:
+  // llama-cli-impl also pulls llama-server-impl + llama-common + mtmd;
+  // ggml loads ggml-cpu-<arch>.dll at runtime, so all arch DLLs ship
+  // (libomp.dll is imported by ggml-cpu-x64.dll). No libssl/libcrypto:
+  // nothing in this asset imports them.
+  { name: 'llama', url: 'https://github.com/ggml-org/llama.cpp/releases/download/b13002/llama-b13002-bin-win-cpu-x64.zip', bin: 'llama-cli.exe', keep: ['llama-cli.exe', 'llama-cli-impl.dll', 'llama-server-impl.dll', 'llama-common.dll', 'llama.dll', 'ggml.dll', 'ggml-base.dll', 'mtmd.dll', 'libomp.dll', /^ggml-cpu.*\.dll$/] },
+  // piper.exe imports onnxruntime.dll (not libonnxruntime.dll) and the
+  // tashkeel file is named libtashkeel_model.ort in the zip.
+  { name: 'piper', url: 'https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_windows_amd64.zip', bin: 'piper.exe', keep: ['piper.exe', 'espeak-ng.dll', 'piper_phonemize.dll', 'onnxruntime.dll', 'libtashkeel_model.ort', 'espeak-ng-data'] },
 ] : [
-  { name: 'whisper', url: 'https://github.com/ggerganov/whisper.cpp/releases/download/v1.8.2/whisper-bin-ubuntu-x64.tar.gz', bin: 'whisper-cli', keep: [/^whisper-cli$/, /^libwhisper\.so/, /^libggml.*\.so/] },
+  // v1.8.2 ships no ubuntu asset at all; 1.8.7's tarball is static (no
+  // .so files) — whisper-cli alone. Verified in the sandbox 2026-12-05:
+  // runs with the Agent's exact flags and transcribes correctly.
+  { name: 'whisper', url: 'https://github.com/ggml-org/whisper.cpp/releases/download/v1.8.7/whisper-bin-ubuntu-x64.tar.gz', bin: 'whisper-cli', keep: [/^whisper-cli$/, /^libwhisper\.so/, /^libggml.*\.so/] },
   { name: 'llama', url: 'https://github.com/ggml-org/llama.cpp/releases/download/b13002/llama-b13002-bin-ubuntu-x64.tar.gz', bin: 'llama-cli', keep: [/^llama-cli$/, /^libllama.*\.so(\.\d+)?$/, /^libggml.*\.so/, /^libmtmd\.so/] }, // the anchored libllama pattern keeps libllama.so.1 but NOT the byte-identical libllama.so.1.1.1 duplicate (nothing loads it — Phase 3 trim, 6,050,584 bytes)
   { name: 'piper', url: 'https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_linux_x86_64.tar.gz', bin: 'piper', keep: [/^piper$/, /^libespeak-ng\.so/, /^libpiper_phonemize\.so/, /^libonnxruntime\.so/, /^libtashkeel_model\.ort$/, /^espeak-ng-data$/] },
 ];
@@ -316,22 +332,39 @@ async function ensureOrt() {
     fs.copyFileSync(c, dest);
     const prov = cacheDir ? cacheLookup(wantProv) : null;
     if (prov) fs.copyFileSync(prov, path.join(ortDir, path.basename(prov)));
+    // Windows link step also needs onnxruntime.lib (see the download path).
+    if (IS_WIN) {
+      const lib = cacheDir ? cacheLookup('onnxruntime.lib') : null;
+      if (lib) fs.copyFileSync(lib, path.join(ortDir, 'onnxruntime.lib'));
+    }
     log('verified (cache): ONNX Runtime');
     return;
   }
   // Linux primary: the PyPI wheel (the GitHub release tgz 404'd in the
   // sandbox on 2026-12-05; the working sandbox copy came from the
   // wheel). The wheel is a zip holding onnxruntime/capi/*.so.
-  // Windows primary: the GitHub release zip.
+  // Windows primary: the NuGet package (the GitHub repo is gone).
   const tmpDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'tvagent-ort-'));
   let arcPath = null;
   let arcKind = null;
   try {
     if (IS_WIN) {
-      const url = 'https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-win-x64-1.31.0.zip';
-      arcPath = path.join(tmpDir, 'onnxruntime-win-x64-1.31.0.zip');
-      log('downloading ONNX Runtime 1.31.0 ...');
+      // microsoft/onnxruntime vanished from GitHub 2026-11-17 (repo +
+      // releases all 404; Microsoft: repos made private while
+      // investigating malicious content). The same official 1.31.0
+      // binaries ship in Microsoft's NuGet package — including
+      // onnxruntime.lib, which the cargo link step needs (ort-sys emits
+      // rustc-link-lib=onnxruntime under ORT_PREFER_DYNAMIC_LINK).
+      // Size + SHA-256 measured in the sandbox 2026-12-05.
+      const url = 'https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.31.0/microsoft.ml.onnxruntime.1.31.0.nupkg';
+      const nupkgSize = 159626085;
+      const nupkgSha256 = '7e35fdb4f5adb62f01e60798e2e5ed05108f5fbbe1cca03fbcc37903cf7c5e3b';
+      arcPath = path.join(tmpDir, 'microsoft.ml.onnxruntime.1.31.0.nupkg');
+      log('downloading ONNX Runtime 1.31.0 (NuGet) ...');
       await download(url, arcPath);
+      if (fs.statSync(arcPath).size !== nupkgSize || sha256File(arcPath) !== nupkgSha256) {
+        throw new Error('ONNX Runtime NuGet package failed verification (size/SHA mismatch)');
+      }
       arcKind = 'zip';
     } else {
       const api = await new Promise((resolve, reject) => {
@@ -360,7 +393,12 @@ async function ensureOrt() {
       for (const entry of fs.readdirSync(d, { withFileTypes: true })) {
         const s = path.join(d, entry.name);
         if (entry.isDirectory()) walk(s);
-        else if (entry.name === wantSo || entry.name === wantProv) {
+        // Windows also needs the import libraries: ort-sys links
+        // onnxruntime.lib at cargo build time (the DLLs alone are not
+        // enough for the MSVC linker). The .lib files stay in ortDir;
+        // only the DLLs are copied next to the .node.
+        else if (entry.name === wantSo || entry.name === wantProv ||
+            (IS_WIN && /^onnxruntime(_providers_shared)?\.lib$/.test(entry.name))) {
           fs.copyFileSync(s, path.join(ortDir, entry.name));
         }
       }
