@@ -29,6 +29,11 @@ const wireguard = require('./wireguard.js');
 const natGateway = require('./nat-gateway.js');
 const wgControl = require('./wg-control.js');
 const tvb = require('./tvb.js');
+// TechVision Agent (dev2 only) — ONE defensive line: registers the
+// Agent's main-process IPC channel (see src/agent-main.js). If the
+// Agent folder is gone the require throws, is swallowed, and the
+// program runs exactly as before.
+try { require('./agent-main.js'); } catch (e) { /* Agent absent */ }
 // How long a due scheduled job waits for a missing removable drive
 // before it is recorded as failed (and emailed about): 2 hours.
 const DRIVE_WAIT_MS = 2 * 60 * 60 * 1000;

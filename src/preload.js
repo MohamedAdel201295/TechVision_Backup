@@ -6,6 +6,49 @@
 
 const { contextBridge, ipcRenderer } = require('electron');
 
+// TechVision Agent (dev2 only) — the native bridge lives in the MAIN
+// process (src/agent-main.js) because this preload's `require` can
+// ONLY load 'electron': Electron 45 runs the preload restricted (no
+// __dirname, no process.cwd, no fs/path, no local files — measured
+// 2026-12-05). One synchronous call at preload time asks the main
+// process whether the bridge loaded; when it did, tvAgentNative is a
+// thin forwarder over the 'tvagent-native' IPC channel. If the Agent
+// folder is gone the channel answers "not loaded", the spread below
+// adds nothing, and the program runs exactly as before (the panel
+// falls back to its JS mirror; voice goes quiet, honestly).
+let tvAgentNative = null;
+try {
+  const tvAgentInfo = ipcRenderer.sendSync('tvagent-native-sync');
+  if (tvAgentInfo && tvAgentInfo.loaded) {
+    const tvAgentCall = (method) => (...args) => ipcRenderer.invoke('tvagent-native', method, ...args);
+    tvAgentNative = {
+      version: tvAgentCall('version'),
+      understand: tvAgentCall('understand'),
+      detectDialect: tvAgentCall('detectDialect'),
+      planFor: tvAgentCall('planFor'),
+      validatePlan: tvAgentCall('validatePlan'),
+      guardCheck: tvAgentCall('guardCheck'),
+      modelsStatus: tvAgentCall('modelsStatus'),
+      planGrammar: tvAgentCall('planGrammar'),
+      saveWav: tvAgentCall('saveWav'),
+      transcribe: tvAgentCall('transcribe'),
+      llmAsk: tvAgentCall('llmAsk'),
+      speak: tvAgentCall('speak'),
+      vadSegments: tvAgentCall('vadSegments'),
+      plan_for: tvAgentCall('planFor'),
+      validate_plan: tvAgentCall('validatePlan'),
+      guard_check: tvAgentCall('guardCheck'),
+      models_status: tvAgentCall('modelsStatus'),
+      plan_grammar: tvAgentCall('planGrammar'),
+      detect_dialect: tvAgentCall('detectDialect'),
+      save_wav: tvAgentCall('saveWav'),
+      llm_ask: tvAgentCall('llmAsk'),
+      vad_segments: tvAgentCall('vadSegments'),
+      __bridge: tvAgentInfo,
+    };
+  }
+} catch (e) { /* Agent absent */ }
+
 // Expose protected methods that allow the renderer process to use
 // specific node.js APIs without exposing the entire object
 contextBridge.exposeInMainWorld('electronAPI', {
@@ -218,5 +261,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   onJobsUpdated: (callback) => ipcRenderer.on('jobs-updated', () => callback()),
 
   // Remove listeners
-  removeAllListeners: (channel) => ipcRenderer.removeAllListeners(channel)
+  removeAllListeners: (channel) => ipcRenderer.removeAllListeners(channel),
+
+  // TechVision Agent native core (dev2 only) — exposed only when
+  // src/agent/ loaded above; absent entirely when the folder is gone.
+  ...(tvAgentNative ? { tvAgentNative } : {}),
 });
