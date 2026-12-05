@@ -54,6 +54,25 @@
  * inside an asar; Electron redirects the require to
  * app.asar.unpacked automatically).
  *
+ * TECHVISION AGENT (dev2 only): the Agent ships as the removable
+ * folder src/agent/ — agent.js / agent.css / native-bridge.js /
+ * models/ / bin/ / native/build/Release/tvagent.node — plus the
+ * main-process host src/agent-main.js (one defensive require line in
+ * main.js). The preload cannot require the bridge itself (Electron
+ * 45's preload require only loads 'electron'), so the bridge lives
+ * behind the 'tvagent-native' IPC channel hosted by agent-main.js
+ * and the preload exposes a thin forwarder. This script FAILS if
+ * tvagent.node or any model/bin file is missing (same fail-closed
+ * rule as tvcrypto), and prunes the Rust source + cargo target dir
+ * + the ORT download dir from the staging copy — only the built
+ * .node and the ONNX Runtime next to it ship. The Agent's JS files
+ * stay PLAIN (not obfuscated, not bytecode): they are the removable
+ * module, and the panel's __tvAgentTest seam must survive
+ * byte-identical.
+ * The models and engine binaries are read by spawned child
+ * processes from real disk paths, so they ride in asarUnpack (see
+ * package.json) — an asar path would not resolve for them.
+ *
  * Bytecode is tied to the exact Electron version (V8). This script
  * compiles with the Electron binary from node_modules, so the .jsc
  * always matches the Electron version being packaged. If Electron is
@@ -211,6 +230,49 @@ async function main() {
     }
   }
   console.log('[Protected build] native tvcrypto.node present, source + intermediates pruned');
+
+  // TechVision Agent (dev2 only): the addon + models + engines must
+  // be present (built by scripts/rebuild-agent-native.js and
+  // scripts/download-agent-models.js in `prebuild` before this
+  // script runs). Ship ONLY the built .node + the ONNX Runtime next
+  // to it — the Rust source, Cargo files, target/ intermediates and
+  // the ORT download dir must NOT ship. The Agent JS files stay
+  // plain (see the header comment).
+  const agentDir = path.join(stagingSrc, 'agent');
+  const agentNode = path.join(agentDir, 'native', 'build', 'Release', 'tvagent.node');
+  if (!fs.existsSync(agentNode)) {
+    fail('TechVision Agent addon is missing: src/agent/native/build/Release/tvagent.node not found. Run `npm run rebuild:agent-native` first (it runs automatically as prebuild).');
+  }
+  const agentModels = ['ggml-base.bin', 'qwen2.5-0.5b-instruct-q4_k_m.gguf', 'ar_JO-kareem-medium.onnx', 'ar_JO-kareem-medium.onnx.json', 'silero_vad.onnx'];
+  for (const m of agentModels) {
+    if (!fs.existsSync(path.join(agentDir, 'models', m))) {
+      fail('TechVision Agent model is missing: src/agent/models/' + m + ' not found. Run `node scripts/download-agent-models.js` first.');
+    }
+  }
+  for (const b of ['whisper-cli', 'llama-cli', 'piper']) {
+    const binName = process.platform === 'win32' ? b + '.exe' : b;
+    if (!fs.existsSync(path.join(agentDir, 'bin', binName))) {
+      fail('TechVision Agent engine is missing: src/agent/bin/' + binName + ' not found. Run `node scripts/download-agent-models.js` first.');
+    }
+  }
+  if (!fs.existsSync(path.join(agentDir, 'bin', 'espeak-ng-data'))) {
+    fail('TechVision Agent engine data is missing: src/agent/bin/espeak-ng-data not found. Run `node scripts/download-agent-models.js` first.');
+  }
+  const agentNativeDir = path.join(agentDir, 'native');
+  for (const entry of fs.readdirSync(agentNativeDir, { withFileTypes: true })) {
+    if (entry.name === 'build') continue;
+    fs.rmSync(path.join(agentNativeDir, entry.name), { recursive: true, force: true });
+  }
+  const agentReleaseDir = path.join(agentNativeDir, 'build', 'Release');
+  for (const f of fs.readdirSync(agentReleaseDir)) {
+    if (f === 'tvagent.node') continue;
+    if (/^libonnxruntime/.test(f) || /^onnxruntime.*\.dll$/i.test(f)) continue;
+    fs.rmSync(path.join(agentReleaseDir, f), { recursive: true, force: true });
+  }
+  for (const entry of fs.readdirSync(path.join(agentNativeDir, 'build'), { withFileTypes: true })) {
+    if (entry.name !== 'Release') fs.rmSync(path.join(agentNativeDir, 'build', entry.name), { recursive: true, force: true });
+  }
+  console.log('[Protected build] TechVision Agent present (tvagent.node + models + engines), Rust source pruned');
 
   // Main-process files: rewrite relative requires to .jsc, obfuscate,
   // compile to bytecode. main.js keeps a tiny .js loader.

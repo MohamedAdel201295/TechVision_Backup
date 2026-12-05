@@ -1,0 +1,437 @@
+/**
+ * TechVision Agent — download + verify the voice models and engine
+ * binaries into src/agent/models/ and src/agent/bin/.
+ *
+ * Runs as `npm run download:agent-models` and as part of `prebuild`
+ * (before scripts/rebuild-agent-native.js, which needs the ONNX
+ * Runtime library from here). It is VERIFY-FIRST: every file already
+ * present with the right size (and SHA-256 where one is pinned) is
+ * left untouched, so a repeat run downloads nothing.
+ *
+ * Sources (all official releases, pinned versions):
+ *   Whisper base   ggml-base.bin — whisper.cpp / ggerganov (Hugging Face)
+ *   Qwen 0.5B      Qwen2.5-0.5B-Instruct Q4_K_M GGUF — Qwen (Hugging Face)
+ *   Piper voice    ar_JO-kareem-medium.onnx + .json — rhasspy/piper-voices
+ *   Silero VAD     silero_vad.onnx — snakers4/silero-vad (GitHub)
+ *   Engines        whisper.cpp / llama.cpp b13002 / piper release
+ *                  tarballs (Linux) or zips (Windows)
+ *   ONNX Runtime   1.31.0 — Microsoft (GitHub release; Linux falls back
+ *                  to the PyPI wheel, which is where the sandbox copy
+ *                  actually came from: the GitHub tgz 404'd there)
+ *
+ * Offline / sandbox: set TV_AGENT_MODEL_CACHE to a directory holding
+ * already-downloaded files (e.g. the Phase 0 models-cache). Missing
+ * files are copied from the cache when the download fails, and the run
+ * FAILS loudly naming the file when neither source has it — a build
+ * must never ship with a silently missing voice engine.
+ *
+ * Piper IR re-stamp: the voice model ships as ONNX IR 9, but the
+ * piper binary bundles onnxruntime 1.14.1 (max IR 8) and refuses to
+ * load it ("Unsupported model IR version: 9" — reproduced in the
+ * sandbox 2026-12-05). The shipped copy is re-stamped byte 1: 09->08
+ * AFTER the SHA-256 check on the downloaded bytes. One header byte,
+ * weights untouched; verified by actually running piper on the
+ * stamped file. The manifest records stamped:true.
+ *
+ * Size cap: the Setup budget is 1,000,000,000 bytes (plan v5 p.9).
+ * The manifest is written to src/agent/models/manifest.json and the
+ * run prints the full accounting; it FAILS if models+bins exceed the
+ * cap (a human must then decide what to trim — never silently drop
+ * a voice).
+ */
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const https = require('https');
+const http = require('http');
+const { execFileSync } = require('child_process');
+
+const root = path.resolve(__dirname, '..');
+const agentDir = path.join(root, 'src', 'agent');
+const modelsDir = path.join(agentDir, 'models');
+const binDir = path.join(agentDir, 'bin');
+const ortDir = path.join(agentDir, 'native', 'ort');
+const cacheDir = process.env.TV_AGENT_MODEL_CACHE || null;
+const CAP_BYTES = 1000000000;
+
+const IS_WIN = process.platform === 'win32';
+const IS_MAC = process.platform === 'darwin';
+
+// Pinned model files: size + SHA-256 measured in the sandbox 2026-12-05
+// (Whisper SHA prefix 60ed5bc3 matches plan v5 p.9 footnote).
+const MODELS = [
+  {
+    name: 'ggml-base.bin', size: 147951465,
+    sha256: '60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe',
+    url: 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin',
+  },
+  {
+    name: 'qwen2.5-0.5b-instruct-q4_k_m.gguf', size: 491400032,
+    sha256: '74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db',
+    url: 'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf',
+  },
+  {
+    name: 'ar_JO-kareem-medium.onnx', size: 63149190,
+    sha256: 'e8cf4ac98d47831f8a8150b90d25938b74bb6168cd03f431a8d43aa8bc8d8309',
+    url: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/ar/ar_JO/kareem/medium/ar_JO-kareem-medium.onnx',
+    restampIr8: true,
+  },
+  {
+    name: 'ar_JO-kareem-medium.onnx.json', size: 5024,
+    sha256: 'ea6d9b9d9076dbdb6bf5c98c6a141ef154959d2359709b37855727964e7d6c4d',
+    url: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/ar/ar_JO/kareem/medium/ar_JO-kareem-medium.onnx.json',
+  },
+  {
+    name: 'silero_vad.onnx', size: 2204103,
+    sha256: 'f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31',
+    url: 'https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad.onnx',
+  },
+];
+
+// Engine tarballs (pinned releases, as measured in Phase 0). Only the
+// files listed under `keep` are copied into bin/ — the release
+// tarballs also contain test binaries and benches we do not ship.
+const ENGINES = IS_WIN ? [
+  { name: 'whisper', url: 'https://github.com/ggerganov/whisper.cpp/releases/download/v1.8.2/whisper-bin-win64.zip', bin: 'whisper-cli.exe', keep: ['whisper-cli.exe', 'whisper.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll'] },
+  { name: 'llama', url: 'https://github.com/ggml-org/llama.cpp/releases/download/b13002/llama-b13002-bin-win-x64.zip', bin: 'llama-cli.exe', keep: ['llama-cli.exe', 'llama.dll', 'llama-cli-impl.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll', 'libssl-3-x64.dll', 'libcrypto-3-x64.dll'] },
+  { name: 'piper', url: 'https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_windows_amd64.zip', bin: 'piper.exe', keep: ['piper.exe', 'espeak-ng.dll', 'piper_phonemize.dll', 'libonnxruntime.dll', 'tashkeel_model.ort', 'espeak-ng-data'] },
+] : [
+  { name: 'whisper', url: 'https://github.com/ggerganov/whisper.cpp/releases/download/v1.8.2/whisper-bin-ubuntu-x64.tar.gz', bin: 'whisper-cli', keep: [/^whisper-cli$/, /^libwhisper\.so/, /^libggml.*\.so/] },
+  { name: 'llama', url: 'https://github.com/ggml-org/llama.cpp/releases/download/b13002/llama-b13002-bin-ubuntu-x64.tar.gz', bin: 'llama-cli', keep: [/^llama-cli$/, /^libllama.*\.so(\.\d+)?$/, /^libggml.*\.so/, /^libmtmd\.so/] }, // the anchored libllama pattern keeps libllama.so.1 but NOT the byte-identical libllama.so.1.1.1 duplicate (nothing loads it — Phase 3 trim, 6,050,584 bytes)
+  { name: 'piper', url: 'https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_linux_x86_64.tar.gz', bin: 'piper', keep: [/^piper$/, /^libespeak-ng\.so/, /^libpiper_phonemize\.so/, /^libonnxruntime\.so/, /^libtashkeel_model\.ort$/, /^espeak-ng-data$/] },
+];
+
+function fail(msg) {
+  console.error('[agent-models] FAILED: ' + msg);
+  process.exit(1);
+}
+function log(msg) { console.log('[agent-models] ' + msg); }
+
+function sha256File(p) {
+  const h = crypto.createHash('sha256');
+  h.update(fs.readFileSync(p));
+  return h.digest('hex');
+}
+
+function download(url, dest, redirects = 5) {
+  return new Promise((resolve, reject) => {
+    const lib = url.startsWith('https:') ? https : http;
+    const req = lib.get(url, { headers: { 'User-Agent': 'TechVision-Agent-Setup/1.0' } }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        if (redirects <= 0) return reject(new Error('too many redirects'));
+        res.resume();
+        return download(new URL(res.headers.location, url).toString(), dest, redirects - 1).then(resolve, reject);
+      }
+      if (res.statusCode !== 200) {
+        res.resume();
+        return reject(new Error('HTTP ' + res.statusCode + ' for ' + url));
+      }
+      const ws = fs.createWriteStream(dest);
+      res.pipe(ws);
+      ws.on('finish', () => ws.close(resolve));
+      ws.on('error', reject);
+    });
+    req.setTimeout(120000, () => req.destroy(new Error('download timeout (120s) for ' + url)));
+    req.on('error', reject);
+  });
+}
+
+function cacheLookup(name) {
+  if (!cacheDir) return null;
+  const direct = path.join(cacheDir, name);
+  if (fs.existsSync(direct)) return direct;
+  // The Phase 0 cache nests engines under engines/min/<engine>/ and
+  // the ONNX Runtime under ort-linux/.
+  for (const sub of ['engines/min', 'engines', 'ort-linux', 'ort', '']) {
+    const p = path.join(cacheDir, sub, name);
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+function copyTree(src, dest) {
+  fs.mkdirSync(dest, { recursive: true });
+  for (const e of fs.readdirSync(src, { withFileTypes: true })) {
+    const s = path.join(src, e.name);
+    const d = path.join(dest, e.name);
+    if (e.isDirectory()) copyTree(s, d);
+    else if (e.isSymbolicLink()) {
+      try { fs.unlinkSync(d); } catch (_) {}
+      fs.symlinkSync(fs.readlinkSync(s), d);
+    } else fs.copyFileSync(s, d);
+  }
+}
+
+async function ensureModel(m) {
+  const dest = path.join(modelsDir, m.name);
+  const ok = () => {
+    if (!fs.existsSync(dest)) return false;
+    if (fs.statSync(dest).size !== m.size) return false;
+    // The Piper onnx is re-stamped after download: its shipped bytes
+    // differ from the pinned hash by one header byte. Verify the
+    // ORIGINAL hash when the file is still IR 9; a stamped file is
+    // verified by size + the IR byte check below.
+    if (m.restampIr8) {
+      const fd = fs.openSync(dest, 'r');
+      const b = Buffer.alloc(2);
+      fs.readSync(fd, b, 0, 2, 0);
+      fs.closeSync(fd);
+      if (b[1] === 8) return true; // already stamped + right size
+    }
+    return sha256File(dest) === m.sha256;
+  };
+  if (ok()) { log('verified (present): ' + m.name); return 'present'; }
+  const tmp = dest + '.download';
+  let got = null;
+  // Cache FIRST: a verified cached copy beats a network round-trip
+  // (in the sandbox the HF Xet CDN stalls for 120s per large file).
+  const c0 = cacheLookup(m.name);
+  if (c0) {
+    fs.copyFileSync(c0, tmp);
+    if (fs.statSync(tmp).size === m.size && sha256File(tmp) === m.sha256) {
+      fs.renameSync(tmp, dest);
+      log('verified (cache): ' + m.name);
+      return 'cache:' + c0;
+    }
+    log('cached copy of ' + m.name + ' failed verification — downloading.');
+    fs.unlinkSync(tmp);
+  }
+  try {
+    log('downloading ' + m.name + ' ...');
+    await download(m.url, tmp);
+    got = 'download';
+  } catch (e) {
+    log('download failed for ' + m.name + ': ' + e.message);
+    if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+    fail('cannot obtain ' + m.name + ' — download failed and no verified cached copy in ' + (cacheDir || '(no TV_AGENT_MODEL_CACHE set)') + '.');
+  }
+  // Verify the downloaded bytes BEFORE any re-stamp.
+  if (fs.statSync(tmp).size !== m.size) {
+    fs.unlinkSync(tmp);
+    fail(m.name + ': size mismatch after ' + got + ' (expected ' + m.size + ').');
+  }
+  if (sha256File(tmp) !== m.sha256) {
+    fs.unlinkSync(tmp);
+    fail(m.name + ': SHA-256 mismatch after ' + got + ' — refusing a corrupt model.');
+  }
+  fs.renameSync(tmp, dest);
+  log('verified (' + got + '): ' + m.name);
+  return got;
+}
+
+function restampPiperIr8() {
+  const p = path.join(modelsDir, 'ar_JO-kareem-medium.onnx');
+  const fd = fs.openSync(p, 'r+');
+  const b = Buffer.alloc(2);
+  fs.readSync(fd, b, 0, 2, 0);
+  if (b[1] === 9) {
+    fs.writeSync(fd, Buffer.from([8]), 0, 1, 1);
+    log('re-stamped ar_JO-kareem-medium.onnx IR 9 -> 8 (piper bundles ORT 1.14.1, max IR 8)');
+  } else if (b[1] === 8) {
+    log('ar_JO-kareem-medium.onnx already IR 8');
+  } else {
+    fs.closeSync(fd);
+    fail('ar_JO-kareem-medium.onnx has unexpected IR version ' + b[1] + ' (expected 9 to stamp, or 8 already stamped).');
+  }
+  fs.closeSync(fd);
+}
+
+function keepMatch(name, keep) {
+  return keep.some((k) => (k instanceof RegExp ? k.test(name) : k === name));
+}
+
+async function ensureEngine(e) {
+  const binPath = path.join(binDir, e.bin);
+  if (fs.existsSync(binPath) && fs.statSync(binPath).size > 0) {
+    log('verified (present): engine ' + e.name + ' (' + e.bin + ')');
+    return 'present';
+  }
+  // Look for a cached extracted engine dir first (Phase 0 cache).
+  const cachedDir = cacheDir ? cacheLookup(e.name) : null;
+  if (cachedDir && fs.statSync(cachedDir).isDirectory()) {
+    for (const entry of fs.readdirSync(cachedDir)) {
+      const s = path.join(cachedDir, entry);
+      const d = path.join(binDir, entry);
+      if (!keepMatch(entry, e.keep)) continue;
+      if (fs.statSync(s).isDirectory()) copyTree(s, d);
+      else { fs.copyFileSync(s, d); if (!IS_WIN) fs.chmodSync(d, 0o755); }
+    }
+    if (fs.existsSync(binPath)) { log('verified (cache): engine ' + e.name); return 'cache'; }
+  }
+  // Otherwise download the release tarball/zip and extract the kept files.
+  const tmpDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'tvagent-eng-'));
+  const arcName = e.url.split('/').pop();
+  const arcPath = path.join(tmpDir, arcName);
+  try {
+    log('downloading engine ' + e.name + ' ...');
+    await download(e.url, arcPath);
+  } catch (err) {
+    fail('cannot obtain engine ' + e.name + ': download failed (' + err.message + ')' +
+      (cacheDir ? ' and no cached copy in ' + cacheDir : ' (no TV_AGENT_MODEL_CACHE set)') + '.');
+  }
+  const extDir = path.join(tmpDir, 'x');
+  fs.mkdirSync(extDir);
+  try {
+    if (arcName.endsWith('.zip')) execFileSync('powershell', ['-NoProfile', '-Command', 'Expand-Archive', '-LiteralPath', arcPath, '-DestinationPath', extDir, '-Force'], { stdio: 'ignore' });
+    else execFileSync('tar', ['-xzf', arcPath, '-C', extDir], { stdio: 'ignore' });
+  } catch (err) {
+    fail('cannot extract engine ' + e.name + ': ' + err.message);
+  }
+  // The tarball has one top-level dir; walk the whole tree for kept names.
+  const walk = (d) => {
+    for (const entry of fs.readdirSync(d, { withFileTypes: true })) {
+      const s = path.join(d, entry.name);
+      if (entry.isDirectory()) { if (keepMatch(entry.name, e.keep)) copyTree(s, path.join(binDir, entry.name)); else walk(s); }
+      else if (keepMatch(entry.name, e.keep)) {
+        const dest = path.join(binDir, entry.name);
+        fs.copyFileSync(s, dest);
+        if (!IS_WIN) fs.chmodSync(dest, 0o755);
+      }
+    }
+  };
+  walk(extDir);
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+  if (!fs.existsSync(binPath)) fail('engine ' + e.name + ': ' + e.bin + ' not found after extracting ' + e.url);
+  log('verified (download): engine ' + e.name);
+  return 'download';
+}
+
+async function ensureOrt() {
+  // The Rust crate links ONNX Runtime 1.31.0 (ORT_LIB_LOCATION).
+  const wantSo = IS_WIN ? 'onnxruntime.dll' : 'libonnxruntime.so.1.31.0';
+  const wantProv = IS_WIN ? 'onnxruntime_providers_shared.dll' : 'libonnxruntime_providers_shared.so';
+  const dest = path.join(ortDir, wantSo);
+  if (fs.existsSync(dest) && fs.statSync(dest).size > 1000000) {
+    log('verified (present): ONNX Runtime ' + wantSo);
+    return;
+  }
+  fs.mkdirSync(ortDir, { recursive: true });
+  // Cache FIRST (same reason as the models: no wasted network waits).
+  const c = cacheDir ? cacheLookup(wantSo) : null;
+  if (c && fs.statSync(c).size > 1000000) {
+    fs.copyFileSync(c, dest);
+    const prov = cacheDir ? cacheLookup(wantProv) : null;
+    if (prov) fs.copyFileSync(prov, path.join(ortDir, path.basename(prov)));
+    log('verified (cache): ONNX Runtime');
+    return;
+  }
+  // Linux primary: the PyPI wheel (the GitHub release tgz 404'd in the
+  // sandbox on 2026-12-05; the working sandbox copy came from the
+  // wheel). The wheel is a zip holding onnxruntime/capi/*.so.
+  // Windows primary: the GitHub release zip.
+  const tmpDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'tvagent-ort-'));
+  let arcPath = null;
+  let arcKind = null;
+  try {
+    if (IS_WIN) {
+      const url = 'https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-win-x64-1.31.0.zip';
+      arcPath = path.join(tmpDir, 'onnxruntime-win-x64-1.31.0.zip');
+      log('downloading ONNX Runtime 1.31.0 ...');
+      await download(url, arcPath);
+      arcKind = 'zip';
+    } else {
+      const api = await new Promise((resolve, reject) => {
+        https.get('https://pypi.org/pypi/onnxruntime/1.31.0/json', { headers: { 'User-Agent': 'TechVision-Agent-Setup/1.0' } }, (res) => {
+          let body = '';
+          res.on('data', (d) => { body += d; });
+          res.on('end', () => resolve(body));
+        }).on('error', reject);
+      });
+      const urls = JSON.parse(api).urls
+        .map((u) => u.url)
+        .filter((u) => /manylinux.*x86_64\.whl$/.test(u));
+      if (!urls.length) throw new Error('no manylinux x86_64 wheel in the PyPI 1.31.0 metadata');
+      const wheel = urls.find((u) => u.includes('cp312')) || urls[0];
+      arcPath = path.join(tmpDir, wheel.split('/').pop());
+      log('downloading ONNX Runtime 1.31.0 wheel ...');
+      await download(wheel, arcPath);
+      arcKind = 'zip';
+    }
+    const extDir = path.join(tmpDir, 'x');
+    fs.mkdirSync(extDir);
+    if (arcKind === 'zip' && IS_WIN) execFileSync('powershell', ['-NoProfile', '-Command', 'Expand-Archive', '-LiteralPath', arcPath, '-DestinationPath', extDir, '-Force'], { stdio: 'ignore' });
+    else if (arcKind === 'zip') execFileSync('python3', ['-m', 'zipfile', '-e', arcPath, extDir], { stdio: 'ignore' });
+    else execFileSync('tar', ['-xzf', arcPath, '-C', extDir], { stdio: 'ignore' });
+    const walk = (d) => {
+      for (const entry of fs.readdirSync(d, { withFileTypes: true })) {
+        const s = path.join(d, entry.name);
+        if (entry.isDirectory()) walk(s);
+        else if (entry.name === wantSo || entry.name === wantProv) {
+          fs.copyFileSync(s, path.join(ortDir, entry.name));
+        }
+      }
+    };
+    walk(extDir);
+  } catch (err) {
+    fail('cannot obtain ONNX Runtime 1.31.0: ' + err.message + ' — set TV_AGENT_MODEL_CACHE to a directory holding ' + wantSo + '.');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+  if (!fs.existsSync(dest)) fail('ONNX Runtime: ' + wantSo + ' not found after extracting the package.');
+  // Linux link-time name: the linker looks for libonnxruntime.so in
+  // ORT_LIB_LOCATION, while the runtime resolves libonnxruntime.so.1
+  // (SONAME). Keep both symlinks next to the versioned file.
+  if (!IS_WIN) {
+    for (const link of ['libonnxruntime.so', 'libonnxruntime.so.1']) {
+      const p = path.join(ortDir, link);
+      try { fs.unlinkSync(p); } catch (_) {}
+      fs.symlinkSync(wantSo, p);
+    }
+  }
+  log('verified (download): ONNX Runtime');
+}
+
+function dirBytes(d) {
+  let n = 0;
+  if (!fs.existsSync(d)) return 0;
+  for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+    const s = path.join(d, e.name);
+    if (e.isDirectory()) n += dirBytes(s);
+    else if (e.isSymbolicLink()) { try { n += fs.statSync(s).size; } catch (_) {} }
+    else n += fs.statSync(s).size;
+  }
+  return n;
+}
+
+async function main() {
+  fs.mkdirSync(modelsDir, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.mkdirSync(ortDir, { recursive: true });
+  log('models -> ' + modelsDir);
+  if (cacheDir) log('cache  -> ' + cacheDir);
+  for (const m of MODELS) await ensureModel(m);
+  restampPiperIr8();
+  for (const e of ENGINES) await ensureEngine(e);
+  await ensureOrt();
+
+  // Manifest + full size accounting vs the 1 GB cap.
+  const manifest = { generated: new Date().toISOString(), capBytes: CAP_BYTES, models: {}, bins: {} };
+  let modelsBytes = 0;
+  for (const m of MODELS) {
+    const p = path.join(modelsDir, m.name);
+    const st = fs.statSync(p);
+    modelsBytes += st.size;
+    manifest.models[m.name] = { bytes: st.size, expectedBytes: m.size, sha256Original: m.sha256, restampedIr8: !!m.restampIr8 };
+  }
+  const binsBytes = dirBytes(binDir);
+  const ortBytes = dirBytes(ortDir);
+  const total = modelsBytes + binsBytes + ortBytes;
+  manifest.binsBytes = binsBytes;
+  manifest.ortBytes = ortBytes;
+  manifest.totalModelBinBytes = total;
+  fs.writeFileSync(path.join(modelsDir, 'manifest.json'), JSON.stringify(manifest, null, 2));
+  const mb = (n) => (n / 1000000).toFixed(1) + ' MB';
+  console.log('[agent-models] ---- size accounting (decimal MB, cap 1000.0 MB) ----');
+  console.log('[agent-models] models:  ' + mb(modelsBytes));
+  console.log('[agent-models] bin:     ' + mb(binsBytes));
+  console.log('[agent-models] ort:     ' + mb(ortBytes));
+  console.log('[agent-models] TOTAL models+bin+ort: ' + mb(total));
+  console.log('[agent-models] (program itself ~121 MB + tvagent.node ~2 MB are counted separately; see the Phase 2 report)');
+  if (total > CAP_BYTES) {
+    fail('models+bin+ort alone (' + mb(total) + ') already exceed the 1 GB cap — a human must decide what to trim.');
+  }
+  console.log('[agent-models] OK — under the cap, manifest written to models/manifest.json');
+}
+
+main().catch((e) => fail((e && e.stack) || String(e)));
